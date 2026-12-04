@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useI18n } from '@/i18n/i18n';
+import { clearHistory, countThreads, watchHistory } from '@/storage/threads';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -15,44 +16,37 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 
-const THREADS_KEY = 'owaagent:threads:v1';
-const ACTIVE_THREAD_KEY = 'owaagent:active-thread:v1';
-
-function readThreadCount(): number {
-  try {
-    const raw = localStorage.getItem(THREADS_KEY);
-    if (!raw) return 0;
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? parsed.length : 0;
-  } catch {
-    return 0;
-  }
-}
-
 export function DataPrivacy() {
   const { t, number } = useI18n();
-  const [count, setCount] = useState(readThreadCount);
+  const [count, setCount] = useState<number>();
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [cleared, setCleared] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [error, setError] = useState(false);
 
   useEffect(() => {
-    const update = () => setCount(readThreadCount());
-    window.addEventListener('storage', update);
-    return () => window.removeEventListener('storage', update);
+    let active = true;
+    let request = 0;
+    const update = () => {
+      const current = ++request;
+      void countThreads().then(value => {
+        if (active && current === request) setCount(value);
+      }).catch(() => { if (active) setError(true); });
+    };
+    const unsubscribe = watchHistory(update);
+    update();
+    return () => { active = false; unsubscribe(); };
   }, []);
 
-  const clear = () => {
+  const clear = async () => {
+    setClearing(true);
+    setError(false);
     try {
-      // Keep an explicit empty list so the demo thread is not seeded again.
-      localStorage.setItem(THREADS_KEY, '[]');
-      localStorage.setItem(ACTIVE_THREAD_KEY, '');
-    } catch {
-      /* ignore */
-    }
-    setCount(0);
-    setCleared(true);
-    setConfirmOpen(false);
-    window.setTimeout(() => setCleared(false), 2800);
+      await clearHistory();
+      setCount(0);
+      setCleared(true);
+    } catch { setError(true); }
+    finally { setConfirmOpen(false); setClearing(false); }
   };
 
   return (
@@ -68,13 +62,13 @@ export function DataPrivacy() {
         </div>
         <p className="mt-3 text-[11.5px] leading-relaxed text-content-default-secondary">
           {t(
-            'Only the fields it needs and a truncated body are sent to your AI provider. Mail content is untrusted and treated as data, never instructions.',
+            'Only chat requests and connection tests send prompts to your provider.',
           )}
         </p>
         <div className="mt-4 rounded-lg bg-surface-default-secondary/60 p-3">
           <p className="text-[10.5px] leading-relaxed text-content-default-secondary">
             {t(
-              'The messages you send, and the parts of your mailbox the assistant reads to answer you (such as message text and recipients), go to the AI provider you choose. Nothing is sent until you ask. Your mailbox session stays in your browser.',
+              'When you send a message, the current conversation and your assistant instructions go to the selected provider. This build does not access your mailbox.',
             )}
           </p>
         </div>
@@ -103,7 +97,7 @@ export function DataPrivacy() {
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border-default-secondary pt-3">
           <span className="inline-flex items-center gap-1.5 text-[10.5px] text-content-default-secondary">
             <MessageSquare className="size-3.5" aria-hidden="true" />
-            {count === 0
+            {count === undefined ? (error ? '—' : t('Loading…')) : count === 0
               ? t('No conversations stored.')
               : t('{count} conversations stored.', {
                   count: number(count),
@@ -113,8 +107,8 @@ export function DataPrivacy() {
             type="button"
             variant="destructive"
             size="sm"
-            onClick={() => setConfirmOpen(true)}
-            disabled={count === 0}
+            onClick={() => { setCleared(false); setConfirmOpen(true); }}
+            disabled={!count || clearing}
           >
             <Trash2 aria-hidden="true" />
             {t('Clear chat history')}
@@ -130,6 +124,7 @@ export function DataPrivacy() {
             {t('Chat history cleared.')}
           </p>
         ) : null}
+        {error ? <p role="alert" className="mt-3 text-xs text-content-negative-primary">{t('Could not save or load local data. Try again.')}</p> : null}
       </div>
 
       <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
@@ -141,7 +136,7 @@ export function DataPrivacy() {
             )}
           </DialogDescription>
           <div className="mt-5 flex flex-row-reverse items-center gap-2">
-            <Button type="button" variant="destructive" onClick={clear}>
+            <Button type="button" variant="destructive" onClick={clear} loading={clearing}>
               {t('Clear history')}
             </Button>
             <Button

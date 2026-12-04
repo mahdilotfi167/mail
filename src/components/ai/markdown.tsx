@@ -2,10 +2,14 @@ import { ExternalLink } from 'lucide-react';
 import { useMemo } from 'react';
 import {
   Streamdown,
+  Block,
+  type BlockProps,
   type Components,
+  type ExtraProps,
   type LinkSafetyModalProps,
 } from 'streamdown';
 import { useI18n } from '@/i18n/i18n';
+import { directionEvidence, useLockedDirection } from '@/i18n/direction';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -13,6 +17,20 @@ import {
   DialogDescription,
   DialogTitle,
 } from '@/components/ui/dialog';
+
+type MarkdownNode = NonNullable<ExtraProps['node']>;
+
+function listItemText(node: MarkdownNode['children'][number]): string {
+  if (node.type === 'text') return node.value;
+  if (node.type !== 'element' || ['ul', 'ol', 'pre', 'code'].includes(node.tagName)) return '';
+  return node.children.map(listItemText).join('');
+}
+
+function listDirection(node: ExtraProps['node']) {
+  // Streamdown sets direction on list items, not the list that reserves marker space.
+  const firstItem = node?.children.find(child => child.type === 'element' && child.tagName === 'li');
+  return directionEvidence(firstItem ? listItemText(firstItem) : '').firstStrong ?? 'ltr';
+}
 
 const MARKDOWN_COMPONENTS: Components = {
   p: ({ children, ...props }) => (
@@ -23,25 +41,28 @@ const MARKDOWN_COMPONENTS: Components = {
       {children}
     </p>
   ),
-  ul: ({ children, ...props }) => (
+  ul: ({ children, node, ...props }) => (
     <ul
       {...props}
-      className="my-2 ms-5 list-disc space-y-1 ps-1 text-start marker:text-content-default-secondary"
+      dir={listDirection(node)}
+      className="my-2 list-outside list-disc space-y-1 ps-6 text-start marker:text-content-default-secondary"
     >
       {children}
     </ul>
   ),
-  ol: ({ children, ...props }) => (
+  ol: ({ children, node, ...props }) => (
     <ol
       {...props}
-      className="my-2 ms-5 list-decimal space-y-1 ps-1 text-start marker:text-content-default-secondary"
+      dir={listDirection(node)}
+      className="my-2 list-outside list-decimal space-y-1 ps-8 text-start marker:text-content-default-secondary"
     >
       {children}
     </ol>
   ),
-  li: ({ children, ...props }) => (
+  li: ({ children, dir, node, ...props }) => (
     <li {...props} className="ps-0.5 leading-[1.6]">
-      {children}
+      {/* Keep the marker on the list's start side, independently of the text. */}
+      <div dir={dir} className="text-start">{children}</div>
     </li>
   ),
   h1: ({ children, ...props }) => (
@@ -93,6 +114,12 @@ const MARKDOWN_COMPONENTS: Components = {
     </div>
   ),
 };
+
+function DirectionalBlock(props: BlockProps) {
+  const direction = useLockedDirection(props.content, props.isIncomplete);
+  const codeBlock = /^\s*(?:```|~~~)/.test(props.content);
+  return <Block {...props} dir={codeBlock ? 'ltr' : props.isIncomplete ? direction : props.dir} />;
+}
 
 function LinkSafetyDialog({
   isOpen,
@@ -168,6 +195,7 @@ export function Markdown({
       <Streamdown
         mode={streaming ? 'streaming' : 'static'}
         dir="auto"
+        BlockComponent={DirectionalBlock}
         skipHtml
         disallowedElements={['img']}
         controls={false}

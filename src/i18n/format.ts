@@ -1,7 +1,7 @@
 import type {
   CalendarPreference,
   DigitPreference,
-} from '@/demo/types';
+} from '@/app/types';
 
 export type Language = 'en' | 'fa';
 

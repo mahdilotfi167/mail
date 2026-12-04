@@ -1,13 +1,13 @@
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
   useMemo,
   useState,
   type ReactNode,
 } from 'react';
-import type { ThemeMode } from '@/demo/types';
+import type { ThemeMode } from '@/app/types';
+import { useAppearance } from '@/storage/appearance';
 
 const THEME_KEY = 'owaagent:theme:v1';
 
@@ -21,17 +21,8 @@ interface ThemeContextValue {
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
-function storedMode(): ThemeMode {
-  try {
-    const value = localStorage.getItem(THEME_KEY);
-    if (value === 'light' || value === 'dark' || value === 'system') {
-      return value;
-    }
-  } catch {
-    /* ignore */
-  }
-  return 'system';
-}
+const defaultMode = (): ThemeMode => 'system';
+const isMode = (value: unknown): value is ThemeMode => value === 'light' || value === 'dark' || value === 'system';
 
 function resolveTheme(mode: ThemeMode): ResolvedTheme {
   if (mode !== 'system') return mode;
@@ -42,9 +33,9 @@ function resolveTheme(mode: ThemeMode): ResolvedTheme {
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [mode, setModeState] = useState<ThemeMode>(storedMode);
+  const [mode, setMode] = useAppearance(THEME_KEY, isMode, defaultMode);
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
-    resolveTheme(storedMode()),
+    resolveTheme(mode),
   );
 
   useEffect(() => {
@@ -60,25 +51,6 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     media.addEventListener('change', apply);
     return () => media.removeEventListener('change', apply);
   }, [mode]);
-
-  useEffect(() => {
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === THEME_KEY) {
-        setModeState(storedMode());
-      }
-    };
-    window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, []);
-
-  const setMode = useCallback((next: ThemeMode) => {
-    setModeState(next);
-    try {
-      localStorage.setItem(THEME_KEY, next);
-    } catch {
-      /* ignore */
-    }
-  }, []);
 
   const value = useMemo(
     () => ({ mode, resolvedTheme, setMode }),

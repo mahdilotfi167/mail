@@ -1,5 +1,5 @@
 import { ExternalLink, Mail, Paperclip } from 'lucide-react';
-import type { MailRef } from '@/demo/types';
+import type { MailRef } from '@/app/types';
 import { useI18n } from '@/i18n/i18n';
 import { detectDirection } from '@/i18n/direction';
 import { openOwaMessage } from '@/lib/navigation';

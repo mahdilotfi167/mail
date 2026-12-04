@@ -1,5 +1,5 @@
 import { PlugZap, Route, Sparkles } from 'lucide-react';
-import type { ProviderId } from '@/demo/types';
+import type { ProviderId } from '@/providers/config';
 import { cn } from '@/lib/utils';
 
 const toneClass: Record<ProviderId, string> = {

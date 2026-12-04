@@ -1,4 +1,4 @@
-import type { ProviderId } from '@/demo/types';
+import type { ProviderId } from '@/providers/config';
 
 function hasExtensionRuntime(): boolean {
   return (

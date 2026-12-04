@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { Collapsible as CollapsiblePrimitive } from 'radix-ui';
 import { useState } from 'react';
-import type { ToolCall } from '@/demo/types';
+import type { ToolCall } from '@/app/types';
 import { useI18n } from '@/i18n/i18n';
 import { detectDirection } from '@/i18n/direction';
 import { cn } from '@/lib/utils';

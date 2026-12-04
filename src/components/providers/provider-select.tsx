@@ -1,5 +1,4 @@
-import { PROVIDER_IDS, PROVIDERS } from '@/demo/mock-data';
-import type { ProviderId } from '@/demo/types';
+import { PROVIDER_IDS, PROVIDERS, type ProviderId } from '@/providers/config';
 import { useI18n } from '@/i18n/i18n';
 import { ProviderMark } from '@/components/brand/provider-mark';
 import {
@@ -40,15 +39,8 @@ export function ProviderSelect({
           <span className="flex min-w-0 flex-1 items-center gap-3">
             <ProviderMark provider={value} />
             <span className="min-w-0 flex-1">
-              <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                <span className="text-[14px] font-bold text-content-default-primary">
-                  {t(selected.name)}
-                </span>
-                {value === 'codex' ? (
-                  <span className="rounded-full border border-border-default-secondary px-1.5 py-0.5 text-[9px] font-medium text-content-default-secondary">
-                    {t('Experimental')}
-                  </span>
-                ) : null}
+              <span className="block text-[14px] font-bold text-content-default-primary">
+                {t(selected.name)}
               </span>
               <span className="mt-0.5 block text-[11.5px] leading-snug text-content-default-secondary">
                 {t(selected.description)}
@@ -71,15 +63,8 @@ export function ProviderSelect({
                   <span className="flex min-w-0 items-start gap-3">
                     <ProviderMark provider={id} size="sm" className="mt-0.5" />
                     <span className="min-w-0 flex-1">
-                      <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                        <span className="text-[13px] font-bold text-content-default-primary">
-                          {t(provider.name)}
-                        </span>
-                        {id === 'codex' ? (
-                          <span className="rounded-full border border-border-default-secondary px-1.5 py-0.5 text-[9px] font-medium text-content-default-secondary">
-                            {t('Experimental')}
-                          </span>
-                        ) : null}
+                      <span className="block text-[13px] font-bold text-content-default-primary">
+                        {t(provider.name)}
                       </span>
                       <span className="mt-0.5 block text-[11px] leading-snug text-content-default-secondary">
                         {t(provider.description)}

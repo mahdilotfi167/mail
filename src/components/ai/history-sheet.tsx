@@ -1,6 +1,6 @@
 import { MessageSquare, Plus, Search, Settings2, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import type { ChatThread } from '@/demo/types';
+import type { ChatThread } from '@/storage/threads';
 import { useI18n } from '@/i18n/i18n';
 import { fuzzyIncludes } from '@/lib/normalize';
 import { detectDirection } from '@/i18n/direction';
@@ -42,6 +42,7 @@ export function HistorySheet({
   onSelect,
   onNewChat,
   onDelete,
+  disabled,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -50,6 +51,7 @@ export function HistorySheet({
   onSelect: (id: string) => void;
   onNewChat: () => void;
   onDelete: (id: string) => void;
+  disabled?: boolean;
 }) {
   const { t, relative, date } = useI18n();
   const [query, setQuery] = useState('');
@@ -88,6 +90,7 @@ export function HistorySheet({
           <Button
             type="button"
             variant="primary"
+            disabled={disabled}
             className="w-full justify-start"
             onClick={() => {
               onNewChat();
@@ -149,6 +152,7 @@ export function HistorySheet({
                         <div key={thread.id} className="group/thread relative">
                           <button
                             type="button"
+                            disabled={disabled}
                             onClick={() => {
                               onSelect(thread.id);
                               onOpenChange(false);
@@ -190,6 +194,7 @@ export function HistorySheet({
                           <button
                             type="button"
                             aria-label={t('Delete chat')}
+                            disabled={disabled}
                             title={t('Delete chat')}
                             onClick={(event) => {
                               event.stopPropagation();

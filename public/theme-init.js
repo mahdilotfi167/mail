@@ -10,7 +10,7 @@
 
     var language = localStorage.getItem('owaagent:locale:v1');
     if (language !== 'fa' && language !== 'en') {
-      var browserLanguage = (navigator.language || 'en').toLowerCase();
+      var browserLanguage = ((typeof chrome !== 'undefined' && chrome.i18n && chrome.i18n.getUILanguage()) || navigator.language || 'en').toLowerCase();
       language = browserLanguage.indexOf('fa') === 0 ? 'fa' : 'en';
     }
     document.documentElement.lang = language;

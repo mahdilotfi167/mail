@@ -1,16 +1,14 @@
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
   useMemo,
-  useState,
   type ReactNode,
 } from 'react';
 import type {
   CalendarPreference,
   DigitPreference,
-} from '@/demo/types';
+} from '@/app/types';
 import { translate } from './dictionary';
 import {
   buildLocaleTag,
@@ -24,6 +22,7 @@ import {
   type Language,
 } from './format';
 import type { Direction } from './direction';
+import { useAppearance } from '@/storage/appearance';
 
 const LOCALE_KEY = 'owaagent:locale:v1';
 
@@ -49,16 +48,11 @@ export interface I18nContextValue {
 const I18nContext = createContext<I18nContextValue | null>(null);
 
 function detectDefaultLanguage(): Language {
-  try {
-    const stored = localStorage.getItem(LOCALE_KEY);
-    if (stored === 'en' || stored === 'fa') return stored;
-  } catch {
-    /* ignore */
-  }
   const browserLanguage =
-    typeof navigator === 'undefined' ? 'en' : navigator.language;
+    globalThis.chrome?.i18n?.getUILanguage() ?? globalThis.navigator?.language ?? 'en';
   return browserLanguage.toLowerCase().startsWith('fa') ? 'fa' : 'en';
 }
+const isLanguage = (value: unknown): value is Language => value === 'en' || value === 'fa';
 
 interface I18nProviderProps {
   children: ReactNode;
@@ -73,7 +67,7 @@ export function I18nProvider({
   digits,
   timeZone,
 }: I18nProviderProps) {
-  const [language, setLanguageState] = useState<Language>(detectDefaultLanguage);
+  const [language, setLanguage] = useAppearance(LOCALE_KEY, isLanguage, detectDefaultLanguage);
   const dir: Direction = language === 'fa' ? 'rtl' : 'ltr';
   const localeTag = useMemo(
     () => buildLocaleTag(language, calendar, digits),
@@ -84,28 +78,6 @@ export function I18nProvider({
     document.documentElement.lang = language;
     document.documentElement.dir = dir;
   }, [language, dir]);
-
-  useEffect(() => {
-    const onStorage = (event: StorageEvent) => {
-      if (
-        event.key === LOCALE_KEY &&
-        (event.newValue === 'en' || event.newValue === 'fa')
-      ) {
-        setLanguageState(event.newValue);
-      }
-    };
-    window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
-  }, []);
-
-  const setLanguage = useCallback((next: Language) => {
-    setLanguageState(next);
-    try {
-      localStorage.setItem(LOCALE_KEY, next);
-    } catch {
-      /* ignore */
-    }
-  }, []);
 
   const value = useMemo<I18nContextValue>(() => {
     const t = (

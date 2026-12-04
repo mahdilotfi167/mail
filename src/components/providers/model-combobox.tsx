@@ -9,8 +9,8 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { MODELS, findModel } from '@/demo/mock-data';
-import type { ProviderId } from '@/demo/types';
+import type { ModelInfo, ProviderId } from '@/providers/config';
+import { errorKey } from '@/providers/network';
 import { useI18n } from '@/i18n/i18n';
 import { fuzzyIncludes } from '@/lib/normalize';
 import { optionKeyHandler } from '@/lib/option-focus';
@@ -26,20 +26,22 @@ export function ModelCombobox({
   providerId,
   value,
   onChange,
-  loaded,
+  catalog: cached,
   hostAccess,
-  onLoaded,
-  onRequestAccess,
+  onLoad,
+  source,
+  canAutoLoad,
   disabled,
   loadDisabledReason,
 }: {
   providerId: ProviderId;
   value: string;
   onChange: (id: string) => void;
-  loaded: boolean;
+  catalog?: ModelInfo[];
   hostAccess: boolean;
-  onLoaded: () => void;
-  onRequestAccess: () => void;
+  onLoad: (explicit: boolean, signal: AbortSignal) => Promise<ModelInfo[] | undefined>;
+  source: string;
+  canAutoLoad: boolean;
   disabled?: boolean;
   loadDisabledReason?: string;
 }) {
@@ -47,42 +49,54 @@ export function ModelCombobox({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
+  const [discovery, setDiscovery] = useState<{ source: string; models?: ModelInfo[]; error?: string }>();
   const listRef = useRef<HTMLDivElement>(null);
-  const loadTimer = useRef<number | null>(null);
-
-  useEffect(
-    () => () => {
-      if (loadTimer.current !== null) window.clearTimeout(loadTimer.current);
-    },
-    [],
-  );
-  const catalog = MODELS[providerId];
-  const selected = findModel(providerId, value);
-  const selectedMissing = Boolean(value) && !selected;
-  const filtered = useMemo(
-    () =>
-      (loaded ? catalog : [])
-        .filter(
-          (model) =>
-            fuzzyIncludes(model.name, query) || fuzzyIncludes(model.id, query),
-        )
-        .slice(0, 100),
-    [catalog, loaded, query],
-  );
-  const exactMatch = loaded && catalog.some((model) => model.id === query.trim());
+  const request = useRef<AbortController>(undefined);
+  const loader = useRef(onLoad);
+  loader.current = onLoad;
+  const hasCache = cached !== undefined;
+  const result = discovery?.source === source ? discovery : undefined;
+  const catalog = result?.models ?? cached ?? [];
+  const loaded = Boolean(result?.models || cached);
+  const selected = catalog.find(model => model.id === value);
   const canLoad = !loadDisabledReason;
 
-  const loadModels = () => {
-    if (loading || !canLoad) return;
+  const selectedMissing = loaded && Boolean(value) && !selected;
+  const matches = useMemo(() => catalog.filter(model =>
+    fuzzyIncludes(model.name, query) || fuzzyIncludes(model.id, query)), [catalog, query]);
+  const filtered = matches.slice(0, 100);
+  const exactMatch = loaded && catalog.some((model) => model.id === query.trim());
+
+  const loadModels = (explicit: boolean) => {
+    if (request.current || !canLoad) return;
+    const controller = new AbortController();
+    request.current = controller;
     setLoading(true);
-    if (!hostAccess) onRequestAccess();
-    loadTimer.current = window.setTimeout(() => {
-      onLoaded();
-      setLoading(false);
-      setQuery('');
-      setOpen(true);
-    }, 850);
+    void loader.current(explicit, controller.signal).then(models => {
+      if (controller.signal.aborted || !models) return;
+      setDiscovery({ source, models });
+      if (explicit) { setQuery(''); setOpen(true); }
+    }, error => {
+      if (controller.signal.aborted) return;
+      setDiscovery(previous => ({ source, models: previous?.source === source ? previous.models : undefined, error: errorKey(error, providerId === 'codex' ? 'codexBackend' : 'catalog') }));
+    }).finally(() => {
+      if (request.current === controller) {
+        request.current = undefined;
+        setLoading(false);
+      }
+    });
   };
+
+  const loadRef = useRef(loadModels);
+  loadRef.current = loadModels;
+  useEffect(() => {
+    setLoading(false);
+    return () => { request.current?.abort(); request.current = undefined; };
+  }, [source]);
+  useEffect(() => {
+    // Permission changes from an explicit load must not cancel that request.
+    if (canAutoLoad && canLoad && !hasCache && !disabled) loadRef.current(false);
+  }, [source, canAutoLoad, canLoad, hasCache, disabled]);
 
   const helper = loading
     ? t('Loading models…')
@@ -109,7 +123,7 @@ export function ModelCombobox({
           size="sm"
           variant="ghost"
           className="h-7 px-2 text-[10.5px]"
-          onClick={loadModels}
+          onClick={() => loadModels(true)}
           disabled={disabled || loading || !canLoad}
         >
           {loading ? (
@@ -121,14 +135,14 @@ export function ModelCombobox({
           )}
           {loading
             ? t('Loading models…')
-            : loaded
+            : result?.error ? t('Retry models') : loaded
               ? t('Refresh models')
               : t('Load models')}
         </Button>
       </div>
 
       <Popover
-        open={open}
+        open={open && !disabled}
         onOpenChange={(next) => {
           if (disabled) return;
           setOpen(next);
@@ -146,7 +160,7 @@ export function ModelCombobox({
           >
             <span className="min-w-0 flex-1">
               <span className="block truncate text-[12.5px] font-medium text-content-default-primary">
-                {selected?.name ?? value ?? t('Choose a model')}
+                {selected?.name ?? (value || t('Choose a model'))}
               </span>
               {value ? (
                 <span className="block truncate font-mono text-[10px] text-content-default-secondary" dir="ltr">
@@ -176,7 +190,8 @@ export function ModelCombobox({
               />
               <input
                 autoFocus
-                value={query}
+                 value={query}
+                 maxLength={512}
                 onChange={(event) => setQuery(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && !exactMatch && query.trim()) {
@@ -248,7 +263,7 @@ export function ModelCombobox({
                       <span className="truncate text-[12px] font-medium text-content-default-primary">
                         {model.name}
                       </span>
-                      {!model.tools ? (
+                      {model.tools === false ? (
                         <AlertTriangle
                           className="size-3 shrink-0 text-content-warning-primary"
                           aria-label={t('No tool calling')}
@@ -262,11 +277,11 @@ export function ModelCombobox({
                       {model.description}
                     </span>
                     <span className="mt-0.5 flex items-center gap-2 text-[9.5px] text-content-default-secondary">
-                      <span className="inline-flex items-center gap-1">
+                      {model.tools !== undefined ? <span className="inline-flex items-center gap-1">
                         <Wrench className="size-2.5" aria-hidden="true" />
                         {model.tools ? t('Tools') : t('No tool calling')}
-                      </span>
-                      <span>{compactNumber(model.contextWindow)}</span>
+                      </span> : null}
+                      {model.contextWindow ? <span>{compactNumber(model.contextWindow)}</span> : null}
                     </span>
                   </span>
                 </button>
@@ -305,7 +320,7 @@ export function ModelCombobox({
                   size="sm"
                   variant="soft"
                   className="mt-2"
-                  onClick={loadModels}
+                  onClick={() => loadModels(true)}
                   loading={loading}
                   disabled={!canLoad}
                 >
@@ -320,7 +335,7 @@ export function ModelCombobox({
               </p>
             ) : null}
 
-            {!query && filtered.length > 8 ? (
+            {matches.length > 100 ? (
               <p className="px-2 py-2 text-center text-[10px] text-content-default-secondary">
                 {t('Keep typing to narrow the list.')}
               </p>
@@ -332,6 +347,7 @@ export function ModelCombobox({
       <p className="mt-1.5 text-[10.5px] leading-relaxed text-content-default-secondary">
         {helper}
       </p>
+      {result?.error && !loading ? <p role="alert" className="mt-1 text-[11px] text-content-negative-primary">{t(result.error)}</p> : null}
       {selected?.tools === false ? (
         <p className="mt-1.5 flex items-start gap-1.5 text-[10.5px] leading-relaxed text-content-warning-primary">
           <AlertTriangle className="mt-0.5 size-3 shrink-0" aria-hidden="true" />

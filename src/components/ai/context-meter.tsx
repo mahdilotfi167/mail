@@ -11,14 +11,18 @@ export function ContextMeter({
   usedTokens,
   contextWindow,
   modelName,
+  totalTokens,
+  reportedCost,
 }: {
   usedTokens: number;
-  contextWindow: number;
+  contextWindow?: number;
   modelName: string;
+  totalTokens?: number;
+  reportedCost?: number;
 }) {
-  const { t, percent, compactNumber } = useI18n();
+  const { t, percent, compactNumber, number } = useI18n();
   const [open, setOpen] = useState(false);
-  const percentValue = Math.min(100, Math.max(1, Math.round((usedTokens / contextWindow) * 100)));
+  const percentValue = contextWindow ? Math.min(100, Math.round((usedTokens / contextWindow) * 100)) : undefined;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -28,7 +32,7 @@ export function ContextMeter({
           className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border-default-secondary px-2 text-[10.5px] font-medium text-content-default-secondary transition-colors hover:border-border-default-primary hover:text-content-default-primary"
           aria-label={t('Context')}
         >
-          <span
+          {percentValue !== undefined ? <span
             aria-hidden="true"
             className="flex size-3.5 items-center justify-center rounded-full"
             style={{
@@ -36,10 +40,10 @@ export function ContextMeter({
             }}
           >
             <span className="size-1.5 rounded-full bg-surface-default-primary" />
-          </span>
+          </span> : null}
           <span>{t('Context')}</span>
           <span className="font-mono text-[9.5px] text-content-default-secondary">
-            {percent(percentValue)}
+            {percentValue === undefined ? compactNumber(usedTokens) : percent(percentValue)}
           </span>
         </button>
       </PopoverTrigger>
@@ -49,20 +53,22 @@ export function ContextMeter({
             {t('Context')}
           </p>
           <span className="font-mono text-[11px] text-content-default-secondary">
-            {percent(percentValue)}
+            {percentValue === undefined ? '' : percent(percentValue)}
           </span>
         </div>
         <p className="mt-1 truncate text-[11px] text-content-default-secondary" dir="ltr">
           {modelName}
         </p>
-        <Progress value={percentValue} className="mt-3" />
+        {percentValue !== undefined ? <Progress value={percentValue} className="mt-3" /> : null}
         <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-content-default-secondary">
           <span>{t('About {count} tokens', { count: compactNumber(usedTokens) })}</span>
-          <span>{compactNumber(contextWindow)}</span>
+          <span>{contextWindow ? compactNumber(contextWindow) : t('Model limit unknown')}</span>
         </div>
         <p className="mt-3 border-t border-border-default-secondary pt-3 text-[11px] leading-relaxed text-content-default-secondary">
-          {t('Mail bodies are trimmed before they are sent. The meter covers this conversation only.')}
+          {t('Context is estimated. Usage and cost are shown only when the provider reports them.')}
         </p>
+        {totalTokens !== undefined ? <p className="mt-2 text-[11px]">{t('Reported tokens in this thread: {count}', { count: number(totalTokens) })}</p> : null}
+        {reportedCost !== undefined ? <p className="mt-1 text-[11px]">{t('Reported cost in this thread: {cost}', { cost: number(reportedCost, { style: 'currency', currency: 'USD', maximumFractionDigits: 8 }) })}</p> : null}
       </PopoverContent>
     </Popover>
   );

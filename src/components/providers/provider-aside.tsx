@@ -1,6 +1,5 @@
-import { FlaskConical, LockKeyhole, ShieldCheck } from 'lucide-react';
-import { PROVIDERS } from '@/demo/mock-data';
-import type { ProviderId } from '@/demo/types';
+import { LockKeyhole, ShieldCheck } from 'lucide-react';
+import { PROVIDERS, type ProviderId } from '@/providers/config';
 import { useI18n } from '@/i18n/i18n';
 
 const ASIDE_COPY: Record<ProviderId, string> = {
@@ -29,8 +28,11 @@ export function ProviderAside({ providerId }: { providerId: ProviderId }) {
         </div>
         <p className="mt-2.5 text-[11px] leading-relaxed text-content-default-secondary">
           {t(
-            'The messages you send, and the parts of your mailbox the assistant reads to answer you (such as message text and recipients), go to the AI provider you choose. Nothing is sent until you ask. Your mailbox session stays in your browser.',
+            'When you send a message, the current conversation and your assistant instructions go to the selected provider. This build does not access your mailbox.',
           )}
+        </p>
+        <p className="mt-2 text-[10.5px] leading-relaxed text-content-default-secondary">
+          {t('Start a new chat if you do not want your previous messages sent to a different provider.')}
         </p>
 
         <div className="my-3 h-px bg-border-default-secondary" />
@@ -61,33 +63,17 @@ export function ProviderAside({ providerId }: { providerId: ProviderId }) {
         </p>
       </div>
 
-      {providerId === 'codex' ? (
-        <div className="flex items-start gap-2.5 rounded-xl border border-border-default-secondary p-3.5">
-          <FlaskConical className="mt-0.5 size-4 shrink-0 text-content-warning-primary" aria-hidden="true" />
-          <div>
-            <p className="text-[11px] font-bold text-content-default-primary">
-              {t('Experimental')}
-            </p>
-            <p className="mt-1 text-[10.5px] leading-relaxed text-content-default-secondary">
-              {t(
-                "This uses OpenAI's Codex subscription endpoint through an unofficial client. Model access, limits and availability follow your account and may change without notice.",
-              )}
-            </p>
-          </div>
-        </div>
-      ) : (
-        <div className="rounded-xl border border-border-default-secondary p-3.5">
-          <p className="text-[11px] font-bold text-content-default-primary">
-            {t('One provider at a time')}
-          </p>
-          <p className="mt-1 text-[10.5px] leading-relaxed text-content-default-secondary">
-            {t(
-              'Switching the selection never overwrites another provider’s key, model, or session. This panel is editing {provider}.',
-              { provider: t(provider.name) },
-            )}
-          </p>
-        </div>
-      )}
+      <div className="rounded-xl border border-border-default-secondary p-3.5">
+        <p className="text-[11px] font-bold text-content-default-primary">
+          {t('One provider at a time')}
+        </p>
+        <p className="mt-1 text-[10.5px] leading-relaxed text-content-default-secondary">
+          {t(
+            'Switching the selection never overwrites another provider’s key, model, or session. This panel is editing {provider}.',
+            { provider: t(provider.name) },
+          )}
+        </p>
+      </div>
     </aside>
   );
 }

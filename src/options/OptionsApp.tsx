@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { useDemoStore } from '@/demo/store';
-import type { ProviderId } from '@/demo/types';
+import { useSettings } from '@/storage/settings-context';
+import { selectProvider } from '@/storage/settings';
+import type { ProviderId } from '@/providers/config';
 import { useI18n } from '@/i18n/i18n';
 import { cn } from '@/lib/utils';
 import { BrandMark } from '@/components/brand/brand-mark';
@@ -9,7 +10,6 @@ import { ThemeMenu } from '@/components/app/theme-menu';
 import { AgentSettings } from '@/components/options/agent-settings';
 import { DataPrivacy } from '@/components/options/data-privacy';
 import { OverviewCards } from '@/components/options/overview-cards';
-import { OwaCheck } from '@/components/options/owa-check';
 import { ProviderAside } from '@/components/providers/provider-aside';
 import { ProviderPanel } from '@/components/providers/provider-panel';
 import { ProviderSelect } from '@/components/providers/provider-select';
@@ -36,22 +36,20 @@ function scrollToSection(id: SectionId, behavior: ScrollBehavior = 'auto') {
 }
 
 export function OptionsApp() {
-  const { state, selectProvider } = useDemoStore();
+  const { state, loaded, failed, providerBusy } = useSettings();
   const { t } = useI18n();
   const [activeSection, setActiveSection] = useState<SectionId>('overview');
+  const [switchError, setSwitchError] = useState(false);
   const selectedProvider = state.selectedProvider;
-  const pending =
-    selectedProvider === 'codex' &&
-    state.profiles.codex.codex.phase === 'pending';
+  const pending = state.codex.phase === 'pending';
 
   useEffect(() => {
     const storedTarget = localStorage.getItem('owaagent:options-target');
     const hash = window.location.hash;
     const match = hash.match(/^#providers\/([a-z-]+)/);
     const target = match?.[1] ?? storedTarget;
-    if (isProviderId(target)) {
-      selectProvider(target);
-    }
+    if (!loaded) return;
+    if (isProviderId(target)) void selectProvider(target).catch(() => setSwitchError(true));
     const section = (match?.[1] ? 'providers' : hash.replace('#', '').split('/')[0]) as
       | SectionId
       | '';
@@ -76,7 +74,7 @@ export function OptionsApp() {
       }
     }
     localStorage.removeItem('owaagent:options-target');
-  }, [selectProvider]);
+  }, [loaded]);
 
   const navigate = (id: SectionId) => {
     setActiveSection(id);
@@ -84,9 +82,12 @@ export function OptionsApp() {
     scrollToSection(id);
   };
 
-  const changeProvider = (id: ProviderId) => {
-    selectProvider(id);
-    window.history.replaceState(null, '', `#providers/${id}`);
+  const changeProvider = async (id: ProviderId) => {
+    setSwitchError(false);
+    try {
+      if (await selectProvider(id)) window.history.replaceState(null, '', `#providers/${id}`);
+      else setSwitchError(true);
+    } catch { setSwitchError(true); }
   };
 
   useEffect(() => {
@@ -206,12 +207,13 @@ export function OptionsApp() {
                 <ProviderSelect
                   value={selectedProvider}
                   onChange={changeProvider}
-                  disabled={pending}
+                  disabled={!loaded || pending || providerBusy}
                 />
-                <ProviderPanel
+                {loaded ? <ProviderPanel
                   key={selectedProvider}
                   providerId={selectedProvider}
-                />
+                /> : <p role={failed ? 'alert' : 'status'}>{failed ? t('Could not save or load local data. Try again.') : t('Loading…')}</p>}
+                {switchError ? <p role="alert" className="text-xs text-content-negative-primary">{t('Could not switch providers. Try again when the current request has finished.')}</p> : null}
                 {pending ? (
                   <p className="rounded-lg bg-surface-warning-secondary px-3 py-2 text-[10.5px] leading-relaxed text-content-warning-on-secondary">
                     {t(
@@ -229,13 +231,10 @@ export function OptionsApp() {
               eyebrow={t('Agent')}
               title={t('How the assistant works')}
               description={t(
-                'Set a global voice, choose how dates and numbers look, and decide what can run without approval.',
+                'Set a global voice and choose how dates and numbers look.',
               )}
             />
-            <div className="grid items-start gap-5 min-[1100px]:grid-cols-[minmax(0,1fr)_minmax(300px,360px)]">
-              <AgentSettings />
-              <OwaCheck />
-            </div>
+            {loaded ? <div className="max-w-[600px]"><AgentSettings /></div> : null}
           </section>
 
           <section id="privacy" className="scroll-mt-28 md:scroll-mt-24">
@@ -243,7 +242,7 @@ export function OptionsApp() {
               eyebrow={t('Data & privacy')}
               title={t('Your data, in clear terms')}
               description={t(
-                'Mail is untrusted input. The assistant reads only what it needs, and nothing is sent to a provider until you ask.',
+                'Review what is sent to providers and what stays on this device.',
               )}
             />
             <DataPrivacy />
@@ -252,10 +251,6 @@ export function OptionsApp() {
 
         <footer className="mt-14 flex flex-wrap items-center justify-between gap-3 border-t border-border-default-secondary pt-5 text-[10.5px] text-content-default-secondary">
           <span>{t('Version {version} · Private build', { version: '0.1.0' })}</span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="size-1.5 rounded-full bg-surface-positive-primary" aria-hidden="true" />
-            {t('UI preview with mocked providers')}
-          </span>
         </footer>
       </main>
     </div>

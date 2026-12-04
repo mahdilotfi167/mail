@@ -1,6 +1,6 @@
 import { Direction } from 'radix-ui';
 import type { ReactNode } from 'react';
-import { DemoStoreProvider, useDemoStore } from '@/demo/store';
+import { SettingsProvider, useSettings } from '@/storage/settings-context';
 import { I18nProvider, useI18n } from '@/i18n/i18n';
 import { ThemeProvider } from '@/theme/theme';
 import { ToastProvider } from '@/components/ui/toast';
@@ -18,7 +18,7 @@ function DirectionAndUi({ children }: { children: ReactNode }) {
 }
 
 function LocaleFromSettings({ children }: { children: ReactNode }) {
-  const { state } = useDemoStore();
+  const { state } = useSettings();
   return (
     <I18nProvider
       calendar={state.agent.calendar}
@@ -32,10 +32,10 @@ function LocaleFromSettings({ children }: { children: ReactNode }) {
 
 export function AppProviders({ children }: { children: ReactNode }) {
   return (
-    <DemoStoreProvider>
+    <SettingsProvider>
       <ThemeProvider>
         <LocaleFromSettings>{children}</LocaleFromSettings>
       </ThemeProvider>
-    </DemoStoreProvider>
+    </SettingsProvider>
   );
 }

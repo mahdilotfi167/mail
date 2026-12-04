@@ -5,9 +5,9 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import type { ChatMessage, ToolCall } from '@/demo/types';
+import type { ChatMessage, ToolCall } from '@/app/types';
 import { useI18n } from '@/i18n/i18n';
-import { detectDirection, useLockedDirection } from '@/i18n/direction';
+import { detectDirection } from '@/i18n/direction';
 import { copyText } from '@/lib/clipboard';
 import { cn } from '@/lib/utils';
 import { AssistantAvatar } from '@/components/brand/brand-mark';
@@ -118,12 +118,6 @@ function AssistantParts({
   onToolRetry?: (tool: ToolCall) => void;
 }) {
   const { t } = useI18n();
-  const textParts = message.parts.filter((part) => part.type === 'text');
-  const latestText =
-    textParts.length > 0 && textParts[textParts.length - 1]?.type === 'text'
-      ? (textParts[textParts.length - 1] as { type: 'text'; text: string }).text
-      : '';
-  const direction = useLockedDirection(latestText, streaming);
   const empty = message.parts.length === 0;
 
   if (empty && streaming) {
@@ -138,7 +132,6 @@ function AssistantParts({
             <Reasoning
               key={`reasoning-${index}`}
               text={part.text}
-              seconds={part.seconds}
             />
           );
         }
@@ -160,7 +153,6 @@ function AssistantParts({
           return (
             <div
               key={`text-${index}`}
-              dir={streaming ? direction : undefined}
               aria-live={streaming ? 'polite' : undefined}
               aria-busy={streaming || undefined}
             >

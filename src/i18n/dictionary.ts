@@ -12,6 +12,57 @@
  * Category دسته‌بندی
  */
 export const fa: Record<string, string> = {
+  "Use OpenAI Codex": "استفاده از OpenAI Codex",
+  "Switch to your authorized Codex account to continue.": "برای ادامه، به حساب مجاز Codex خود بروید.",
+  "Enter an exact model ID to continue.": "برای ادامه، شناسهٔ دقیق مدل را وارد کنید.",
+  "Switch provider": "تغییر ارائه‌دهنده",
+  "Start a new chat if you do not want your previous messages sent to a different provider.": "اگر نمی‌خواهید پیام‌های قبلی به ارائه‌دهندهٔ دیگری ارسال شوند، گفت‌وگوی تازه‌ای آغاز کنید.",
+  "Could not save or load local data. Try again.": "ذخیره یا بارگیری داده‌های محلی ممکن نشد. دوباره تلاش کنید.",
+  "Could not switch providers. Try again when the current request has finished.": "تغییر ارائه‌دهنده ممکن نشد. پس از پایان درخواست جاری دوباره تلاش کنید.",
+  "Set a global voice and choose how dates and numbers look.": "لحن کلی و شیوهٔ نمایش تاریخ‌ها و اعداد را تعیین کنید.",
+  "Review what is sent to providers and what stays on this device.": "ببینید چه چیزهایی برای ارائه‌دهندگان ارسال می‌شود و چه چیزهایی روی این دستگاه می‌ماند.",
+  "Connect a provider to continue this conversation.": "برای ادامهٔ این گفت‌وگو یک ارائه‌دهنده متصل کنید.",
+  "Message the assistant…": "به دستیار پیام بدهید…",
+  "The assistant is replying.": "دستیار در حال پاسخ دادن است.",
+  "Connect a provider and choose a model to start chatting.": "برای شروع گفت‌وگو یک ارائه‌دهنده متصل و یک مدل انتخاب کنید.",
+  "Mailbox integration is not available in this build.": "اتصال به صندوق پستی در این نسخه در دسترس نیست.",
+  "Model limit unknown": "محدودیت مدل نامشخص است",
+  "Context is estimated. Usage and cost are shown only when the provider reports them.": "زمینهٔ گفت‌وگو تخمینی است. مصرف و هزینه فقط وقتی نمایش داده می‌شوند که ارائه‌دهنده آن‌ها را گزارش کند.",
+  "Reported tokens in this thread: {count}": "توکن‌های گزارش‌شده در این گفت‌وگو: {count}",
+  "Reported cost in this thread: {cost}": "هزینهٔ گزارش‌شده در این گفت‌وگو: {cost}",
+  "How can I help?": "چطور می‌توانم کمک کنم؟",
+  "Ask a question, draft a reply, or paste text to summarize or translate.": "سؤالی بپرسید، پاسخی بنویسید یا متنی را برای خلاصه‌سازی یا ترجمه وارد کنید.",
+  "Draft a professional email": "یک ایمیل حرفه‌ای بنویس",
+  "Help me write a reply": "در نوشتن پاسخ کمکم کن",
+  "Summarize text I provide": "متنی را که می‌فرستم خلاصه کن",
+  "Translate text I provide": "متنی را که می‌فرستم ترجمه کن",
+  "Tool chaining is not available in this build.": "اجرای زنجیره‌ای ابزارها در این نسخه در دسترس نیست.",
+  "Only chat requests and connection tests send prompts to your provider.": "فقط درخواست‌های گفت‌وگو و آزمایش اتصال، متن درخواست را به ارائه‌دهنده می‌فرستند.",
+  "When you send a message, the current conversation and your assistant instructions go to the selected provider. This build does not access your mailbox.": "وقتی پیامی می‌فرستید، گفت‌وگوی جاری و دستورهای دستیار به ارائه‌دهندهٔ انتخاب‌شده ارسال می‌شوند. این نسخه به صندوق پستی شما دسترسی ندارد.",
+  "Use HTTPS remotely or loopback HTTP locally. Do not include credentials, a query, or a fragment in the URL.": "برای سرور راه دور از HTTPS و برای سرور محلی از HTTP روی نشانی حلقهٔ محلی استفاده کنید. در نشانی، اطلاعات ورود، پارامتر پرس‌وجو یا قطعه قرار ندهید.",
+  "Wait for the current AI request to finish.": "صبر کنید تا درخواست جاری هوش مصنوعی تمام شود.",
+  "Provider disconnected. Chat history is untouched. Review Chrome’s extension site access to remove the remaining permission.": "ارائه‌دهنده قطع شد و تاریخچهٔ گفت‌وگو باقی ماند. برای حذف مجوز باقی‌مانده، دسترسی افزونه به سایت‌ها را در Chrome بررسی کنید.",
+  "Saved key · leave blank to keep it": "کلید ذخیره شده است؛ برای حفظ آن این فیلد را خالی بگذارید",
+  "Keep saved API key": "حفظ کلید API ذخیره‌شده",
+  "Remove saved API key": "حذف کلید API ذخیره‌شده",
+  "Site access required": "دسترسی به سایت لازم است",
+  "Allow provider site access to continue.": "برای ادامه، دسترسی به سایت ارائه‌دهنده را مجاز کنید.",
+  "The provider rejected your credentials. Check your API key or sign in again.": "ارائه‌دهنده اطلاعات ورود را رد کرد. کلید API را بررسی کنید یا دوباره وارد شوید.",
+  "Your Codex session has ended. Authorize with OpenAI again.": "نشست Codex پایان یافته است. دوباره با OpenAI مجوز بگیرید.",
+  "Could not start device sign-in. Enable it in your ChatGPT account or workspace settings, then try again.": "ورود با کد دستگاه آغاز نشد. آن را در تنظیمات حساب ChatGPT یا فضای کاری فعال کنید و دوباره تلاش کنید.",
+  "OpenAI authorization was denied. Start again.": "مجوز OpenAI رد شد. دوباره شروع کنید.",
+  "Could not finish OpenAI authorization. Start again.": "دریافت مجوز OpenAI تکمیل نشد. دوباره شروع کنید.",
+  "Codex could not serve this request. The backend may have changed, or your plan may not include this model.": "Codex نتوانست به این درخواست پاسخ دهد. شاید سرویس تغییر کرده باشد یا این مدل در طرح شما نباشد.",
+  "OpenAI did not list any Codex models. Retry model discovery or enter a model ID available to your account.": "OpenAI هیچ مدل Codex فهرست نکرد. دوباره مدل‌ها را بارگیری کنید یا شناسهٔ مدلی را وارد کنید که در حسابتان در دسترس است.",
+  "OpenRouter sign-in did not complete. Try again or paste an API key.": "ورود به OpenRouter کامل نشد. دوباره تلاش کنید یا کلید API را وارد کنید.",
+  "The provider reported a rate or usage limit. Check your allowance and try again.": "ارائه‌دهنده محدودیت تعداد یا میزان مصرف را گزارش کرد. سهمیه را بررسی کنید و دوباره تلاش کنید.",
+  "Could not reach the provider. Check the endpoint, your network, and site access.": "ارتباط با ارائه‌دهنده برقرار نشد. نشانی، شبکه و دسترسی به سایت را بررسی کنید.",
+  "The provider returned an unsupported response. Check the endpoint and model ID.": "پاسخ ارائه‌دهنده پشتیبانی نمی‌شود. نشانی و شناسهٔ مدل را بررسی کنید.",
+  "Could not load models. You can still enter an exact model ID.": "بارگیری مدل‌ها ممکن نشد. همچنان می‌توانید شناسهٔ دقیق مدل را وارد کنید.",
+  "The provider took too long to respond. Try again.": "پاسخ ارائه‌دهنده بیش از حد طول کشید. دوباره تلاش کنید.",
+  "The provider response exceeded the size limit.": "اندازهٔ پاسخ ارائه‌دهنده از حد مجاز بیشتر بود.",
+  "The model did not return a reply. Try again or choose another model.": "مدل پاسخی نداد. دوباره تلاش کنید یا مدل دیگری برگزینید.",
+  "The model answered but did not call the test tool. Plain chat is available; choose a different model for tools.": "مدل پاسخ داد اما ابزار آزمایشی را فراخوانی نکرد. گفت‌وگوی ساده ممکن است؛ برای ابزارها مدل دیگری انتخاب کنید.",
   // Shared chrome
   "AI Mail Agent": "دستیار هوشمند ایمیل",
   "Mail assistant": "دستیار ایمیل",
@@ -32,7 +83,6 @@ export const fa: Record<string, string> = {
   Manage: "مدیریت",
   "Open settings": "باز کردن تنظیمات",
   "Learn more": "بیشتر بدانید",
-  Experimental: "آزمایشی",
   Today: "امروز",
   Yesterday: "دیروز",
   "Previous 7 days": "۷ روز گذشته",
@@ -267,8 +317,6 @@ export const fa: Record<string, string> = {
     "ارائه‌دهنده قطع شد. تاریخچهٔ گفتگو دست‌نخورده است.",
   "Review Chrome's extension site access to remove the remaining permission.":
     "برای حذف مجوز باقی‌مانده، دسترسی سایت افزونه در کروم را بررسی کنید.",
-  "Unofficial OpenAI endpoint. It may change or stop working.":
-    "نقطهٔ پایانی غیررسمی OpenAI. ممکن است تغییر کند یا از کار بیفتد.",
   "Enter an API key to continue.": "برای ادامه کلید API را وارد کنید.",
   "Enter a base URL to continue.": "برای ادامه نشانی پایه را وارد کنید.",
   "Enter a model ID to continue.": "برای ادامه شناسهٔ مدل را وارد کنید.",
@@ -393,8 +441,6 @@ export const fa: Record<string, string> = {
 
   // Provider notes and validation
   "Provider notes": "یادداشت ارائه‌دهنده",
-  "This uses OpenAI's Codex subscription endpoint through an unofficial client. Model access, limits and availability follow your account and may change without notice.":
-    "این گزینه از نقطهٔ پایانی اشتراک Codex OpenAI از طریق یک کلاینت غیررسمی استفاده می‌کند. دسترسی به مدل، محدودیت‌ها و در دسترس بودن تابع حساب شماست و ممکن است بدون اطلاع تغییر کند.",
   "One provider at a time": "هر بار یک ارائه‌دهنده",
   "Switching the selection never overwrites another provider’s key, model, or session. This panel is editing {provider}.":
     "تغییر انتخاب هرگز کلید، مدل یا نشست ارائه‌دهندهٔ دیگر را بازنویسی نمی‌کند. این پنل در حال ویرایش {provider} است.",
@@ -423,7 +469,6 @@ export const fa: Record<string, string> = {
   "Your data, in clear terms": "داده‌های شما، به زبان ساده",
   "Mail is untrusted input. The assistant reads only what it needs, and nothing is sent to a provider until you ask.":
     "ایمیل ورودی غیرقابل‌اعتماد است. دستیار فقط چیزهایی را می‌خواند که لازم دارد و تا زمانی که نپرسید چیزی به ارائه‌دهنده فرستاده نمی‌شود.",
-  "UI preview with mocked providers": "پیش‌نمایش رابط با ارائه‌دهنده‌های شبیه‌سازی‌شده",
 
   // Time zones
   "Asia/Tehran": "آسیا/تهران",

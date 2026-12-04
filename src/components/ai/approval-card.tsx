@@ -9,7 +9,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useState } from 'react';
-import type { ApprovalRequest } from '@/demo/types';
+import type { ApprovalRequest } from '@/app/types';
 import { useI18n } from '@/i18n/i18n';
 import { detectDirection } from '@/i18n/direction';
 import { cn } from '@/lib/utils';

@@ -2,7 +2,7 @@ import { Check, Monitor, Moon, Sun } from 'lucide-react';
 import { useState } from 'react';
 import { useI18n } from '@/i18n/i18n';
 import { useTheme } from '@/theme/theme';
-import type { ThemeMode } from '@/demo/types';
+import type { ThemeMode } from '@/app/types';
 import {
   Popover,
   PopoverContent,

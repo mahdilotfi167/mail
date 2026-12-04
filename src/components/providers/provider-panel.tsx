@@ -7,7 +7,6 @@ import {
   Copy,
   Eye,
   EyeOff,
-  FlaskConical,
   Info,
   KeyRound,
   Loader2,
@@ -20,12 +19,13 @@ import {
   useRef,
   useState,
 } from 'react';
-import { providerReadiness, useDemoStore } from '@/demo/store';
-import {
-  PROVIDERS,
-  findModel,
-} from '@/demo/mock-data';
-import type { ProviderId } from '@/demo/types';
+import { useSettings, withProviderLock } from '@/storage/settings-context';
+import { containsProviderAccess, disconnectProvider, providerReadiness, saveCatalog, saveProfile, type ProviderForm } from '@/storage/settings';
+import { CODEX_VERIFICATION_URL, normalizeBaseURL, PROVIDERS, type ProviderId } from '@/providers/config';
+import { codexCommand } from '@/providers/codex/client';
+import { errorKey, ProviderError, requestProviderAccess, type ProviderErrorCode } from '@/providers/network';
+import { authorizeOpenRouter } from '@/providers/openrouter';
+import { listModels, testConnection as probeConnection } from '@/providers/registry';
 import { useI18n } from '@/i18n/i18n';
 import { copyText } from '@/lib/clipboard';
 import { openExternal } from '@/lib/navigation';
@@ -51,50 +51,25 @@ interface Notice {
   title: string;
 }
 
-interface FormState {
-  model: string;
-  apiKey: string;
-  baseURL: string;
-}
-
-function formFromProfile(profile: {
-  model: string;
-  apiKey: string;
-  baseURL: string;
-}): FormState {
-  return {
-    model: profile.model,
-    apiKey: profile.apiKey,
-    baseURL: profile.baseURL,
-  };
-}
-
-function isLoopback(hostname: string) {
-  return (
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1' ||
-    hostname === '[::1]' ||
-    hostname === '::1'
-  );
-}
+const formFromProfile = ({ model, baseURL }: Pick<ProviderForm, 'model' | 'baseURL'>): ProviderForm => ({ model, baseURL, apiKey: '' });
 
 function validBaseUrl(value: string): boolean {
   try {
-    const url = new URL(value);
-    if (url.protocol === 'https:') return true;
-    if (url.protocol === 'http:' && isLoopback(url.hostname)) return true;
-    return false;
+    normalizeBaseURL(value);
+    return true;
   } catch {
     return false;
   }
 }
 
 export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
-  const { state, selectedProfile, saveProvider, disconnectProvider, startCodexAuth, completeCodexAuth, cancelCodexAuth, failCodexAuth, setProviderAccess, markCatalogLoaded } = useDemoStore();
+  const { state, providerBusy } = useSettings();
+  const selectedProfile = state.profiles[providerId];
+  const { codex } = state;
   const { t, time } = useI18n();
   const provider = PROVIDERS[providerId];
   const readiness = providerReadiness(state, providerId);
-  const [form, setForm] = useState<FormState>(() => formFromProfile(selectedProfile));
+  const [form, setForm] = useState<ProviderForm>(() => formFromProfile(selectedProfile));
   const [notice, setNotice] = useState<Notice | null>(null);
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -104,9 +79,10 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
   const [codeCopied, setCodeCopied] = useState(false);
   const [disconnectOpen, setDisconnectOpen] = useState(false);
   const pendingCardRef = useRef<HTMLDivElement>(null);
-  const timers = useRef<number[]>([]);
+  const copyTimer = useRef<number>(undefined);
+  const testAbort = useRef<AbortController>(undefined);
 
-  const pending = providerId === 'codex' && selectedProfile.codex.phase === 'pending';
+  const pending = providerId === 'codex' && codex.phase === 'pending';
 
   useEffect(() => {
     if (!pending) return;
@@ -118,8 +94,7 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
 
   useEffect(() => {
     setForm(formFromProfile(selectedProfile));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [providerId, selectedProfile.savedAt, selectedProfile.codex.phase]);
+  }, [providerId, selectedProfile.savedAt, selectedProfile.baseURL, selectedProfile.model]);
 
   useEffect(() => {
     setNotice(null);
@@ -128,48 +103,31 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
 
   useEffect(
     () => () => {
-      for (const timer of timers.current) window.clearTimeout(timer);
+      window.clearTimeout(copyTimer.current);
+      testAbort.current?.abort();
     },
     [],
   );
 
   useEffect(() => {
-    if (
-      providerId !== 'codex' ||
-      selectedProfile.codex.phase !== 'pending' ||
-      !selectedProfile.codex.expiresAt
-    ) {
-      return;
-    }
-    const remaining = selectedProfile.codex.expiresAt - Date.now();
-    if (remaining <= 0) {
-      failCodexAuth('Authorization code expired. Start again.');
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      failCodexAuth('Authorization code expired. Start again.');
-    }, remaining);
-    return () => window.clearTimeout(timer);
-  }, [
-    providerId,
-    selectedProfile.codex.phase,
-    selectedProfile.codex.expiresAt,
-    failCodexAuth,
-  ]);
-
-  const schedule = (callback: () => void, delay: number) => {
-    const timer = window.setTimeout(callback, delay);
-    timers.current.push(timer);
-    return timer;
-  };
+    if (!pending || codex.phase !== 'pending') return;
+    const poll = () => { void codexCommand({ action: 'poll' }).catch(() => undefined); };
+    const interval = window.setInterval(poll, codex.intervalMs);
+    const expiry = window.setTimeout(poll, Math.max(0, codex.expiresAt - Date.now()));
+    poll();
+    return () => { window.clearInterval(interval); window.clearTimeout(expiry); };
+  }, [pending, codex]);
 
   const isDirty =
     form.model !== selectedProfile.model ||
-    form.apiKey !== selectedProfile.apiKey ||
+    Boolean(form.apiKey || form.clearKey) ||
     form.baseURL !== selectedProfile.baseURL;
 
-  const saved = selectedProfile.saved;
-  const codexPhase = selectedProfile.codex.phase;
+  const saved = selectedProfile.saved && (providerId !== 'codex' || codex.phase === 'connected');
+  const codexPhase = codex.phase;
+  const formLocked = pending || saving || testing || oauthBusy || providerBusy;
+  const formBase = providerId === 'custom' && validBaseUrl(form.baseURL) ? normalizeBaseURL(form.baseURL) : '';
+  const catalogMatches = providerId !== 'custom' || formBase === selectedProfile.baseURL;
 
   const loadDisabledReason = useMemo(() => {
     if (providerId === 'codex' && codexPhase !== 'connected') {
@@ -185,115 +143,141 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
     if (!form.model.trim()) {
       return t('Enter a model ID to continue.');
     }
-    if (providerId === 'openrouter' && !form.apiKey.trim()) {
+    if (providerId === 'openrouter' && !form.apiKey.trim() && !selectedProfile.hasKey) {
       return t('Enter an API key to continue.');
     }
     if (providerId === 'custom') {
       if (!form.baseURL.trim()) return t('Enter a base URL to continue.');
       if (!validBaseUrl(form.baseURL)) {
-        return t('Use HTTPS for remote endpoints. Loopback HTTP is allowed for local models.');
+        return t('Use HTTPS remotely or loopback HTTP locally. Do not include credentials, a query, or a fragment in the URL.');
       }
     }
     return null;
   };
 
-  const clearNotice = () => setNotice(null);
+  const fail = (error: unknown, fallback: ProviderErrorCode) => setNotice({ tone: 'negative', title: t(errorKey(error, fallback)) });
 
-  const save = () => {
+  const withAccess = async (fn: () => Promise<void>, fallback: ProviderErrorCode) => {
+    setNotice(null);
+    try {
+      // Start the optional host request synchronously in the click handler.
+      if (!await requestProviderAccess(providerId, formBase)) throw new ProviderError('permission');
+      if (!await withProviderLock(fn)) {
+        setNotice({ tone: 'warning', title: t('Wait for the current AI request to finish.') });
+      }
+    } catch (error) { fail(error, fallback); }
+  };
+
+  const save = async () => {
     const error = validate();
     if (error) {
       setNotice({ tone: 'negative', title: error });
       return;
     }
     setSaving(true);
-    setNotice(null);
-    schedule(() => {
-      if (providerId !== 'codex') setProviderAccess(providerId, true);
-      saveProvider(providerId, {
-        model: form.model.trim(),
-        apiKey: form.apiKey.trim(),
-        baseURL: form.baseURL.trim(),
-      });
-      setSaving(false);
+    await withAccess(async () => {
+      await saveProfile(providerId, form);
+      setForm(formFromProfile({ ...form, model: form.model.trim(), baseURL: formBase }));
       setNotice({
         tone: 'positive',
         title: t('Provider settings saved.'),
       });
-    }, 650);
+    }, 'storage');
+    setSaving(false);
   };
 
-  const authorizeCodex = () => {
-    clearNotice();
-    startCodexAuth();
+  const authorizeCodex = async () => {
+    setSaving(true);
+    await withAccess(async () => {
+      if (form.model.trim()) await saveProfile('codex', form);
+      await codexCommand({ action: 'start' });
+    }, 'codexDevice');
+    setSaving(false);
   };
 
-  const checkCodex = () => {
+  const checkCodex = async () => {
     setCheckingAuth(true);
-    schedule(() => {
-      completeCodexAuth();
-      setCheckingAuth(false);
-    }, 1150);
+    setNotice(null);
+    try { await codexCommand({ action: 'poll' }); }
+    catch (error) { fail(error, 'network'); }
+    finally { setCheckingAuth(false); }
   };
 
-  const cancelCodex = () => {
-    cancelCodexAuth();
-    setNotice({ tone: 'info', title: t('Authorization was cancelled.') });
+  const cancelCodex = async () => {
+    try {
+      await codexCommand({ action: 'cancel' });
+      setNotice({ tone: 'info', title: t('Authorization was cancelled.') });
+    } catch (error) { fail(error, 'storage'); }
   };
 
   const copyCode = async () => {
-    const code = selectedProfile.codex.userCode;
+    const code = codex.phase === 'pending' && codex.userCode;
     if (!code) return;
     if (await copyText(code)) {
       setCodeCopied(true);
-      schedule(() => setCodeCopied(false), 1600);
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCodeCopied(false), 1600);
     }
   };
 
-  const signInOpenRouter = () => {
+  const signInOpenRouter = async () => {
     setOauthBusy(true);
-    setNotice(null);
-    schedule(() => {
-      const key = 'sk-or-v1-oauth-9b3d7a1c4e2f8a6b';
+    await withAccess(async () => {
+      const key = await authorizeOpenRouter();
       setForm((current) => ({ ...current, apiKey: key }));
-      setProviderAccess('openrouter', true);
-      setOauthBusy(false);
       setNotice({
         tone: 'positive',
         title: t('Signed in with OpenRouter. Review your model and save.'),
       });
-    }, 1150);
+    }, 'oauth');
+    setOauthBusy(false);
   };
 
-  const testConnection = () => {
-    if (!saved || isDirty || testing) return;
-    const model = findModel(providerId, selectedProfile.model);
-    if (model?.tools === false) {
-      setNotice({
-        tone: 'negative',
-        title: t('This model cannot call tools. The agent may not work correctly.'),
-      });
-      return;
-    }
+  const testConnection = async () => {
+    if (!saved || isDirty || formLocked) return;
     setTesting(true);
     setNotice({ tone: 'info', title: t('Testing the model and tool calling…') });
-    schedule(() => {
-      setTesting(false);
-      setNotice({
-        tone: 'positive',
-        title: t(
-          "Connection works. The model answered and called a test tool. You're ready to chat.",
-        ),
+    const controller = new AbortController();
+    testAbort.current = controller;
+    try {
+      const ran = await withProviderLock(async () => {
+        await probeConnection(providerId, controller.signal);
+        setNotice({ tone: 'positive', title: t("Connection works. The model answered and called a test tool. You're ready to chat.") });
       });
-    }, 1650);
+      if (!ran) setNotice({ tone: 'warning', title: t('Wait for the current AI request to finish.') });
+    } catch (error) {
+      if (!controller.signal.aborted) fail(error, providerId === 'codex' ? 'codexBackend' : 'response');
+    } finally {
+      testAbort.current = undefined;
+      setTesting(false);
+    }
   };
 
-  const disconnect = () => {
-    disconnectProvider(providerId);
+  const disconnect = async () => {
     setDisconnectOpen(false);
-    setNotice({
-      tone: 'info',
-      title: t('Provider disconnected. Chat history is untouched.'),
-    });
+    try {
+      const ran = await withProviderLock(async () => {
+        const revoked = await disconnectProvider(providerId);
+        setNotice({ tone: revoked ? 'info' : 'warning', title: revoked
+          ? t('Provider disconnected. Chat history is untouched.')
+          : t('Provider disconnected. Chat history is untouched. Review Chrome’s extension site access to remove the remaining permission.') });
+      });
+      if (!ran) setNotice({ tone: 'warning', title: t('Wait for the current AI request to finish.') });
+    } catch (error) { fail(error, 'storage'); }
+  };
+
+  const discover = async (explicit: boolean, signal: AbortSignal) => {
+    const useSaved = !form.apiKey && !form.clearKey && catalogMatches;
+    const request = explicit ? requestProviderAccess(providerId, formBase) : containsProviderAccess(providerId, formBase);
+    if (!await request) {
+      if (!explicit) return;
+      throw new ProviderError('permission');
+    }
+    signal.throwIfAborted();
+    const models = await listModels(providerId, form, signal);
+    signal.throwIfAborted();
+    if (useSaved && (selectedProfile.saved || providerId !== 'custom')) await saveCatalog(providerId, formBase, models);
+    return models;
   };
 
   const statusLabel = t(readiness.labelKey);
@@ -322,7 +306,7 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
 
   const showDisconnect =
     !pending &&
-    (providerId === 'codex' ? codexPhase === 'connected' : saved);
+    (providerId === 'codex' ? codexPhase === 'connected' || selectedProfile.saved || selectedProfile.hostAccess : saved || selectedProfile.hostAccess);
 
   return (
     <>
@@ -330,17 +314,9 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
         <div className="flex items-start gap-3 border-b border-border-default-secondary p-5">
           <ProviderMark provider={providerId} size="lg" />
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[17px] font-bold leading-tight text-content-default-primary">
-                {t(provider.name)}
-              </h2>
-              {providerId === 'codex' ? (
-                <span className="inline-flex items-center gap-1 rounded-full border border-border-default-secondary px-2 py-0.5 text-[10px] font-medium text-content-default-secondary">
-                  <FlaskConical className="size-3" aria-hidden="true" />
-                  {t('Experimental')}
-                </span>
-              ) : null}
-            </div>
+            <h2 className="text-[17px] font-bold leading-tight text-content-default-primary">
+              {t(provider.name)}
+            </h2>
             <p className="mt-1 text-[12px] leading-relaxed text-content-default-secondary">
               {providerId === 'codex'
                 ? t(
@@ -375,9 +351,9 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
                         {t('Authorized with OpenAI')}
                       </p>
                       <p className="mt-0.5 text-[11.5px] leading-relaxed text-content-positive-on-secondary">
-                        {selectedProfile.codex.email ?? t('Your ChatGPT account')}
-                        {selectedProfile.codex.plan
-                          ? ` · ${t('Plan: {plan}', { plan: selectedProfile.codex.plan })}`
+                         {codex.email ?? t('Your ChatGPT account')}
+                         {codex.plan
+                           ? ` · ${t('Plan: {plan}', { plan: codex.plan })}`
                           : ''}
                       </p>
                       <p className="mt-1.5 text-[10.5px] leading-relaxed text-content-positive-on-secondary">
@@ -418,7 +394,7 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
                         dir="ltr"
                         className="font-mono text-[20px] font-bold tracking-[0.14em] text-content-default-primary"
                       >
-                        {selectedProfile.codex.userCode ?? '••••-••••'}
+                         {codex.userCode}
                       </code>
                       <button
                         type="button"
@@ -436,12 +412,7 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
                     <Button
                       type="button"
                       variant="primary"
-                      onClick={() =>
-                        openExternal(
-                          selectedProfile.codex.verificationUrl ??
-                            'https://auth.openai.com/codex/device',
-                        )
-                      }
+                       onClick={() => openExternal(CODEX_VERIFICATION_URL)}
                     >
                       {t('Open OpenAI authorization')}
                       <ArrowUpRight data-mirror-rtl aria-hidden="true" />
@@ -452,9 +423,7 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
                     {t(
                       'Code expires at {time}. You can close this page; approval checks continue in the background.',
                       {
-                        time: selectedProfile.codex.expiresAt
-                          ? time(selectedProfile.codex.expiresAt)
-                          : '—',
+                         time: time(codex.expiresAt),
                       },
                     )}
                   </p>
@@ -474,7 +443,6 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
                       size="sm"
                       variant="ghost"
                       onClick={cancelCodex}
-                      disabled={checkingAuth}
                     >
                       {t('Cancel authorization')}
                     </Button>
@@ -489,22 +457,13 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
                     </p>
                     <p className="mt-0.5 text-[11.5px] leading-relaxed">
                       {t(
-                        selectedProfile.codex.error ??
+                         codex.error ??
                           'Something went wrong. Try again.',
                       )}
                     </p>
                   </div>
                 </div>
-              ) : (
-                <div className="flex items-start gap-2.5 rounded-xl border border-border-default-secondary bg-surface-default-secondary/60 p-3">
-                  <Info className="mt-0.5 size-4 shrink-0 text-content-default-secondary" aria-hidden="true" />
-                  <p className="text-[11px] leading-relaxed text-content-default-secondary">
-                    {t(
-                      'Unofficial OpenAI endpoint. It may change or stop working.',
-                    )}
-                  </p>
-                </div>
-              )}
+              ) : null}
             </>
           ) : null}
 
@@ -516,7 +475,7 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
                 className="w-full justify-start"
                 onClick={signInOpenRouter}
                 loading={oauthBusy}
-                disabled={pending}
+                 disabled={formLocked}
               >
                 <span className="flex size-6 items-center justify-center rounded-full bg-surface-brand-secondary">
                   <ProviderMark provider="openrouter" size="xs" />
@@ -546,7 +505,9 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
               </label>
               <input
                 id={`base-url-${providerId}`}
-                value={form.baseURL}
+                 value={form.baseURL}
+                 disabled={formLocked}
+                 maxLength={2048}
                 onChange={(event) =>
                   setForm((current) => ({ ...current, baseURL: event.target.value }))
                 }
@@ -577,13 +538,15 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
                   id={`api-key-${providerId}`}
                   type={showKey ? 'text' : 'password'}
                   value={form.apiKey}
+                  disabled={formLocked}
+                  maxLength={8192}
                   onChange={(event) =>
-                    setForm((current) => ({ ...current, apiKey: event.target.value }))
+                    setForm((current) => ({ ...current, apiKey: event.target.value, clearKey: false }))
                   }
                   autoComplete="off"
                   spellCheck={false}
                   dir="ltr"
-                  placeholder={providerId === 'custom' ? t('Optional') : 'sk-or-v1-…'}
+                  placeholder={selectedProfile.hasKey && !form.clearKey && catalogMatches ? t('Saved key · leave blank to keep it') : providerId === 'custom' ? t('Optional') : 'sk-or-v1-…'}
                   className="h-10 w-full rounded-[10px] border border-border-default-primary bg-surface-default-primary pe-16 ps-3 font-mono text-[12px] text-content-default-primary placeholder:text-content-default-tertiary "
                 />
                 <button
@@ -600,6 +563,11 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
                   {showKey ? t('Hide') : t('Show')}
                 </button>
               </div>
+              {providerId === 'custom' && selectedProfile.hasKey && catalogMatches ? (
+                <Button type="button" size="sm" variant="ghost" disabled={formLocked} onClick={() => setForm(current => ({ ...current, apiKey: '', clearKey: !current.clearKey }))}>
+                  {form.clearKey ? t('Keep saved API key') : t('Remove saved API key')}
+                </Button>
+              ) : null}
               <p className="mt-1.5 text-[10.5px] leading-relaxed text-content-default-secondary">
                 {t(
                   'Stored locally in this extension, never included in exports.',
@@ -615,11 +583,12 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
             onChange={(model) =>
               setForm((current) => ({ ...current, model }))
             }
-            loaded={selectedProfile.catalogLoaded}
-            hostAccess={selectedProfile.hostAccess}
-            onLoaded={() => markCatalogLoaded(providerId)}
-            onRequestAccess={() => setProviderAccess(providerId, true)}
-            disabled={pending || saving}
+            catalog={catalogMatches && !form.apiKey && !form.clearKey ? selectedProfile.catalog : undefined}
+            hostAccess={catalogMatches && selectedProfile.hostAccess}
+            onLoad={discover}
+            source={[form.baseURL, form.apiKey, form.clearKey, selectedProfile.savedAt, codexPhase].join('\0')}
+            canAutoLoad={catalogMatches && selectedProfile.hostAccess && !form.apiKey && !form.clearKey && (providerId === 'codex' || selectedProfile.saved)}
+            disabled={formLocked}
             loadDisabledReason={loadDisabledReason}
           />
 
@@ -631,7 +600,7 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
               className="sm:min-w-40"
               onClick={primaryAction}
               loading={saving}
-              disabled={pending || checkingAuth || oauthBusy || testing}
+              disabled={formLocked || checkingAuth}
             >
               {saving ? t('Saving…') : primaryLabel}
               {saving ? null : (
@@ -645,7 +614,7 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
                 size="lg"
                 onClick={testConnection}
                 loading={testing}
-                disabled={!saved || isDirty || pending || saving || oauthBusy}
+                disabled={!saved || !selectedProfile.model || !selectedProfile.hostAccess || isDirty || formLocked}
               >
                 {t('Test connection')}
               </Button>
@@ -663,8 +632,9 @@ export function ProviderPanel({ providerId }: { providerId: ProviderId }) {
             <>
               <Separator />
               <button
-                type="button"
-                onClick={() => setDisconnectOpen(true)}
+                 type="button"
+                 onClick={() => setDisconnectOpen(true)}
+                 disabled={formLocked}
                 className="inline-flex items-center gap-1.5 rounded-md px-1 py-1 text-[11px] font-medium text-content-negative-primary hover:underline"
               >
                 <LogOut className="size-3.5" aria-hidden="true" />

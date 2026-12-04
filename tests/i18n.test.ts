@@ -2,11 +2,9 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { fa } from '../src/i18n/dictionary';
-import {
-  PROVIDERS,
-  SUGGESTIONS,
-  SECONDARY_SUGGESTIONS,
-} from '../src/demo/mock-data';
+import { PROVIDERS } from '../src/providers/config';
+import { SUGGESTIONS } from '../src/components/ai/empty-state';
+import { ERRORS } from '../src/providers/network';
 
 function sourceFiles(directory: string): string[] {
   const files: string[] = [];
@@ -58,8 +56,8 @@ describe('Persian dictionary', () => {
         provider.detail,
       ]),
       ...SUGGESTIONS.map((suggestion) => suggestion.label),
-      ...SECONDARY_SUGGESTIONS,
-      'Summarize in English',
+      ...Object.values(ERRORS),
+      'Site access required',
       'Awaiting approval',
       'Authorized',
       'Configured',

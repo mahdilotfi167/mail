@@ -5,8 +5,9 @@
   "default_locale": "en",
   "version": "0.1.0",
   "minimum_chrome_version": "127",
-  "permissions": ["sidePanel"],
+  "permissions": ["sidePanel", "storage", "alarms", "identity"],
   "host_permissions": ["https://email.bluteam.ir/*"],
+  "optional_host_permissions": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*", "http://[::1]/*"],
   "action": {
     "default_title": "__MSG_actionTitle__",
     "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png" }

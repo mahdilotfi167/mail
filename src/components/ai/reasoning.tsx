@@ -6,12 +6,10 @@ import { detectDirection } from '@/i18n/direction';
 
 export function Reasoning({
   text,
-  seconds,
 }: {
   text: string;
-  seconds: number;
 }) {
-  const { t, number } = useI18n();
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
 
   return (
@@ -25,7 +23,7 @@ export function Reasoning({
         className="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-1.5 text-[11.5px] text-content-default-secondary transition-colors hover:bg-surface-default-secondary hover:text-content-default-primary"
       >
         <Brain className="size-3.5" aria-hidden="true" />
-        <span>{t('Thought for {seconds}s', { seconds: number(seconds) })}</span>
+        <span>{t('Reasoning')}</span>
         <ChevronDown
           className="size-3 transition-transform group-data-[state=open]/reasoning:rotate-180"
           aria-hidden="true"
@@ -33,7 +31,7 @@ export function Reasoning({
       </CollapsiblePrimitive.Trigger>
       <CollapsiblePrimitive.Content className="overflow-hidden">
         <p
-          className="my-2 border-s-2 border-border-default-secondary ps-3 font-content text-[12px] leading-relaxed text-content-default-secondary"
+          className="my-2 whitespace-pre-wrap break-words border-s-2 border-border-default-secondary ps-3 font-content text-[12px] leading-relaxed text-content-default-secondary"
           dir={detectDirection(text)}
         >
           {text}

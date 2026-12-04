@@ -1,5 +1,5 @@
 import { ArrowUpRight, ShieldCheck } from 'lucide-react';
-import { PROVIDER_IDS, PROVIDERS } from '@/demo/mock-data';
+import { PROVIDER_IDS, PROVIDERS } from '@/providers/config';
 import { useI18n } from '@/i18n/i18n';
 import { openOptionsAt } from '@/lib/navigation';
 import { ProviderMark } from '@/components/brand/provider-mark';
@@ -16,7 +16,7 @@ export function ConnectCard() {
       </h2>
       <p className="mt-2 max-w-sm text-center text-[12.5px] leading-relaxed text-content-default-secondary">
         {t(
-          'Choose a provider so the assistant can read your mailbox. Setup takes about a minute.',
+          'Connect a provider and choose a model to start chatting.',
         )}
       </p>
 
@@ -34,11 +34,6 @@ export function ConnectCard() {
               <span className="min-w-0 flex-1">
                 <span className="block text-[13px] font-bold text-content-default-primary">
                   {t(provider.name)}
-                  {id === 'codex' ? (
-                    <span className="ms-1.5 rounded-full border border-border-default-secondary px-1.5 py-0.5 align-middle text-[9px] font-medium text-content-default-secondary">
-                      {t('Experimental')}
-                    </span>
-                  ) : null}
                 </span>
                 <span className="mt-0.5 block text-[10.5px] leading-snug text-content-default-secondary">
                   {t(provider.description)}
@@ -56,7 +51,7 @@ export function ConnectCard() {
 
       <div className="mt-5 flex items-center gap-1.5 text-[10.5px] text-content-default-secondary">
         <ShieldCheck className="size-3.5" aria-hidden="true" />
-        {t('Your mailbox session stays in your browser.')}
+        {t('Mailbox integration is not available in this build.')}
       </div>
     </div>
   );

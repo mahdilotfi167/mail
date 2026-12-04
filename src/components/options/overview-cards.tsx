@@ -1,14 +1,11 @@
 import {
-  ArrowRight,
-  CheckCircle2,
   Mailbox,
-  RefreshCw,
   Settings2,
   Sparkles,
 } from 'lucide-react';
-import { useState } from 'react';
-import { providerReadiness, useDemoStore } from '@/demo/store';
-import { PROVIDERS, findModel } from '@/demo/mock-data';
+import { useSettings } from '@/storage/settings-context';
+import { providerReadiness } from '@/storage/settings';
+import { PROVIDERS } from '@/providers/config';
 import { useI18n } from '@/i18n/i18n';
 import { ProviderMark } from '@/components/brand/provider-mark';
 import { Button } from '@/components/ui/button';
@@ -16,26 +13,12 @@ import { Card } from '@/components/ui/card';
 import { StatusPill } from '@/components/ui/status-pill';
 
 export function OverviewCards({ onManage }: { onManage: () => void }) {
-  const { state, runOwaCheck } = useDemoStore();
-  const { t, relative } = useI18n();
-  const [checking, setChecking] = useState(false);
+  const { state } = useSettings();
+  const { t } = useI18n();
   const provider = PROVIDERS[state.selectedProvider];
   const readiness = providerReadiness(state, state.selectedProvider);
-  const model = findModel(
-    state.selectedProvider,
-    state.profiles[state.selectedProvider].model,
-  );
-  const { owa } = state;
-  const healthy = owa.connected && owa.canary;
-
-  const check = async () => {
-    setChecking(true);
-    try {
-      await runOwaCheck();
-    } finally {
-      setChecking(false);
-    }
-  };
+  const profile = state.profiles[state.selectedProvider];
+  const model = profile.catalog?.find(item => item.id === profile.model);
 
   return (
     <section id="overview" className="scroll-mt-28 md:scroll-mt-24">
@@ -65,7 +48,7 @@ export function OverviewCards({ onManage }: { onManage: () => void }) {
                 className="truncate font-mono text-[10.5px] text-content-default-secondary"
                 dir="ltr"
               >
-                {model?.name ?? state.profiles[state.selectedProvider].model ?? '—'}
+                {model?.name ?? (profile.model || '—')}
               </p>
             </div>
           </div>
@@ -97,50 +80,10 @@ export function OverviewCards({ onManage }: { onManage: () => void }) {
             <p className="text-[11px] font-bold uppercase tracking-[0.08em] text-content-default-secondary">
               {t('Mailbox connection')}
             </p>
-            <StatusPill
-              tone={healthy ? 'positive' : 'warning'}
-              label={healthy ? t('Session active') : t('Session expired')}
-              className="ms-auto"
-            />
           </div>
-
-          <div className="mt-4 flex items-center gap-2">
-            <CheckCircle2
-              className={
-                healthy
-                  ? 'size-4 text-content-positive-primary'
-                  : 'size-4 text-content-warning-primary'
-              }
-              aria-hidden="true"
-            />
-            <p className="text-[14px] font-bold text-content-default-primary">
-              {t('Connected to {host}', { host: 'email.bluteam.ir' })}
-            </p>
-          </div>
-          <p className="mt-1 text-[10.5px] text-content-default-secondary">
-            {t('Server version {version}', { version: owa.serverVersion })} ·{' '}
-            {t('Last checked {time}', { time: relative(owa.lastCheckedAt) })}
+          <p className="mt-4 text-[12px] text-content-default-secondary">
+            {t('Mailbox integration is not available in this build.')}
           </p>
-
-          <div className="mt-4 flex items-center justify-between gap-2 border-t border-border-default-secondary pt-3">
-            <p className="text-[10.5px] text-content-default-secondary">
-              {healthy
-                ? t('Mailbox session is active.')
-                : t('Sign in to OWA to reconnect.')}
-            </p>
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className="h-8 px-2 text-[11px] text-content-brand-primary"
-              onClick={() => void check()}
-              loading={checking}
-            >
-              {checking ? null : <RefreshCw aria-hidden="true" />}
-              {t('Check connection')}
-              <ArrowRight data-mirror-rtl aria-hidden="true" />
-            </Button>
-          </div>
         </Card>
       </div>
     </section>

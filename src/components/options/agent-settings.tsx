@@ -7,13 +7,12 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import { useDemoStore } from '@/demo/store';
-import type { AgentSettings } from '@/demo/types';
+import { useSettings } from '@/storage/settings-context';
+import { saveAgentSettings, type AgentSettings } from '@/storage/settings';
 import { useI18n } from '@/i18n/i18n';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/input';
-import { Switch } from '@/components/ui/switch';
 import {
   Select,
   SelectContent,
@@ -33,11 +32,12 @@ type CalendarValue = AgentSettings['calendar'];
 type DigitsValue = AgentSettings['digits'];
 
 export function AgentSettings() {
-  const { state, saveAgentSettings } = useDemoStore();
+  const { state } = useSettings();
   const { t } = useI18n();
   const [form, setForm] = useState<AgentSettings>(state.agent);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [error, setError] = useState(false);
 
   useEffect(() => {
     setForm(state.agent);
@@ -62,17 +62,17 @@ export function AgentSettings() {
     setForm((current) => ({ ...current, [key]: value }));
   };
 
-  const save = () => {
+  const save = async () => {
     setSaving(true);
-    window.setTimeout(() => {
-      saveAgentSettings({
+    setError(false);
+    try {
+      await saveAgentSettings({
         ...form,
-        maxSteps: Math.max(1, Math.min(30, Number(form.maxSteps) || 12)),
+        maxSteps: Math.max(1, Math.min(30, Math.round(Number(form.maxSteps) || 12))),
       });
-      setSaving(false);
       setSaved(true);
-      window.setTimeout(() => setSaved(false), 2400);
-    }, 450);
+    } catch { setError(true); }
+    finally { setSaving(false); }
   };
 
   return (
@@ -104,6 +104,7 @@ export function AgentSettings() {
           <Textarea
             id="agent-instructions"
             value={form.instructions}
+            maxLength={16_000}
             onChange={(event) => update('instructions', event.target.value)}
             placeholder={t('Signature, tone, languages…')}
             dir="auto"
@@ -130,7 +131,7 @@ export function AgentSettings() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {TIME_ZONES.map((zone) => (
+                {[...new Set([state.agent.timeZone, ...TIME_ZONES])].map((zone) => (
                   <SelectItem key={zone} value={zone} textValue={zone}>
                     <span dir="ltr" className="font-mono text-[12px]">
                       {zone}
@@ -157,6 +158,7 @@ export function AgentSettings() {
               min={1}
               max={30}
               value={form.maxSteps}
+              disabled
               onChange={(event) =>
                 update('maxSteps', Number(event.target.value))
               }
@@ -165,7 +167,7 @@ export function AgentSettings() {
             />
             <p className="mt-1.5 text-[10.5px] leading-relaxed text-content-default-secondary">
               {t(
-                'More steps allow longer tool chains. The default is 12.',
+                  'Tool chaining is not available in this build.',
               )}
             </p>
           </div>
@@ -192,26 +194,6 @@ export function AgentSettings() {
               { value: 'latin', label: t('Latin') },
             ]}
           />
-        </div>
-
-        <div className="rounded-xl border border-border-default-secondary bg-surface-default-secondary/40 p-4">
-          <div className="flex items-start justify-between gap-4">
-            <div>
-              <p className="text-[12.5px] font-medium text-content-default-primary">
-                {t('Auto-approve moves and flags')}
-              </p>
-              <p className="mt-1 max-w-md text-[10.5px] leading-relaxed text-content-default-secondary">
-                {t('Sending always requires approval in this version.')}
-              </p>
-            </div>
-            <Switch
-              checked={form.autoApproveMoves}
-              onCheckedChange={(checked) =>
-                update('autoApproveMoves', checked)
-              }
-              aria-label={t('Auto-approve moves and flags')}
-            />
-          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-3 border-t border-border-default-secondary pt-4">
@@ -250,6 +232,7 @@ export function AgentSettings() {
             </span>
           ) : null}
         </div>
+        {error ? <p role="alert" className="text-xs text-content-negative-primary">{t('Could not save or load local data. Try again.')}</p> : null}
       </div>
     </div>
   );
