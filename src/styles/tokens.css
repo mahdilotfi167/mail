@@ -1,0 +1,144 @@
+/*
+ * AI Mail Agent — role tokens.
+ *
+ * Raw colour values live only in this file. Components use role utilities
+ * (bg-surface-default-secondary, text-content-default-secondary, …).
+ * The palette is contrast-checked in both themes (see PLAN.md §4.1).
+ */
+
+:root {
+  /* Surfaces */
+  --surface-default-primary: #ffffff;
+  --surface-default-secondary: #f2f5f6;
+  --surface-brand-primary: #2569c8;
+  --surface-brand-secondary: #edf4fc;
+  --surface-positive-primary: #00ab84;
+  --surface-positive-secondary: #e5f7f4;
+  --surface-negative-primary: #fe3259;
+  --surface-negative-secondary: #fff0f2;
+  --surface-warning-primary: #ffd100;
+  --surface-warning-secondary: #fff8db;
+  --surface-special-secondary: #f2f1f9;
+
+  /* Content */
+  --content-brand-on-primary: #ffffff;
+  --content-brand-primary: #2569c8;
+  --content-brand-on-secondary: #2366c6;
+  --content-default-primary: #253035;
+  --content-default-secondary: #587381;
+  --content-default-tertiary: #a2b5be;
+  --content-positive-primary: #00775b;
+  --content-positive-on-secondary: #00775b;
+  --content-negative-primary: #d6002a;
+  --content-negative-on-secondary: #d6002a;
+  --content-warning-primary: #806900;
+  --content-warning-on-secondary: #806900;
+  --content-warning-on-primary: #253035;
+  --content-special-primary: #312a5a;
+
+  /* Borders and focus */
+  --border-default-primary: #718e9c;
+  --border-default-secondary: #e4eaec;
+  --border-brand-primary: #2569c8;
+  --focus-ring: #2569c8;
+  --focus-halo: rgba(37, 105, 200, 0.16);
+
+  /* Effects */
+  --overlay: rgba(12, 16, 17, 0.5);
+  --pressed: rgba(12, 16, 17, 0.08);
+  --skeleton-from: #d9e1e4;
+  --skeleton-to: #f2f5f6;
+
+  /* Shape */
+  --radius: 10px;
+  --radius-card: 12px;
+  --radius-lg: 16px;
+  --radius-sheet: 20px;
+
+  /* Typography */
+  --font-persian: "Vazirmatn Variable", "Noto Sans Arabic", Tahoma, sans-serif;
+  --font-content: "Inter", var(--font-persian), system-ui, sans-serif;
+  --font-ui: var(--font-content);
+  --font-mono: "JetBrains Mono", var(--font-persian), ui-monospace, monospace;
+
+  /* shadcn variable bridge */
+  --background: var(--surface-default-primary);
+  --foreground: var(--content-default-primary);
+  --card: var(--surface-default-primary);
+  --card-foreground: var(--content-default-primary);
+  --popover: var(--surface-default-primary);
+  --popover-foreground: var(--content-default-primary);
+  --primary: var(--surface-brand-primary);
+  --primary-foreground: var(--content-brand-on-primary);
+  --secondary: var(--surface-default-secondary);
+  --secondary-foreground: var(--content-default-primary);
+  --muted: var(--surface-default-secondary);
+  --muted-foreground: var(--content-default-secondary);
+  --accent: var(--surface-brand-secondary);
+  --accent-foreground: var(--content-brand-on-secondary);
+  --destructive: var(--surface-negative-primary);
+  --destructive-foreground: #ffffff;
+  --border: var(--border-default-secondary);
+  --input: var(--border-default-primary);
+  --ring: var(--focus-ring);
+  --sidebar: var(--surface-default-secondary);
+  --sidebar-foreground: var(--content-default-primary);
+  --sidebar-primary: var(--surface-brand-primary);
+  --sidebar-primary-foreground: var(--content-brand-on-primary);
+  --sidebar-accent: var(--surface-brand-secondary);
+  --sidebar-accent-foreground: var(--content-brand-on-secondary);
+  --sidebar-border: var(--border-default-secondary);
+  --sidebar-ring: var(--focus-ring);
+
+  color-scheme: light;
+}
+
+.dark {
+  /* Surfaces */
+  --surface-default-primary: #1b2028;
+  --surface-default-secondary: #2b3340;
+  --surface-brand-primary: #75aaeb;
+  --surface-brand-secondary: #2b3340;
+  --surface-positive-primary: #00bd92;
+  --surface-positive-secondary: #00392d;
+  --surface-negative-primary: #ff627f;
+  --surface-negative-secondary: #6c232b;
+  --surface-warning-primary: #ffd824;
+  --surface-warning-secondary: #403400;
+  --surface-special-secondary: #2e2b40;
+
+  /* Content */
+  --content-brand-on-primary: #1b2028;
+  --content-brand-primary: #75aaeb;
+  --content-brand-on-secondary: #93bcf0;
+  --content-default-primary: #e4eaec;
+  --content-default-secondary: #a2b5be;
+  --content-default-tertiary: #718e9c;
+  --content-positive-primary: #00bd92;
+  --content-positive-on-secondary: #aee5dd;
+  --content-negative-primary: #ff627f;
+  --content-negative-on-secondary: #ffc2cd;
+  --content-warning-primary: #ffeb92;
+  --content-warning-on-secondary: #ffeb92;
+  --content-warning-on-primary: #253035;
+  --content-special-primary: #f0d292;
+
+  /* Borders and focus */
+  --border-default-primary: #718e9c;
+  --border-default-secondary: #253035;
+  --border-brand-primary: #75aaeb;
+  --focus-ring: #75aaeb;
+  --focus-halo: rgba(117, 170, 235, 0.22);
+
+  /* Effects */
+  --overlay: rgba(12, 16, 17, 0.7);
+  --pressed: rgba(12, 16, 17, 0.18);
+  --skeleton-from: #4a5f6a;
+  --skeleton-to: #253035;
+
+  color-scheme: dark;
+}
+
+:root:lang(fa) {
+  --font-ui: var(--font-persian);
+}

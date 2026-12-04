@@ -1,9 +1,15 @@
+import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@/index.css';
+import { AppProviders } from '@/app/providers';
+import { SidePanelApp } from '@/sidepanel/SidePanelApp';
+
+document.documentElement.dataset.surface = 'sidepanel';
 
 createRoot(document.getElementById('root')!).render(
-  <main className="space-y-2 p-6">
-    <h1 className="text-xl font-bold">AI Mail Agent</h1>
-    <p>Mailbox and AI provider connections are not configured in this build.</p>
-  </main>,
+  <StrictMode>
+    <AppProviders>
+      <SidePanelApp />
+    </AppProviders>
+  </StrictMode>,
 );
