@@ -1,0 +1,23 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/owa/service.svc",
+    "action": "GetCalendarFolders",
+    "actionInQuery": true,
+    "payloadMode": "url-post-data-header",
+    "headerNames": [
+      "action",
+      "content-type",
+      "x-owa-canary",
+      "x-owa-urlpostdata",
+      "x-owa-correlationid",
+      "x-owa-clientbuildversion",
+      "x-requested-with"
+    ],
+    "body": {}
+  },
+  "response": {
+    "status": 200,
+    "body": {}
+  }
+}

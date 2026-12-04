@@ -1,0 +1,173 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/owa/service.svc",
+    "action": "FindConversation",
+    "actionInQuery": true,
+    "payloadMode": "url-post-data-header",
+    "headerNames": [
+      "action",
+      "content-type",
+      "x-owa-canary",
+      "x-owa-urlpostdata",
+      "x-owa-correlationid",
+      "x-owa-clientbuildversion",
+      "x-requested-with"
+    ],
+    "body": {
+      "__type": "FindConversationJsonRequest:#Exchange",
+      "Header": {
+        "__type": "JsonRequestHeaders:#Exchange",
+        "RequestServerVersion": "V2016_02_03",
+        "TimeZoneContext": {
+          "__type": "TimeZoneContext:#Exchange",
+          "TimeZoneDefinition": {
+            "__type": "TimeZoneDefinitionType:#Exchange",
+            "Id": "fixture-id-1"
+          }
+        }
+      },
+      "Body": {
+        "__type": "FindConversationRequest:#Exchange",
+        "ParentFolderId": {
+          "__type": "TargetFolderId:#Exchange"
+        },
+        "ConversationShape": {
+          "__type": "ConversationResponseShape:#Exchange",
+          "BaseShape": "IdOnly"
+        },
+        "ViewFilter": "[redacted]",
+        "FocusedViewFilter": 1,
+        "SortOrder": [
+          {
+            "__type": "SortResults:#Exchange",
+            "Order": "Descending"
+          },
+          {
+            "__type": "SortResults:#Exchange",
+            "Order": "Descending"
+          }
+        ]
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "Header": {
+        "ServerVersionInfo": {
+          "MajorVersion": 15,
+          "MinorVersion": 2,
+          "MajorBuildNumber": 2562,
+          "MinorBuildNumber": 57,
+          "Version": "V2017_08_18"
+        }
+      },
+      "Body": {
+        "ResponseCode": "NoError",
+        "ResponseClass": "Success",
+        "Conversations": [
+          {
+            "ConversationId": {
+              "Id": "fixture-id-11"
+            },
+            "UniqueSenders": [
+              "[redacted]"
+            ],
+            "LastDeliveryTime": "2026-01-01T12:00:00Z",
+            "HasAttachments": false,
+            "MessageCount": 1,
+            "GlobalMessageCount": 1,
+            "UnreadCount": 0,
+            "GlobalUnreadCount": 0,
+            "Size": 1,
+            "Importance": "High",
+            "ItemIds": [
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-12",
+                "Id": "fixture-id-13"
+              }
+            ],
+            "GlobalItemIds": [
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-12",
+                "Id": "fixture-id-13"
+              }
+            ],
+            "LastModifiedTime": "2026-01-01T12:00:00Z",
+            "InstanceKey": "[redacted]",
+            "Preview": ""
+          },
+          {
+            "ConversationId": {
+              "Id": "fixture-id-14"
+            },
+            "UniqueSenders": [
+              "[redacted]"
+            ],
+            "LastDeliveryTime": "2026-01-01T12:00:00Z",
+            "HasAttachments": false,
+            "MessageCount": 1,
+            "GlobalMessageCount": 1,
+            "UnreadCount": 0,
+            "GlobalUnreadCount": 0,
+            "Size": 1,
+            "Importance": "Normal",
+            "ItemIds": [
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-12",
+                "Id": "fixture-id-15"
+              }
+            ],
+            "GlobalItemIds": [
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-12",
+                "Id": "fixture-id-15"
+              }
+            ],
+            "LastModifiedTime": "2026-01-01T12:00:00Z",
+            "InstanceKey": "[redacted]",
+            "Preview": "[redacted]"
+          },
+          {
+            "ConversationId": {
+              "Id": "fixture-id-16"
+            },
+            "UniqueSenders": [
+              "[redacted]"
+            ],
+            "LastDeliveryTime": "2026-01-01T12:00:00Z",
+            "HasAttachments": false,
+            "MessageCount": 1,
+            "GlobalMessageCount": 1,
+            "UnreadCount": 0,
+            "GlobalUnreadCount": 0,
+            "Size": 1,
+            "Importance": "Normal",
+            "ItemIds": [
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-12",
+                "Id": "fixture-id-17"
+              }
+            ],
+            "GlobalItemIds": [
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-12",
+                "Id": "fixture-id-17"
+              }
+            ],
+            "LastModifiedTime": "2026-01-01T12:00:00Z",
+            "InstanceKey": "[redacted]",
+            "Preview": "[redacted]"
+          }
+        ]
+      }
+    }
+  }
+}

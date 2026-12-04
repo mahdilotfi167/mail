@@ -1,0 +1,63 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/owa/service.svc",
+    "action": "ExecuteSearch",
+    "actionInQuery": true,
+    "payloadMode": "url-post-data-header",
+    "headerNames": [
+      "action",
+      "content-type",
+      "x-owa-canary",
+      "x-owa-urlpostdata",
+      "x-owa-correlationid",
+      "x-owa-clientbuildversion",
+      "x-requested-with"
+    ],
+    "body": {
+      "__type": "ExecuteSearchJsonRequest:#Exchange",
+      "Header": {
+        "__type": "JsonRequestHeaders:#Exchange",
+        "RequestServerVersion": "V2016_06_15",
+        "TimeZoneContext": {
+          "__type": "TimeZoneContext:#Exchange",
+          "TimeZoneDefinition": {
+            "__type": "TimeZoneDefinitionType:#Exchange",
+            "Id": "fixture-id-1"
+          }
+        }
+      },
+      "Body": {
+        "__type": "ExecuteSearchRequest:#Exchange",
+        "ApplicationId": "[redacted]",
+        "SearchSessionId": "[redacted]",
+        "SearchScope": [
+          {
+            "__type": "PrimaryMailboxSearchScopeType:#Exchange"
+          }
+        ],
+        "Query": "[redacted]",
+        "SearchRefiners": null,
+        "SortOrder": "[redacted]"
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "Header": {
+        "ServerVersionInfo": {
+          "MajorVersion": 15,
+          "MinorVersion": 2,
+          "MajorBuildNumber": 2562,
+          "MinorBuildNumber": 57,
+          "Version": "V2017_08_18"
+        }
+      },
+      "Body": {
+        "ResponseCode": "NoError",
+        "ResponseClass": "Success"
+      }
+    }
+  }
+}

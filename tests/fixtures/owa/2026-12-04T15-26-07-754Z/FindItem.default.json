@@ -1,0 +1,87 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/owa/service.svc",
+    "action": "FindItem",
+    "actionInQuery": true,
+    "payloadMode": "url-post-data-header",
+    "headerNames": [
+      "action",
+      "content-type",
+      "x-owa-canary",
+      "x-owa-urlpostdata",
+      "x-owa-correlationid",
+      "x-owa-clientbuildversion",
+      "x-requested-with"
+    ],
+    "body": {
+      "__type": "FindItemJsonRequest:#Exchange",
+      "Header": {
+        "__type": "JsonRequestHeaders:#Exchange",
+        "RequestServerVersion": "Exchange2016",
+        "TimeZoneContext": {
+          "__type": "TimeZoneContext:#Exchange",
+          "TimeZoneDefinition": {
+            "__type": "TimeZoneDefinitionType:#Exchange",
+            "Id": "fixture-id-1"
+          }
+        }
+      },
+      "Body": {
+        "__type": "FindItemRequest:#Exchange",
+        "ItemShape": {
+          "__type": "ItemResponseShape:#Exchange",
+          "BaseShape": "IdOnly"
+        },
+        "ParentFolderIds": [
+          {
+            "__type": "DistinguishedFolderId:#Exchange",
+            "Id": "drafts"
+          }
+        ],
+        "Traversal": "Shallow",
+        "ViewFilter": "[redacted]",
+        "FocusedViewFilter": 1,
+        "Grouping": null,
+        "SortOrder": [
+          {
+            "__type": "SortResults:#Exchange",
+            "Order": "Descending"
+          }
+        ]
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "Header": {
+        "ServerVersionInfo": {
+          "MajorVersion": 15,
+          "MinorVersion": 2,
+          "MajorBuildNumber": 2562,
+          "MinorBuildNumber": 57,
+          "Version": "V2017_07_11"
+        }
+      },
+      "Body": {
+        "ResponseMessages": {
+          "Items": [
+            {
+              "__type": "FindItemResponseMessage:#Exchange",
+              "ResponseCode": "NoError",
+              "ResponseClass": "Success",
+              "HighlightTerms": null,
+              "RootFolder": {
+                "IncludesLastItemInRange": true,
+                "IndexedPagingOffset": 0,
+                "TotalItemsInView": 0,
+                "Items": []
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
