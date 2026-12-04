@@ -1,0 +1,182 @@
+{
+  "sequence": 44,
+  "request": {
+    "method": "POST",
+    "path": "/owa/service.svc",
+    "action": "GetCalendarView",
+    "actionInQuery": true,
+    "payloadMode": "url-post-data-header",
+    "headerEncoding": "percent-encoded-json",
+    "headerNames": [
+      "action",
+      "content-type",
+      "x-owa-canary",
+      "x-owa-urlpostdata",
+      "x-owa-correlationid",
+      "x-owa-clientbuildversion",
+      "x-requested-with"
+    ],
+    "body": {
+      "__type": "GetCalendarViewJsonRequest:#Exchange",
+      "Header": {
+        "__type": "JsonRequestHeaders:#Exchange",
+        "RequestServerVersion": "V2017_08_18",
+        "TimeZoneContext": {
+          "__type": "TimeZoneContext:#Exchange",
+          "TimeZoneDefinition": {
+            "__type": "TimeZoneDefinitionType:#Exchange",
+            "Id": "fixture-id-5"
+          }
+        }
+      },
+      "Body": {
+        "__type": "GetCalendarViewRequest:#Exchange",
+        "RangeStart": "2026-01-01T12:00:00.000",
+        "RangeEnd": "2026-01-01T12:00:00.000"
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "Header": {
+        "ServerVersionInfo": {
+          "MajorVersion": 15,
+          "MinorVersion": 2,
+          "MajorBuildNumber": 2562,
+          "MinorBuildNumber": 57,
+          "Version": "V2017_08_18"
+        }
+      },
+      "Body": {
+        "ResponseCode": "NoError",
+        "ResponseClass": "Success",
+        "Items": [
+          {
+            "ItemId": {
+              "ChangeKey": "fixture-id-48",
+              "Id": "fixture-id-49"
+            },
+            "ParentFolderId": {
+              "Id": "fixture-id-35",
+              "ChangeKey": "fixture-id-2"
+            },
+            "ItemClass": "[redacted]",
+            "Subject": "OWA spike test",
+            "Importance": "Normal",
+            "Sensitivity": "Normal",
+            "Categories": [],
+            "DateTimeCreated": "2026-01-01T12:00:00+00:00",
+            "HasAttachments": false,
+            "LastModifiedTime": "2026-01-01T12:00:00+00:00",
+            "InstanceKey": "[redacted]",
+            "Preview": "[redacted]",
+            "Start": "2026-01-01T12:00:00+00:00",
+            "End": "2026-01-01T12:00:00+00:00",
+            "IsAllDayEvent": false,
+            "IsMeeting": true,
+            "IsCancelled": false,
+            "IsRecurring": true,
+            "IsResponseRequested": true,
+            "CalendarItemType": "Occurrence",
+            "ResponseType": "NoResponseReceived",
+            "Organizer": {
+              "Mailbox": {
+                "Name": "Fixture name",
+                "EmailAddress": "fixture@example.invalid",
+                "RoutingType": "EX"
+              }
+            },
+            "Location": {
+              "DisplayName": "Fixture name",
+              "Id": "fixture-id-50"
+            },
+            "IsOrganizer": false
+          },
+          {
+            "ItemId": {
+              "ChangeKey": "fixture-id-48",
+              "Id": "fixture-id-51"
+            },
+            "ParentFolderId": {
+              "Id": "fixture-id-35",
+              "ChangeKey": "fixture-id-2"
+            },
+            "ItemClass": "[redacted]",
+            "Subject": "OWA spike test",
+            "Importance": "Normal",
+            "Sensitivity": "Normal",
+            "Categories": [],
+            "DateTimeCreated": "2026-01-01T12:00:00+00:00",
+            "HasAttachments": false,
+            "LastModifiedTime": "2026-01-01T12:00:00+00:00",
+            "InstanceKey": "[redacted]",
+            "Preview": "[redacted]",
+            "Start": "2026-01-01T12:00:00+00:00",
+            "End": "2026-01-01T12:00:00+00:00",
+            "IsAllDayEvent": false,
+            "IsMeeting": true,
+            "IsCancelled": false,
+            "IsRecurring": true,
+            "IsResponseRequested": true,
+            "CalendarItemType": "Occurrence",
+            "ResponseType": "NoResponseReceived",
+            "Organizer": {
+              "Mailbox": {
+                "Name": "Fixture name",
+                "EmailAddress": "fixture@example.invalid",
+                "RoutingType": "EX"
+              }
+            },
+            "Location": {
+              "DisplayName": "Fixture name",
+              "Id": "fixture-id-50"
+            },
+            "IsOrganizer": false
+          },
+          {
+            "ItemId": {
+              "ChangeKey": "fixture-id-52",
+              "Id": "fixture-id-53"
+            },
+            "ParentFolderId": {
+              "Id": "fixture-id-35",
+              "ChangeKey": "fixture-id-2"
+            },
+            "ItemClass": "IPM.Appointment",
+            "Subject": "OWA spike test",
+            "Importance": "Normal",
+            "Sensitivity": "Normal",
+            "Categories": [],
+            "DateTimeCreated": "2026-01-01T12:00:00+00:00",
+            "HasAttachments": true,
+            "LastModifiedTime": "2026-01-01T12:00:00+00:00",
+            "InstanceKey": "[redacted]",
+            "Preview": "[redacted]",
+            "Start": "2026-01-01T12:00:00+00:00",
+            "End": "2026-01-01T12:00:00+00:00",
+            "IsAllDayEvent": false,
+            "IsMeeting": true,
+            "IsCancelled": false,
+            "IsRecurring": false,
+            "IsResponseRequested": true,
+            "CalendarItemType": "Single",
+            "ResponseType": "NoResponseReceived",
+            "Organizer": {
+              "Mailbox": {
+                "Name": "Fixture name",
+                "EmailAddress": "fixture@example.invalid",
+                "RoutingType": "EX"
+              }
+            },
+            "Location": {
+              "DisplayName": "Fixture name",
+              "Id": "fixture-id-54"
+            },
+            "IsOrganizer": false
+          }
+        ]
+      }
+    }
+  }
+}

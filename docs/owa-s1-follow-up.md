@@ -1,0 +1,32 @@
+# S1 follow-up: OWA evidence from the second capture
+
+For subsequent live probes, see the [S2 live verification matrix](owa-s2-live-verification.md). This report retains the findings and gaps at the time of the capture.
+
+**Result:** 40 sanitized request/response pairs and 192 indexed requests. There were 189 recorded responses, all HTTP 200; three requests have no recorded response. The run confirms several first-pass gaps without replaying any requests. The [separate S2 live test](owa-s2-smoke.md#live-result--2026-12-04) subsequently verified the extension session path with an Inbox lookup.
+
+**Evidence:** [fixtures and action timeline](../tests/fixtures/owa/2026-12-04T16-16-28-422Z/) · [first capture](owa-s1-capture.md) · [verification checklist](owa-follow-up-checklist.md)
+
+## Transport and session
+
+- 37 of the 40 saved pairs use **percent-encoded JSON in `X-OWA-UrlPostData`**. The other three use a JSON POST body: `FindConversation` #54, and `FindPeople` #83 and #160. Both actions also used the header in other samples. Choose the mode for the **specific request variant**, not once per server or by action name alone. For instance, #49 shows indexed conversation paging in the header and #54 shows seek-to-condition paging in the body. This does not establish a general body-selection rule or the maximum header size.
+- Where present, `ServerVersionInfo` again reports `15.2.2562.57`. Presence of a request header does not prove that the server requires it. The recorder did not retain header values, raw query strings, or actual cookies.
+- The timeline contains `canaryVisibleToPage: true`: the `X-OWA-CANARY` cookie name was visible through `document.cookie` in the authenticated OWA page. That instance was not HttpOnly. Start without `cookies` or `webRequest` permissions; verify visibility in the actual MV3 content script and authenticated success in S2. No signed-out response, canary error, or throttle was exercised by a controlled test.
+
+## Operation evidence and remaining gaps
+
+`#` refers to the sequence number in a fixture filename and in `timeline.jsonl`.
+
+| Area | Confirmed in the recording | Still to verify |
+|---|---|---|
+| Folders | `GetFavorites` #1 returns `Favorites[]` with folder IDs and display names. `GetFolder` #52/#65/#80/#87 (`Exchange2013`) requests IDs and returns counts under `Body.ResponseMessages.Items[].Folders[]`. | Neither favorites nor per-folder metadata is the full tree. No `FindFolder` or dedicated tree response was captured. A minimal folder enumeration is a separate, read-only S2 test if needed; don't assume OWA configuration calls return the tree. |
+| Listing | Non-empty `FindConversation` responses use `Body.Conversations[]` (`V2016_02_03`). #49 retains `Paging` and sort field identifiers; #54 is the separate seek variant. `FindItem` #48/#78 (`Exchange2016`) now shows a non-empty `RootFolder.Items[]`, but both target the distinguished `drafts` folder. | `FindConversation.ParentFolderId` retains its outer `TargetFolderId` type but not the nested selector. Folder identity is not proven by these fixtures; an Inbox-specific `FindItem` response and complete paging semantics are also unverified. |
+| Reading | `GetConversationItems` #4/#7/#8 (`V2017_08_18`) contains ordinary non-draft mail. #4 also retains `SyncState`, `SortOrder: DateOrderDescending`, `MaxItemsToReturn`, and `FoldersToIgnore`. `GetItem` #79/#81 returns a draft with `NormalizedBody` (`V2017_08_18`); #82 returns a draft with `Body` (`Exchange2015`). | The saved non-draft `GetItem` #182 is a meeting request, not ordinary delivered mail. Start with the conversation read; don't assume the draft `GetItem` shapes apply to all mail. `ShapeName` and some request values remain redacted. |
+| Search | The timeline has `StartSearchSession` #110, suggestions and people lookups, 12 `ExecuteSearch` requests, and `EndSearchSession` #155. `ExecuteSearch` #117–120 (`V2016_06_15`) returns hits directly at `Body.SearchResults.Conversations[]`, with `MoreResultsAvailable` and `SearchResultsCount`. | The setup/teardown requests are metadata-only. Search scope details were dropped and session IDs and query text redacted, so session requirements, scoped vs. whole-mailbox behavior, how to fetch another page, and the Persian query behavior are not verified. All four saved mail-search pairs contain hits; the sample cap omitted later calls, so there is no verified no-hit mail response. `FindItem` with `QueryString` remains an EWS-derived alternative. |
+| People | `FindPeople` #112 (`Exchange2013`) has a non-null `QueryString` and `Body.ResultSet[]`, with persona IDs and nested email addresses. #142 retains an empty result set. `GetPersona` #166 returns `Body.Persona` for a selected persona ID. | The `TargetFolderId` inner selector was not retained, so lookup source (for example GAL vs. contacts) and cross-source behavior are not proven by the fixtures. |
+| Calendar | `GetCalendarFolders` #45 now retains `CalendarFolders[]` and `CalendarGroups[]`. `GetCalendarView` #44 (`V2017_08_18`) sends `RangeStart` and `RangeEnd` as ISO-like local timestamps without a suffix, while returned `Start` / `End` include offsets. The results include an `Occurrence`. | The timezone ID is still an alias, and #44 is the sole saved calendar view. Use distinct synthetic dates in tests: sanitization intentionally replaced the endpoints with the same sample timestamp. Validate time-zone interpretation and explicit calendar selection before live use. |
+
+## Next decision
+
+**No third broad UI capture is needed to start S2.** Implement and test a narrow conversation read with the two sets of fixtures, then verify it from the real extension in an authorized test mailbox. Keep the existing manifest permissions and do not send mailbox data to a provider. The signed-out/error handling should be exercised with a mock first. If a serialization detail blocks a live read, capture that one variant from synthetic mail and keep only the necessary protocol values.
+
+If the next milestone is search rather than reading, use a focused follow-up that captures `StartSearchSession` and `EndSearchSession` as sanitized pairs, then deliberately retains at least one successful empty result and a second page. For folder enumeration, use the [EWS `FindFolder` reference](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/findfolder-operation) to design a mock and verify it separately. Write actions remain out of scope for S2.

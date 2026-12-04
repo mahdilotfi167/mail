@@ -1,0 +1,191 @@
+{
+  "sequence": 160,
+  "request": {
+    "method": "POST",
+    "path": "/owa/service.svc",
+    "action": "FindPeople",
+    "actionInQuery": true,
+    "payloadMode": "body",
+    "headerNames": [
+      "action",
+      "content-type",
+      "x-owa-canary",
+      "x-owa-correlationid",
+      "x-owa-clientbuildversion",
+      "x-requested-with"
+    ],
+    "body": {
+      "__type": "FindPeopleJsonRequest:#Exchange",
+      "Header": {
+        "__type": "JsonRequestHeaders:#Exchange",
+        "RequestServerVersion": "Exchange2013",
+        "TimeZoneContext": {
+          "__type": "TimeZoneContext:#Exchange",
+          "TimeZoneDefinition": {
+            "__type": "TimeZoneDefinitionType:#Exchange",
+            "Id": "fixture-id-5"
+          }
+        }
+      },
+      "Body": {
+        "__type": "FindPeopleRequest:#Exchange",
+        "IndexedPageItemView": {
+          "__type": "IndexedPageView:#Exchange",
+          "BasePoint": "Beginning",
+          "Offset": 0,
+          "MaxEntriesReturned": 50
+        },
+        "QueryString": null,
+        "ParentFolderId": {
+          "__type": "TargetFolderId:#Exchange"
+        },
+        "PersonaShape": {
+          "__type": "PersonaResponseShape:#Exchange",
+          "BaseShape": "Default",
+          "AdditionalProperties": [
+            {
+              "__type": "PropertyUri:#Exchange",
+              "FieldURI": "PersonaAttributions"
+            },
+            {
+              "__type": "PropertyUri:#Exchange",
+              "FieldURI": "PersonaDisplayNameFirstLastHeader"
+            },
+            {
+              "__type": "PropertyUri:#Exchange",
+              "FieldURI": "PersonaGeneration"
+            }
+          ]
+        },
+        "SortOrder": [
+          {
+            "__type": "SortResults:#Exchange",
+            "Order": "Ascending",
+            "Path": {
+              "__type": "PropertyUri:#Exchange",
+              "FieldURI": "PersonaDisplayNameFirstLast"
+            }
+          },
+          {
+            "__type": "SortResults:#Exchange",
+            "Order": "Ascending",
+            "Path": {
+              "__type": "PropertyUri:#Exchange",
+              "FieldURI": "PersonaIsFavorite"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "Header": {
+        "ServerVersionInfo": {
+          "MajorVersion": 15,
+          "MinorVersion": 2,
+          "MajorBuildNumber": 2562,
+          "MinorBuildNumber": 57,
+          "Version": "V2017_07_11"
+        }
+      },
+      "Body": {
+        "ResponseCode": "NoError",
+        "ResponseClass": "Success",
+        "FirstLoadedRowIndex": 0,
+        "FirstMatchingRowIndex": 1,
+        "ResultSet": [
+          {
+            "PersonaId": {
+              "Id": "fixture-id-114"
+            },
+            "DisplayName": "Fixture name",
+            "EmailAddress": {
+              "Name": "Fixture name",
+              "RoutingType": "[redacted]",
+              "MailboxType": "PrivateDL",
+              "ItemId": {
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-115"
+              },
+              "RelevanceScore": 0
+            },
+            "EmailAddresses": [
+              {
+                "Name": "Fixture name",
+                "RoutingType": "[redacted]",
+                "MailboxType": "PrivateDL",
+                "ItemId": {
+                  "ChangeKey": "fixture-id-56",
+                  "Id": "fixture-id-115"
+                },
+                "RelevanceScore": 0
+              }
+            ],
+            "RelevanceScore": 1
+          },
+          {
+            "PersonaId": {
+              "Id": "fixture-id-116"
+            },
+            "DisplayName": "Fixture name",
+            "EmailAddress": {
+              "Name": "Fixture name",
+              "RoutingType": "[redacted]",
+              "MailboxType": "PrivateDL",
+              "ItemId": {
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-117"
+              },
+              "RelevanceScore": 0
+            },
+            "EmailAddresses": [
+              {
+                "Name": "Fixture name",
+                "RoutingType": "[redacted]",
+                "MailboxType": "PrivateDL",
+                "ItemId": {
+                  "ChangeKey": "fixture-id-56",
+                  "Id": "fixture-id-117"
+                },
+                "RelevanceScore": 0
+              }
+            ],
+            "RelevanceScore": 1
+          },
+          {
+            "PersonaId": {
+              "Id": "fixture-id-118"
+            },
+            "DisplayName": "Fixture name",
+            "EmailAddress": {
+              "Name": "Fixture name",
+              "RoutingType": "[redacted]",
+              "MailboxType": "PrivateDL",
+              "ItemId": {
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-119"
+              },
+              "RelevanceScore": 0
+            },
+            "EmailAddresses": [
+              {
+                "Name": "Fixture name",
+                "RoutingType": "[redacted]",
+                "MailboxType": "PrivateDL",
+                "ItemId": {
+                  "ChangeKey": "fixture-id-56",
+                  "Id": "fixture-id-119"
+                },
+                "RelevanceScore": 0
+              }
+            ],
+            "RelevanceScore": 1
+          }
+        ],
+        "TotalNumberOfPeopleInView": 1
+      }
+    }
+  }
+}

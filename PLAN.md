@@ -4,7 +4,7 @@ A Manifest V3 Chrome extension that adds an AI chat agent to the on-prem Exchang
 
 > Note: the task mentions `service.vsc`. The real endpoint is `service.svc` (`/owa/service.svc?action=<EwsOperation>`). This plan uses `service.svc`.
 
-> [S1 capture report](docs/owa-s1-capture.md): the first recording yielded nine sanitized fixtures. Use it as the source for observed transport and request versions; the live extension round trip is still pending.
+> [S1 first capture](docs/owa-s1-capture.md) · [Second capture](docs/owa-s1-follow-up.md) · [S2 live verification](docs/owa-s2-live-verification.md). An independently built conversation request passed in the isolated extension. The matrix distinguishes confirmed variants, browser-page probes, and remaining gaps.
 
 ---
 
@@ -15,8 +15,8 @@ Verified while researching:
 | Fact | Source | Consequence |
 |---|---|---|
 | `email.bluteam.ir/owa/` serves a classic **forms-based OWA login** (user name / password / "sign in"). | Fetched the page. | Auth is cookie-based, not MSAL/Bearer. Reusing the browser session works. |
-| OWA's JSON API is "EWS over JSON". Requests are `POST /owa/service.svc?action=<Op>` with headers `Action: <Op>` and `X-OWA-CANARY: <cookie value>`. The body is `{"__type":"<Op>JsonRequest:#Exchange","Header":{...},"Body":{"__type":"<Op>Request:#Exchange",...}}`. | Public write-ups of the OWA protocol (FindItem, GetItem, FindPeople examples). | Our client is a thin envelope builder plus a canary header. The body schema mirrors EWS SOAP element names, so Microsoft's EWS documentation and the `exchangelib` library's field and operation catalogue are the places to look up request and response shapes. |
-| This OWA build uses both payload modes: eight captured operations used `X-OWA-UrlPostData` with no POST body; `CreateItem` (`SaveOnly`) used the POST body. | [S1 capture report](docs/owa-s1-capture.md). | Select payload mode per operation. Verify exact header encoding in S2; the saved fixtures contain decoded JSON. |
+| OWA's JSON API shares many mailbox types and operations with EWS, but it is not a one-to-one JSON serialization of the EWS SOAP API. | [Microsoft's EWS reference](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/getconversationitems-operation) and the [S1 capture report](docs/owa-s1-capture.md). | Use EWS as the schema and semantics reference, and OWA captures to verify the JSON contract on this build (see §3.2). |
+| This OWA build uses percent-encoded JSON in `X-OWA-UrlPostData` as well as a JSON POST body. Some actions, including `FindConversation` and `FindPeople`, use both across different requests. | [S1 follow-up findings](docs/owa-s1-follow-up.md#transport-and-session). | Select the observed mode per request variant. Don't infer a general switching rule or automatically retry writes in another mode. |
 | The `X-OWA-CANARY` cookie must be echoed as a header. A missing or empty canary gives HTTP 449 or an error. | F5 KB article. | Canary retrieval is a first-class concern (see 3.2). |
 | Chrome `sidePanel` needs Chrome 114+ (`open()` needs 116+). Open-on-icon-click is set with `chrome.sidePanel.setPanelBehavior({openPanelOnActionClick:true})`. Gesture rule: `open()` must be called before any `await`. | Chrome docs. | Straightforward. Use `setPanelBehavior`, and avoid custom `open()` flows. |
 | Codex subscription auth is OAuth against `auth.openai.com` with the public Codex client id. The browser flow needs a **fixed loopback redirect** `http://localhost:1455/auth/callback`, which an extension can't host. The **device-code flow** needs no redirect (the flow OpenAI's official Codex CLI offers for sign-in without a browser callback). Scopes `openid profile email offline_access`, and refresh via `grant_type=refresh_token`. Inference goes to `https://chatgpt.com/backend-api/codex/responses` (Responses API) with `Authorization: Bearer`, a `ChatGPT-Account-Id` header (from an id_token claim), `store:false`, `stream:true`, and a top-level `instructions` field. Sampling params such as `temperature` and `max_output_tokens` are rejected. | LangChain, LiteLLM and Docker docs, OpenAI Codex auth docs. | Use the device-code flow (see 5.2). It is **unofficial and ToS-sensitive** (see Risks). |
@@ -87,9 +87,13 @@ Verified while researching:
 
 ### 3.2 OWA client (`src/owa/`, bundled into the content script)
 
+**EWS reference, OWA evidence.** Start with Microsoft's EWS operation docs for field names, types, enum values, and behavior; `exchangelib` is a secondary reference. Then use the [sanitized OWA captures](tests/fixtures/owa/) to verify the action name, JSON envelope and `__type` tags, request version, payload location, and response paths. Where they differ, the observed OWA contract governs the adapter. For example, `GetConversationItems` shares `ItemShape`, `ConversationId`, and `ConversationNodes` with EWS, while OWA used `GetCalendarView` directly where [EWS documents `FindItem` with `CalendarView`](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/finditem-operation).
+
+A missing capture means **unverified**, not unsupported. We can implement candidates such as [EWS `FindFolder`](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/findfolder-operation) against a clearly labeled synthetic mock now. Verify the OWA mapping with a targeted capture or a read-only test in an authorized test mailbox before enabling the operation on the live server. Keep synthetic cases separate from captured evidence.
+
 - `envelope(action, body)` builds `{__type: "<Action>JsonRequest:#Exchange", Header:{__type:"JsonRequestHeaders:#Exchange", RequestServerVersion, TimeZoneContext}, Body:{__type:"<Action>Request:#Exchange", ...}}`.
-- `call(action, body)` sends a same-origin `POST` to `/owa/service.svc?action=<Action>` using the logged-in browser session. An operation descriptor supplies the request version and selects JSON in `X-OWA-UrlPostData` or the POST body. See the [S1 transport findings](docs/owa-s1-capture.md#transport-and-versioning) for observed headers; required headers and exact encoding still need verification.
-- **Canary retrieval** (not resolved by the initial capture), in order of preference:
+- `call(action, body)` sends a same-origin `POST` to `/owa/service.svc?action=<Action>` using the logged-in browser session. A request-variant descriptor supplies the request version and selects percent-encoded JSON in `X-OWA-UrlPostData` or JSON in the POST body. See the [S1 follow-up findings](docs/owa-s1-follow-up.md#transport-and-session); required headers and header size limits are still unverified.
+- **Canary retrieval.** The second capture verified that its name was visible through `document.cookie` on the signed-in page. Verify the same behavior in the MV3 content script before requesting extra permissions. Candidate paths, in order of preference:
   1. Read the `X-OWA-CANARY` cookie via `document.cookie` in the content script.
   2. If the cookie is HttpOnly, read it with `chrome.cookies.get` in the background (`cookies` permission). Relay it to the content script.
   3. Fallback: observe the page's own `service.svc` requests via `webRequest` and reuse the header (read-only observation).
@@ -100,19 +104,19 @@ Verified while researching:
 
 ### 3.3 Tool set exposed to the agent
 
-Tool design principles: few, composable, token-lean outputs, IDs always returned so the model can chain calls. Operations map onto EWS (documented by Microsoft, and exchangelib's service list is a handy catalogue of request/response shapes).
+Tool design principles: few, composable, token-lean outputs, IDs always returned so the model can chain calls. Use the EWS-to-OWA verification approach in §3.2 for each operation.
 
 **Read tools (auto-run):**
 
 | Tool | OWA/EWS operation(s) | Notes |
 |---|---|---|
-| `list_folders` | Not yet confirmed (`FindFolder` / `GetFolder` candidates) | Target: folder tree with unread counts. No folder-tree call was retained in S1. |
-| `search_mail` | Full request sequence still unconfirmed | OWA issued `ExecuteSearch`, but no result schema was retained. `FindItem` with `QueryString` is an unverified alternative. |
-| `read_message` | `GetConversationItems` when a conversation ID is known; normal-mail `GetItem` still to verify | The conversation response includes `UniqueBody` and attachment metadata. Convert to trimmed text and mark truncation. |
-| `read_conversation` | `GetConversationItems` | Observed with a normal mail result; first read-only round-trip candidate. |
+| `list_folders` | `FindFolder` with deep traversal from `msgfolderroot` | Paging to `IncludesLastItemInRange` confirmed in a live browser probe. Tree assembly is an implementation task. |
+| `search_mail` | `StartSearchSession` → `ExecuteSearch` → `EndSearchSession` | A new UUID worked with the observed scope and query parameters; native search returned both hit and no-hit results. Independent scope construction and search paging still need verification. The attempted `FindItem` with `QueryString` returned 500. |
+| `read_message` | `GetItem` with explicit `Body` property, or `GetConversationItems` when the conversation is known | The `GetItem` variant returned an ordinary synthetic message body in a live browser probe. Convert HTML to trimmed text and mark truncation. |
+| `read_conversation` | `GetConversationItems` with `ShapeName: "ItemPart"` | Independently constructed single-item variant passed in the isolated extension. Test longer threads and continuation before claiming broader coverage. |
 | `get_current_context` | Content-script DOM/URL read | The message or folder currently open in OWA, so "summarize this email" works. |
-| `list_calendar` | `GetCalendarView` (expands recurrences) | Date range. |
-| `find_people` | `FindPeople` / `ResolveNames` | GAL lookup. Resolves "email Ali" to an address. |
+| `list_calendar` | `GetCalendarView`, with `GetCalendarFolders` for discovery | A live probe passed with `CalendarId`, the range, and OWA's time zone. Building the selector from discovery and testing timezone edges remain open. |
+| `find_people` | `FindPeople`, optionally `GetPersona` | Native hits and a constructed no-hit query were verified. Positive constructed lookup and GAL versus contacts scope remain open. |
 | `read_attachment_text` | `GetAttachment` | Text and PDF extraction (size-capped). Phase 3. |
 
 **Write tools (require user approval by default):**
@@ -262,7 +266,7 @@ Two independent layers: the **interface language** (the extension's own labels a
 
 **Search**
 - Local filtering (history, model picker, folder list) normalizes both sides: Arabic ي and ى to ی, ك to ک, strip ZWNJ and whitespace, and fold digits to ASCII.
-- For server-side mail search, `search_mail` **expands the query over the variants** (ی/ي, ک/ك, with and without ZWNJ, Persian/Arabic/ASCII digits) and combines them with OR. How the server's indexer treats these is confirmed in S1.
+- For server-side mail search, test how the index handles ی/ي, ک/ك, ZWNJ, and Persian/Arabic/ASCII digits. Only expand over variants the server doesn't already normalize, and verify OR semantics on the chosen search operation before enabling query expansion.
 
 **Agent language behavior**
 - The system prompt tells the agent to **reply in the language of the user's latest message** unless asked otherwise, to quote mail text verbatim, never to translate or alter names, addresses and IDs, and to write drafts in the language of the thread unless told otherwise.
@@ -438,7 +442,7 @@ outlook-ext/
 Notes:
 - **Least privilege.** Only `email.bluteam.ir` is granted at install. Provider origins (`openrouter.ai`, `auth.openai.com`, `chatgpt.com`, a custom base URL) are requested through `optional_host_permissions` from the user's Authorize or Save click.
 - `minimum_chrome_version` is 127, matching the Vite build target (`chrome127`). It is above the 116 needed for `sidePanel.open()`.
-- `cookies` is **not** requested unless S1 shows the canary cookie is HttpOnly (see 3.2). Likewise `webRequest`, only as the last-resort canary fallback.
+- Keep `cookies` and `webRequest` out of the initial manifest. The second capture found the canary visible to page JavaScript; revisit permissions only if S2 establishes a need (see 3.2).
 - `tabs`, `scripting`, `webNavigation` are not needed. The device-code flow has no redirect, and the host permission already lets us find and message the OWA tab.
 - Wire the icon in the worker with `chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true })`. The `_execute_action` shortcut opens the panel through the same path.
 - The CSP starts **without** `wasm-unsafe-eval`. **Check in Phase 1** whether Streamdown's code highlighter (Shiki's regex engine) needs WASM. If it does, prefer Shiki's JavaScript regex engine, or skip highlighting. Only add `wasm-unsafe-eval` as a last resort. Mail replies rarely contain code, so plain monospace blocks are acceptable.
@@ -449,8 +453,8 @@ Notes:
 ## 7. Delivery phases
 
 **Phase 0: Spikes (de-risk before building).** *Do these first, because they change the OWA client design.*
-- **S1: OWA protocol capture.** Initial capture complete: [report, evidence, and follow-up checklist](docs/owa-s1-capture.md). Follow up on cookie readability, folder loading, non-empty Inbox results, and the complete search sequence. A missing fixture doesn't establish that an operation is unsupported.
-- **S2: Extension to OWA round trip.** Use the existing scaffold to show a compact `GetConversationItems` result in the side panel, mock first, then with a synthetic conversation on the real server after verifying canary access and the retained request gaps. No mailbox writes or AI provider are needed for this spike.
+- **S1: OWA protocol capture.** Two runs complete: [initial report](docs/owa-s1-capture.md) and [second-run evidence and remaining gaps](docs/owa-s1-follow-up.md). Enough to build the S2 read path; remaining gaps should be tested per operation. A missing fixture doesn't establish that an operation is unsupported.
+- **S2: Extension to OWA round trip.** The [isolated smoke test](docs/owa-s2-smoke.md) verified `GetFolder`, sign-in detection after logout, and an independently built synthetic `GetConversationItems` read without changing the product UI. Use the [live verification matrix](docs/owa-s2-live-verification.md) to implement the confirmed read variants in the production bridge and to track remaining per-operation tests.
 - **S3: Codex device-code + tool calling.** Implement the device grant, exchange and refresh. Then prove one streamed `responses` call **with a tool definition** through the AI SDK and `codexFetch`. Plain text generation on this backend is documented by third-party clients, but tool calling through the AI SDK's Responses provider there is the unproven part. If it fails, decide whether to adapt the request or drop Codex from v1.
 
 **Phase 1: Foundation.** Scaffold the Vite + React + TS single package: the two-config build (pages + content script), the static manifest and icons. Add Tailwind v4 (`@tailwindcss/vite`), the `@` alias, and `npx shadcn@latest init` (with `--rtl`), then add the primitives (button, item, trace, message, bubble, tooltip, dialog, combobox, …) and adapt the AI Elements patterns. Add `styles/tokens.css`, `theme-init.js`, the bundled fonts and the contrast test (4.1), and the **i18n core (4.2)**: locale store and switcher, English and Persian dictionaries, Intl formatting helpers, and the direction, normalization and sanitization utilities. Check Streamdown against the CSP. The side panel opens on icon click, and the options page holds the provider store and the typed messaging layer. The OWA client (envelope, canary, errors, tz) is unit-tested against fixtures. The mock-OWA server and the Playwright scripts are set up.
@@ -494,7 +498,7 @@ Notes:
 | Vercel AI SDK on the Codex backend is untested for tool calls | Codex path may need request rewriting | Spike S3, a contract test around `codexFetch`, and OpenRouter / OpenAI-compatible as the fully supported paths regardless. |
 | Brand-colored text and several neutral text and border pairs fall below WCAG AA at their natural values | Low-contrast UI | The adjusted palette (4.1) and an automated contrast test that fails the build on regressions. The bundled fonts are all open-licensed (OFL). |
 | Mixed-direction text reorders unexpectedly (subjects, addresses, IDs inside Persian sentences) | Garbled or misleading text | Per-block direction, `<bdi>` and isolates for inline fragments, and the language test suite (section 8). |
-| Persian and Arabic letter variants or ZWNJ differ between a user's query and the indexed mail | Searches miss relevant mail | Query expansion over the variants (4.2), checked against the real server in S1. |
+| Persian and Arabic letter variants or ZWNJ differ between a user's query and the indexed mail | Searches miss relevant mail | Verify index behavior and add query expansion where needed (4.2). |
 | Invisible or direction-overriding characters in mail text | Spoofed filenames or addresses, hidden prompt injection | Sanitization of mail text before display and before the model (4.2). |
 | AI SDK v7 and shadcn AI Elements are new, and both docs are still moving (for example `toolApproval` replaces the deprecated `needsApproval`, and the old Elements package is being retired) | API drift between pinned versions and the docs | Pin exact versions, copy shadcn components in (so they are ours), and cover the approval flow with a test using the SDK's mock model. Re-check the docs when bumping. |
 | Streamdown or a shadcn dependency needs WASM or remote assets | CSP failure in an extension page | Phase 1 check against the CSP (see manifest notes), with the fallbacks listed there. |
@@ -520,7 +524,7 @@ Notes:
 
 ## 11. First concrete steps
 
-1. Use the completed [initial S1 capture](docs/owa-s1-capture.md). Follow up only on gaps needed for the next operation.
+1. Use the [S1 follow-up report](docs/owa-s1-follow-up.md) and both fixture sets. Follow up only on gaps needed for the next operation.
 2. Use the existing Vite/React/TypeScript scaffold and its content-script build.
 3. Build the read-only OWA client and content-script bridge against the `GetConversationItems` fixture first. Verify the panel round trip before any LLM code, then add Inbox listing once the listing contract is confirmed.
 4. Add the provider registry, start with OpenRouter and OpenAI-compatible, then run **S3** for Codex.

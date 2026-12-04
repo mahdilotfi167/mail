@@ -1,0 +1,139 @@
+{
+  "sequence": 81,
+  "request": {
+    "method": "POST",
+    "path": "/owa/service.svc",
+    "action": "GetItem",
+    "actionInQuery": true,
+    "payloadMode": "url-post-data-header",
+    "headerEncoding": "percent-encoded-json",
+    "headerNames": [
+      "action",
+      "content-type",
+      "x-owa-canary",
+      "x-owa-urlpostdata",
+      "x-owa-correlationid",
+      "x-owa-clientbuildversion",
+      "x-requested-with"
+    ],
+    "body": {
+      "__type": "GetItemJsonRequest:#Exchange",
+      "Header": {
+        "__type": "JsonRequestHeaders:#Exchange",
+        "RequestServerVersion": "V2017_08_18",
+        "TimeZoneContext": {
+          "__type": "TimeZoneContext:#Exchange",
+          "TimeZoneDefinition": {
+            "__type": "TimeZoneDefinitionType:#Exchange",
+            "Id": "fixture-id-5"
+          }
+        }
+      },
+      "Body": {
+        "__type": "GetItemRequest:#Exchange",
+        "ItemShape": {
+          "__type": "ItemResponseShape:#Exchange",
+          "BaseShape": "IdOnly",
+          "FilterHtmlContent": true,
+          "AddBlankTargetToLinks": true,
+          "ClientSupportsIrm": true,
+          "InlineImageUrlTemplate": "[redacted]",
+          "MaximumBodySize": 2097152,
+          "MaximumRecipientsToReturn": 20
+        },
+        "ItemIds": [
+          {
+            "__type": "ItemId:#Exchange",
+            "Id": "fixture-id-68",
+            "ChangeKey": "fixture-id-67"
+          }
+        ],
+        "ShapeName": "[redacted]",
+        "InternetMessageId": null
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "Header": {
+        "ServerVersionInfo": {
+          "MajorVersion": 15,
+          "MinorVersion": 2,
+          "MajorBuildNumber": 2562,
+          "MinorBuildNumber": 57,
+          "Version": "V2017_08_18"
+        }
+      },
+      "Body": {
+        "ResponseMessages": {
+          "Items": [
+            {
+              "__type": "ItemInfoResponseMessage:#Exchange",
+              "ResponseCode": "NoError",
+              "ResponseClass": "Success",
+              "Items": [
+                {
+                  "__type": "Message:#Exchange",
+                  "ItemId": {
+                    "ChangeKey": "fixture-id-67",
+                    "Id": "fixture-id-68"
+                  },
+                  "ParentFolderId": {
+                    "Id": "fixture-id-4",
+                    "ChangeKey": "fixture-id-2"
+                  },
+                  "ItemClass": "IPM.Note",
+                  "Subject": "OWA spike test",
+                  "Importance": "Normal",
+                  "Sensitivity": "Normal",
+                  "DateTimeReceived": "2026-01-01T12:00:00+00:00",
+                  "Size": 1,
+                  "IsSubmitted": false,
+                  "IsDraft": true,
+                  "DateTimeSent": "2026-01-01T12:00:00+00:00",
+                  "DateTimeCreated": "2026-01-01T12:00:00+00:00",
+                  "HasAttachments": false,
+                  "ExtendedProperty": [
+                    {
+                      "Value": "[redacted]"
+                    },
+                    {
+                      "Value": "[redacted]"
+                    },
+                    {
+                      "Value": "[redacted]"
+                    }
+                  ],
+                  "LastModifiedTime": "2026-01-01T12:00:00+00:00",
+                  "ConversationId": {
+                    "Id": "fixture-id-69"
+                  },
+                  "Flag": {
+                    "FlagStatus": "NotFlagged"
+                  },
+                  "InstanceKey": "[redacted]",
+                  "NormalizedBody": {
+                    "BodyType": "HTML",
+                    "Value": "[redacted]"
+                  },
+                  "Preview": "",
+                  "ToRecipients": [
+                    {
+                      "Name": "Fixture name",
+                      "EmailAddress": "fixture@example.invalid",
+                      "RoutingType": "SMTP",
+                      "MailboxType": "Mailbox"
+                    }
+                  ],
+                  "InternetMessageId": "fixture-id-87",
+                  "IsRead": true
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+}

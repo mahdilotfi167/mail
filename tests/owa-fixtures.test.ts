@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 const capture = new URL('./fixtures/owa/2026-12-04T15-26-07-754Z/', import.meta.url);
+const followUp = new URL('./fixtures/owa/2026-12-04T16-16-28-422Z/', import.meta.url);
 const samples = [
   ['CreateItem', 'draft', 'V2015_10_15', 'body', 'batched'],
   ['ExecuteSearch', 'default', 'V2016_06_15', 'url-post-data-header', 'direct'],
@@ -16,6 +17,10 @@ const samples = [
 
 function readFixture(action: string, variant = 'default') {
   return JSON.parse(readFileSync(new URL(`${action}.${variant}.json`, capture), 'utf8'));
+}
+
+function readFollowUp(name: string) {
+  return JSON.parse(readFileSync(new URL(`${name}.json`, followUp), 'utf8'));
 }
 
 describe('S1 capture evidence', () => {
@@ -63,5 +68,42 @@ describe('S1 capture evidence', () => {
   it('keeps draft creation distinct from send', () => {
     const { request } = readFixture('CreateItem', 'draft');
     expect(request.body.Body.MessageDisposition).toBe('SaveOnly');
+  });
+});
+
+describe('S1 follow-up evidence', () => {
+  it('distinguishes indexed header paging from seek-to-condition body paging', () => {
+    expect(readFollowUp('FindConversation.default.49').request).toMatchObject({
+      payloadMode: 'url-post-data-header',
+      headerEncoding: 'percent-encoded-json',
+      body: { Body: { Paging: { __type: 'IndexedPageView:#Exchange' } } },
+    });
+    expect(readFollowUp('FindConversation.default.54').request).toMatchObject({
+      payloadMode: 'body',
+      body: { Body: { Paging: { __type: 'SeekToConditionPageView:#Exchange' } } },
+    });
+  });
+
+  it('retains the search session ordering and direct conversation results', () => {
+    const records = readFileSync(new URL('timeline.jsonl', followUp), 'utf8').trim().split('\n')
+      .map((line) => JSON.parse(line) as { sequence?: number; event: string; action?: string; canaryVisibleToPage?: boolean });
+    const actions = [110, 117, 155].map((sequence) => records.find((r) => r.event === 'request' && r.sequence === sequence)?.action);
+    expect(actions).toEqual(['StartSearchSession', 'ExecuteSearch', 'EndSearchSession']);
+    expect(records.find((r) => r.event === 'session-check')).toEqual({ event: 'session-check', canaryVisibleToPage: true });
+    const { request, response } = readFollowUp('ExecuteSearch.default.117');
+    expect(request.body.Body.SearchSessionId).toBe('[redacted]');
+    expect(response.body.Body.SearchResults).toMatchObject({ MoreResultsAvailable: true });
+    expect(response.body.Body.SearchResults.Conversations[0]).toHaveProperty('ConversationId.Id');
+  });
+
+  it('preserves people hit and no-hit paths and calendar wire formats', () => {
+    expect(readFollowUp('FindPeople.query.112').response.body.Body.ResultSet[0]).toMatchObject({
+      EmailAddress: { EmailAddress: 'fixture@example.invalid' },
+    });
+    expect(readFollowUp('FindPeople.query.142').response.body.Body.ResultSet).toEqual([]);
+    const { request, response } = readFollowUp('GetCalendarView.default.44');
+    expect(request.body.Body.RangeStart).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}$/);
+    expect(response.body.Body.Items[0]).toMatchObject({ CalendarItemType: 'Occurrence' });
+    expect(response.body.Body.Items[0].Start).toMatch(/[+-]\d{2}:\d{2}$/);
   });
 });

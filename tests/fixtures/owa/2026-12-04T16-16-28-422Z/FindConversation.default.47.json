@@ -1,0 +1,225 @@
+{
+  "sequence": 47,
+  "request": {
+    "method": "POST",
+    "path": "/owa/service.svc",
+    "action": "FindConversation",
+    "actionInQuery": true,
+    "payloadMode": "url-post-data-header",
+    "headerEncoding": "percent-encoded-json",
+    "headerNames": [
+      "action",
+      "content-type",
+      "x-owa-canary",
+      "x-owa-urlpostdata",
+      "x-owa-correlationid",
+      "x-owa-clientbuildversion",
+      "x-requested-with"
+    ],
+    "body": {
+      "__type": "FindConversationJsonRequest:#Exchange",
+      "Header": {
+        "__type": "JsonRequestHeaders:#Exchange",
+        "RequestServerVersion": "V2016_02_03",
+        "TimeZoneContext": {
+          "__type": "TimeZoneContext:#Exchange",
+          "TimeZoneDefinition": {
+            "__type": "TimeZoneDefinitionType:#Exchange",
+            "Id": "fixture-id-5"
+          }
+        }
+      },
+      "Body": {
+        "__type": "FindConversationRequest:#Exchange",
+        "ParentFolderId": {
+          "__type": "TargetFolderId:#Exchange"
+        },
+        "ConversationShape": {
+          "__type": "ConversationResponseShape:#Exchange",
+          "BaseShape": "IdOnly"
+        },
+        "ShapeName": "[redacted]",
+        "Paging": {
+          "__type": "IndexedPageView:#Exchange",
+          "BasePoint": "Beginning",
+          "Offset": 0,
+          "MaxEntriesReturned": 25
+        },
+        "ViewFilter": "All",
+        "FocusedViewFilter": 1,
+        "SortOrder": [
+          {
+            "__type": "SortResults:#Exchange",
+            "Order": "Descending",
+            "Path": {
+              "__type": "PropertyUri:#Exchange",
+              "FieldURI": "ConversationLastDeliveryTime"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "Header": {
+        "ServerVersionInfo": {
+          "MajorVersion": 15,
+          "MinorVersion": 2,
+          "MajorBuildNumber": 2562,
+          "MinorBuildNumber": 57,
+          "Version": "V2017_08_18"
+        }
+      },
+      "Body": {
+        "ResponseCode": "NoError",
+        "ResponseClass": "Success",
+        "Conversations": [
+          {
+            "ConversationId": {
+              "Id": "fixture-id-55"
+            },
+            "UniqueRecipients": [
+              "[redacted]"
+            ],
+            "LastDeliveryTime": "2026-01-01T12:00:00+00:00",
+            "Categories": [
+              "[redacted]"
+            ],
+            "HasAttachments": true,
+            "MessageCount": 1,
+            "GlobalMessageCount": 1,
+            "UnreadCount": 0,
+            "GlobalUnreadCount": 0,
+            "Size": 1,
+            "Importance": "Normal",
+            "ItemIds": [
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-57"
+              }
+            ],
+            "GlobalItemIds": [
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-57"
+              }
+            ],
+            "LastModifiedTime": "2026-01-01T12:00:00+00:00",
+            "InstanceKey": "[redacted]",
+            "Preview": "[redacted]",
+            "MailboxScope": null
+          },
+          {
+            "ConversationId": {
+              "Id": "fixture-id-58"
+            },
+            "UniqueRecipients": [
+              "[redacted]"
+            ],
+            "LastDeliveryTime": "2026-01-01T12:00:00+00:00",
+            "HasAttachments": false,
+            "MessageCount": 1,
+            "GlobalMessageCount": 1,
+            "UnreadCount": 0,
+            "GlobalUnreadCount": 0,
+            "Size": 1,
+            "Importance": "Normal",
+            "ItemIds": [
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-59"
+              },
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-60"
+              },
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-61"
+              }
+            ],
+            "GlobalItemIds": [
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-59"
+              },
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-60"
+              },
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-61"
+              }
+            ],
+            "LastModifiedTime": "2026-01-01T12:00:00+00:00",
+            "InstanceKey": "[redacted]",
+            "Preview": "[redacted]",
+            "MailboxScope": null,
+            "IconIndex": "[redacted]"
+          },
+          {
+            "ConversationId": {
+              "Id": "fixture-id-62"
+            },
+            "UniqueRecipients": [
+              "[redacted]",
+              "[redacted]"
+            ],
+            "LastDeliveryTime": "2026-01-01T12:00:00+00:00",
+            "HasAttachments": false,
+            "MessageCount": 1,
+            "GlobalMessageCount": 1,
+            "UnreadCount": 0,
+            "GlobalUnreadCount": 0,
+            "Size": 1,
+            "Importance": "Normal",
+            "ItemIds": [
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-63"
+              },
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-64"
+              }
+            ],
+            "GlobalItemIds": [
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-63"
+              },
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-65"
+              },
+              {
+                "__type": "ItemId:#Exchange",
+                "ChangeKey": "fixture-id-56",
+                "Id": "fixture-id-66"
+              }
+            ],
+            "LastModifiedTime": "2026-01-01T12:00:00+00:00",
+            "InstanceKey": "[redacted]",
+            "Preview": "[redacted]",
+            "MailboxScope": null
+          }
+        ]
+      }
+    }
+  }
+}

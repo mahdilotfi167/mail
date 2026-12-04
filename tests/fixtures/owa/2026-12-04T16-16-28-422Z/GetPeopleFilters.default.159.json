@@ -1,0 +1,61 @@
+{
+  "sequence": 159,
+  "request": {
+    "method": "POST",
+    "path": "/owa/service.svc",
+    "action": "GetPeopleFilters",
+    "actionInQuery": true,
+    "payloadMode": "url-post-data-header",
+    "headerEncoding": "percent-encoded-json",
+    "headerNames": [
+      "action",
+      "content-type",
+      "x-owa-canary",
+      "x-owa-urlpostdata",
+      "x-owa-correlationid",
+      "x-owa-clientbuildversion",
+      "x-requested-with"
+    ],
+    "body": {}
+  },
+  "response": {
+    "status": 200,
+    "body": [
+      {
+        "DisplayName": "Fixture name",
+        "FolderId": {
+          "__type": "FolderId:#Exchange",
+          "Id": "fixture-id-120"
+        },
+        "ParentFolderId": {
+          "__type": "FolderId:#Exchange",
+          "Id": "fixture-id-121",
+          "ChangeKey": "fixture-id-2"
+        },
+        "TotalCount": 0
+      },
+      {
+        "DisplayName": "Fixture name",
+        "FolderId": {
+          "__type": "FolderId:#Exchange",
+          "Id": "fixture-id-122"
+        },
+        "ParentFolderId": {
+          "__type": "FolderId:#Exchange",
+          "Id": "fixture-id-37",
+          "ChangeKey": "fixture-id-2"
+        },
+        "TotalCount": 0
+      },
+      {
+        "DisplayName": "Fixture name",
+        "FolderId": {
+          "__type": "AddressListId:#Exchange",
+          "Id": "fixture-id-123"
+        },
+        "ParentFolderId": null,
+        "TotalCount": 0
+      }
+    ]
+  }
+}

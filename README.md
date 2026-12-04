@@ -33,4 +33,4 @@ The design tokens live in [`src/styles/tokens.css`](src/styles/tokens.css), and 
 
 ## OWA protocol evidence
 
-The [S1 capture report](docs/owa-s1-capture.md) documents the observed request formats, response paths, and what still needs a live check. The [sanitized fixtures](tests/fixtures/owa/2026-12-04T15-26-07-754Z/) are for offline tests, not for replaying requests against OWA.
+The [first S1 capture](docs/owa-s1-capture.md) and [second capture report](docs/owa-s1-follow-up.md) document observed request formats, response paths, and what still needs a live check. The [sanitized fixtures](tests/fixtures/owa/) are for offline tests, not for replaying requests against OWA.

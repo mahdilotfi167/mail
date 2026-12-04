@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>OWA connection check (S2)</title>
+    <script defer src="config.js"></script>
+    <script defer src="check.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>OWA connection check (S2)</h1>
+      <p>Sign in using the OWA tab, then return here. The connection check reads only the Inbox identifier and does not open or modify mail.</p>
+      <p><button id="run" type="button">Run connection check</button></p>
+      <h2>Synthetic conversation</h2>
+      <p>Use a one-message, already-read test conversation whose body contains <code>OWA-S2-SYNTHETIC-READ-8472</code>. In DevTools, find OWA’s successful GetConversationItems request for that conversation. Paste only the value of <code>X-OWA-UrlPostData</code> here, not the whole request or a canary. The check reports only whether the response contained the marker.</p>
+      <form id="conversation" autocomplete="off">
+        <label for="conversation-payload">Synthetic conversation request payload</label>
+        <input id="conversation-payload" type="password" required maxlength="12000" spellcheck="false" autocomplete="off">
+        <button id="run-conversation" type="submit">Run conversation check</button>
+      </form>
+      <p id="status" role="status">No check run yet.</p>
+      <p>After testing, sign out in OWA and close the test window.</p>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,215 @@
+{
+  "sequence": 119,
+  "request": {
+    "method": "POST",
+    "path": "/owa/service.svc",
+    "action": "ExecuteSearch",
+    "actionInQuery": true,
+    "payloadMode": "url-post-data-header",
+    "headerEncoding": "percent-encoded-json",
+    "headerNames": [
+      "action",
+      "content-type",
+      "x-owa-canary",
+      "x-owa-urlpostdata",
+      "x-owa-correlationid",
+      "x-owa-clientbuildversion",
+      "x-requested-with"
+    ],
+    "body": {
+      "__type": "ExecuteSearchJsonRequest:#Exchange",
+      "Header": {
+        "__type": "JsonRequestHeaders:#Exchange",
+        "RequestServerVersion": "V2016_06_15",
+        "TimeZoneContext": {
+          "__type": "TimeZoneContext:#Exchange",
+          "TimeZoneDefinition": {
+            "__type": "TimeZoneDefinitionType:#Exchange",
+            "Id": "fixture-id-5"
+          }
+        }
+      },
+      "Body": {
+        "__type": "ExecuteSearchRequest:#Exchange",
+        "ApplicationId": "[redacted]",
+        "SearchSessionId": "[redacted]",
+        "SearchScope": [
+          {
+            "__type": "PrimaryMailboxSearchScopeType:#Exchange",
+            "FolderScope": {
+              "__type": "SearchFolderScopeType:#Exchange"
+            }
+          }
+        ],
+        "Query": "[redacted]",
+        "SearchRefiners": null,
+        "SortOrder": "[redacted]"
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "Header": {
+        "ServerVersionInfo": {
+          "MajorVersion": 15,
+          "MinorVersion": 2,
+          "MajorBuildNumber": 2562,
+          "MinorBuildNumber": 57,
+          "Version": "V2017_08_18"
+        }
+      },
+      "Body": {
+        "ResponseCode": "NoError",
+        "ResponseClass": "Success",
+        "SearchResults": {
+          "Conversations": [
+            {
+              "ConversationId": {
+                "Id": "fixture-id-102"
+              },
+              "UniqueRecipients": [
+                "[redacted]"
+              ],
+              "UniqueSenders": [
+                "[redacted]"
+              ],
+              "LastDeliveryTime": "2026-01-01T12:00:00+00:00",
+              "FlagStatus": "NotFlagged",
+              "HasAttachments": false,
+              "MessageCount": 1,
+              "GlobalMessageCount": 1,
+              "UnreadCount": 0,
+              "GlobalUnreadCount": 0,
+              "Importance": "Normal",
+              "ItemIds": [
+                {
+                  "__type": "ItemId:#Exchange",
+                  "ChangeKey": "fixture-id-56",
+                  "Id": "fixture-id-103"
+                }
+              ],
+              "GlobalItemIds": [
+                {
+                  "__type": "ItemId:#Exchange",
+                  "ChangeKey": "fixture-id-56",
+                  "Id": "fixture-id-103"
+                }
+              ],
+              "LastModifiedTime": "2026-01-01T12:00:00+00:00",
+              "Preview": "[redacted]",
+              "MailboxScope": null,
+              "From": {
+                "Mailbox": {
+                  "Name": "Fixture name",
+                  "EmailAddress": "fixture@example.invalid",
+                  "RoutingType": "EX"
+                }
+              },
+              "ParentFolderId": {
+                "Id": "fixture-id-3"
+              }
+            },
+            {
+              "ConversationId": {
+                "Id": "fixture-id-104"
+              },
+              "UniqueRecipients": [
+                "[redacted]"
+              ],
+              "UniqueSenders": [
+                "[redacted]"
+              ],
+              "LastDeliveryTime": "2026-01-01T12:00:00+00:00",
+              "FlagStatus": "NotFlagged",
+              "HasAttachments": false,
+              "MessageCount": 1,
+              "GlobalMessageCount": 1,
+              "UnreadCount": 0,
+              "GlobalUnreadCount": 0,
+              "Importance": "Normal",
+              "ItemIds": [
+                {
+                  "__type": "ItemId:#Exchange",
+                  "ChangeKey": "fixture-id-56",
+                  "Id": "fixture-id-105"
+                }
+              ],
+              "GlobalItemIds": [
+                {
+                  "__type": "ItemId:#Exchange",
+                  "ChangeKey": "fixture-id-56",
+                  "Id": "fixture-id-105"
+                }
+              ],
+              "LastModifiedTime": "2026-01-01T12:00:00+00:00",
+              "Preview": "[redacted]",
+              "MailboxScope": null,
+              "From": {
+                "Mailbox": {
+                  "Name": "Fixture name",
+                  "EmailAddress": "fixture@example.invalid",
+                  "RoutingType": "EX"
+                }
+              },
+              "ParentFolderId": {
+                "Id": "fixture-id-1"
+              }
+            },
+            {
+              "ConversationId": {
+                "Id": "fixture-id-106"
+              },
+              "UniqueRecipients": [
+                "[redacted]"
+              ],
+              "UniqueSenders": [
+                "[redacted]"
+              ],
+              "LastDeliveryTime": "2026-01-01T12:00:00+00:00",
+              "FlagStatus": "NotFlagged",
+              "HasAttachments": false,
+              "MessageCount": 1,
+              "GlobalMessageCount": 1,
+              "UnreadCount": 1,
+              "GlobalUnreadCount": 1,
+              "Importance": "Normal",
+              "ItemIds": [
+                {
+                  "__type": "ItemId:#Exchange",
+                  "ChangeKey": "fixture-id-56",
+                  "Id": "fixture-id-107"
+                }
+              ],
+              "GlobalItemIds": [
+                {
+                  "__type": "ItemId:#Exchange",
+                  "ChangeKey": "fixture-id-56",
+                  "Id": "fixture-id-107"
+                }
+              ],
+              "LastModifiedTime": "2026-01-01T12:00:00+00:00",
+              "Preview": "[redacted]",
+              "MailboxScope": null,
+              "From": {
+                "Mailbox": {
+                  "Name": "Fixture name",
+                  "EmailAddress": "fixture@example.invalid",
+                  "RoutingType": "EX"
+                }
+              },
+              "ParentFolderId": {
+                "Id": "fixture-id-76"
+              }
+            }
+          ],
+          "Items": null,
+          "MoreResultsAvailable": true,
+          "People": null,
+          "SearchRefiners": null,
+          "SearchResultsCount": 1
+        }
+      }
+    }
+  }
+}

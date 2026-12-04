@@ -1,0 +1,225 @@
+{
+  "sequence": 4,
+  "request": {
+    "method": "POST",
+    "path": "/owa/service.svc",
+    "action": "GetConversationItems",
+    "actionInQuery": true,
+    "payloadMode": "url-post-data-header",
+    "headerEncoding": "percent-encoded-json",
+    "headerNames": [
+      "action",
+      "content-type",
+      "x-owa-canary",
+      "x-owa-urlpostdata",
+      "x-owa-correlationid",
+      "x-owa-clientbuildversion",
+      "x-requested-with"
+    ],
+    "body": {
+      "__type": "GetConversationItemsJsonRequest:#Exchange",
+      "Header": {
+        "__type": "JsonRequestHeaders:#Exchange",
+        "RequestServerVersion": "V2017_08_18",
+        "TimeZoneContext": {
+          "__type": "TimeZoneContext:#Exchange",
+          "TimeZoneDefinition": {
+            "__type": "TimeZoneDefinitionType:#Exchange",
+            "Id": "fixture-id-5"
+          }
+        }
+      },
+      "Body": {
+        "__type": "GetConversationItemsRequest:#Exchange",
+        "Conversations": [
+          {
+            "__type": "ConversationRequestType:#Exchange",
+            "ConversationId": {
+              "__type": "ItemId:#Exchange",
+              "Id": "fixture-id-6"
+            },
+            "SyncState": ""
+          }
+        ],
+        "ItemShape": {
+          "__type": "ItemResponseShape:#Exchange",
+          "BaseShape": "IdOnly",
+          "FilterHtmlContent": true,
+          "AddBlankTargetToLinks": true,
+          "ClientSupportsIrm": true,
+          "InlineImageUrlTemplate": "[redacted]",
+          "MaximumBodySize": 2097152,
+          "MaximumRecipientsToReturn": 20
+        },
+        "ShapeName": "[redacted]",
+        "SortOrder": "DateOrderDescending",
+        "MaxItemsToReturn": 20,
+        "FoldersToIgnore": [
+          {
+            "__type": "FolderId:#Exchange",
+            "ChangeKey": "fixture-id-2",
+            "Id": "fixture-id-7"
+          }
+        ]
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "Header": {
+        "ServerVersionInfo": {
+          "MajorVersion": 15,
+          "MinorVersion": 2,
+          "MajorBuildNumber": 2562,
+          "MinorBuildNumber": 57,
+          "Version": "V2017_08_18"
+        }
+      },
+      "Body": {
+        "ResponseMessages": {
+          "Items": [
+            {
+              "__type": "GetConversationItemsResponseMessage:#Exchange",
+              "ResponseCode": "NoError",
+              "ResponseClass": "Success",
+              "Conversation": {
+                "ConversationId": {
+                  "Id": "fixture-id-6"
+                },
+                "SyncState": "[redacted]",
+                "ConversationNodes": [
+                  {
+                    "InternetMessageId": "fixture-id-8",
+                    "Items": [
+                      {
+                        "__type": "Message:#Exchange",
+                        "ItemId": {
+                          "ChangeKey": "fixture-id-9",
+                          "Id": "fixture-id-10"
+                        },
+                        "ParentFolderId": {
+                          "Id": "fixture-id-3",
+                          "ChangeKey": "fixture-id-2"
+                        },
+                        "ItemClass": "IPM.Note",
+                        "Subject": "OWA spike test",
+                        "Importance": "Normal",
+                        "Sensitivity": "Normal",
+                        "Attachments": [
+                          {
+                            "__type": "FileAttachment:#Exchange",
+                            "AttachmentId": {
+                              "Id": "fixture-id-11"
+                            },
+                            "ContentId": "[redacted]",
+                            "ContentType": "[redacted]",
+                            "IsInline": true,
+                            "LastModifiedTime": "2026-01-01T12:00:00",
+                            "Name": "Fixture name",
+                            "Size": 1
+                          },
+                          {
+                            "__type": "FileAttachment:#Exchange",
+                            "AttachmentId": {
+                              "Id": "fixture-id-12"
+                            },
+                            "ContentId": "[redacted]",
+                            "ContentType": "[redacted]",
+                            "IsInline": true,
+                            "LastModifiedTime": "2026-01-01T12:00:00",
+                            "Name": "Fixture name",
+                            "Size": 1
+                          },
+                          {
+                            "__type": "FileAttachment:#Exchange",
+                            "AttachmentId": {
+                              "Id": "fixture-id-13"
+                            },
+                            "ContentId": "[redacted]",
+                            "ContentType": "[redacted]",
+                            "IsInline": true,
+                            "LastModifiedTime": "2026-01-01T12:00:00",
+                            "Name": "Fixture name",
+                            "Size": 1
+                          }
+                        ],
+                        "DateTimeReceived": "2026-01-01T12:00:00+00:00",
+                        "Size": 1,
+                        "IsSubmitted": false,
+                        "IsDraft": false,
+                        "DateTimeSent": "2026-01-01T12:00:00+00:00",
+                        "DateTimeCreated": "2026-01-01T12:00:00+00:00",
+                        "HasAttachments": false,
+                        "ExtendedProperty": [
+                          {
+                            "Value": "[redacted]"
+                          },
+                          {
+                            "Value": "[redacted]"
+                          },
+                          {
+                            "Value": "[redacted]"
+                          }
+                        ],
+                        "LastModifiedTime": "2026-01-01T12:00:00+00:00",
+                        "ConversationId": {
+                          "Id": "fixture-id-6"
+                        },
+                        "UniqueBody": {
+                          "BodyType": "HTML",
+                          "Value": "[redacted]"
+                        },
+                        "Flag": {
+                          "FlagStatus": "NotFlagged"
+                        },
+                        "InstanceKey": "[redacted]",
+                        "Preview": "[redacted]",
+                        "Sender": {
+                          "Mailbox": {
+                            "Name": "Fixture name",
+                            "EmailAddress": "fixture@example.invalid",
+                            "RoutingType": "SMTP",
+                            "MailboxType": "Mailbox"
+                          }
+                        },
+                        "ToRecipients": [
+                          {
+                            "Name": "Fixture name",
+                            "EmailAddress": "fixture@example.invalid",
+                            "RoutingType": "SMTP",
+                            "MailboxType": "Mailbox"
+                          }
+                        ],
+                        "From": {
+                          "Mailbox": {
+                            "Name": "Fixture name",
+                            "EmailAddress": "fixture@example.invalid",
+                            "RoutingType": "SMTP",
+                            "MailboxType": "Mailbox"
+                          }
+                        },
+                        "InternetMessageId": "fixture-id-8",
+                        "IsRead": true,
+                        "ReplyTo": [
+                          {
+                            "Name": "Fixture name",
+                            "EmailAddress": "fixture@example.invalid",
+                            "RoutingType": "SMTP",
+                            "MailboxType": "Mailbox",
+                            "RelevanceScore": 0
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ],
+                "LastModifiedTime": null
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
