@@ -137,8 +137,13 @@
     margin: 0;
     background: var(--surface-default-primary);
     color: var(--content-default-primary);
-    font-family: var(--font-ui);
-    font-size: 16px;
+    /*
+     * Chrome injects a legacy default stylesheet into extension pages that
+     * sets body font-family and font-size. Keep the design system's type in
+     * control, including Vazirmatn when the interface language is Persian.
+     */
+    font-family: var(--font-ui) !important;
+    font-size: 16px !important;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
