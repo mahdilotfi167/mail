@@ -1,14 +1,8 @@
 import {
   AlertCircle,
-  Archive,
-  CalendarDays,
-  Check,
   ChevronDown,
+  Clock,
   Loader2,
-  MailOpen,
-  PencilLine,
-  Search,
-  Users,
 } from 'lucide-react';
 import { Collapsible as CollapsiblePrimitive } from 'radix-ui';
 import { useState } from 'react';
@@ -17,19 +11,7 @@ import { useI18n } from '@/i18n/i18n';
 import { detectDirection } from '@/i18n/direction';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
-
-const TOOL_ICONS: Record<string, typeof Search> = {
-  search_mail: Search,
-  read_message: MailOpen,
-  read_conversation: MailOpen,
-  list_calendar: CalendarDays,
-  find_people: Users,
-  create_draft: PencilLine,
-  send_message: PencilLine,
-  move_messages: Archive,
-  delete_messages: Archive,
-  mark_read: Check,
-};
+import { toolIcon } from './tool-icons';
 
 export function ToolLine({
   tool,
@@ -40,7 +22,7 @@ export function ToolLine({
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const Icon = TOOL_ICONS[tool.name] ?? Search;
+  const Icon = toolIcon(tool.name);
   const hasDetails = tool.input.length > 0 || tool.output.length > 0 || tool.error;
 
   return (
@@ -75,6 +57,8 @@ export function ToolLine({
         >
           {tool.status === 'running' ? (
             <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+          ) : tool.status === 'waiting' ? (
+            <Clock className="size-3.5" aria-hidden="true" />
           ) : tool.status === 'error' ? (
             <AlertCircle className="size-3.5" aria-hidden="true" />
           ) : (
@@ -155,6 +139,7 @@ function DetailList({
   title: string;
   rows: Array<{ label: string; value: string }>;
 }) {
+  const { t } = useI18n();
   return (
     <div className="min-w-0">
       <p className="mb-1.5 text-[10px] font-bold uppercase tracking-[0.08em] text-content-default-secondary">
@@ -167,9 +152,9 @@ function DetailList({
             className="grid grid-cols-[minmax(4rem,auto)_1fr] gap-2 text-[11.5px] leading-snug"
           >
             <dt className="font-content text-content-default-secondary">
-              {row.label}
+              {t(row.label)}
             </dt>
-            <dd className="min-w-0 font-content text-content-default-primary" dir={detectDirection(row.value)}>
+            <dd className="min-w-0 whitespace-pre-wrap break-words font-content text-content-default-primary" dir={detectDirection(row.value)}>
               {row.value}
             </dd>
           </div>

@@ -5,6 +5,10 @@ import { fa } from '../src/i18n/dictionary';
 import { PROVIDERS } from '../src/providers/config';
 import { SUGGESTIONS } from '../src/components/ai/empty-state';
 import { ERRORS } from '../src/providers/network';
+import { failures } from '../src/owa/protocol';
+import { toolLabels } from '../src/agent/mailbox-tools';
+import { detailLabels } from '../src/agent/messages';
+import { titleLabels } from '../src/agent/tool-titles';
 
 function sourceFiles(directory: string): string[] {
   const files: string[] = [];
@@ -57,6 +61,12 @@ describe('Persian dictionary', () => {
       ]),
       ...SUGGESTIONS.map((suggestion) => suggestion.label),
       ...Object.values(ERRORS),
+      ...Object.values(failures),
+      ...Object.values(toolLabels),
+      ...Object.values(detailLabels),
+      ...titleLabels,
+      'Results',
+      'Message preview',
       'Site access required',
       'Awaiting approval',
       'Authorized',

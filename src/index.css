@@ -294,6 +294,11 @@ select,
   overflow-wrap: anywhere;
 }
 
+.agent-markdown--reasoning {
+  color: var(--content-default-secondary);
+  font-size: 12px;
+}
+
 .agent-markdown > *:first-child {
   margin-top: 0;
 }

@@ -9,9 +9,9 @@ import { SparkleDisc } from '@/components/brand/brand-mark';
 
 export const SUGGESTIONS = [
   { icon: PenLine, label: 'Draft a professional email' },
-  { icon: Reply, label: 'Help me write a reply' },
-  { icon: MailOpen, label: 'Summarize text I provide' },
-  { icon: Languages, label: 'Translate text I provide' },
+  { icon: Reply, label: 'Help me reply to the open email' },
+  { icon: MailOpen, label: 'Summarize my unread mail' },
+  { icon: Languages, label: 'Translate the open email' },
 ] as const;
 
 export function EmptyState({
@@ -57,7 +57,7 @@ export function EmptyState({
       </div>
 
       <p className="mt-8 max-w-xs text-[10.5px] leading-relaxed text-content-default-secondary">
-        {t('Mailbox integration is not available in this build.')}
+        {t('Keep a signed-in Outlook tab open to use mailbox tools.')}
       </p>
     </div>
   );

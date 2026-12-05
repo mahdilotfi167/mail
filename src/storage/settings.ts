@@ -3,6 +3,7 @@ import { normalizeBaseURL, PROVIDER_IDS, providerOrigins, type ModelInfo, type P
 import { assertProviderAccess, ProviderError } from '@/providers/network';
 import { CODEX_CLIENT_VERSION, CODEX_STATUS_KEY, type CodexStatus } from '@/providers/codex/protocol';
 import { codexCommand } from '@/providers/codex/client';
+import { EXCHANGE_KEY, exchangePermission, normalizeExchangeURL, parseExchangeServer, savedExchangeServer, type ExchangeServer } from '@/owa/server-config';
 
 export const SELECTED_KEY = 'owaagent:ai-providers:v1';
 export const AGENT_KEY = 'owaagent:agent-settings:v1';
@@ -23,12 +24,12 @@ export const agentSchema = z.object({
     try { new Intl.DateTimeFormat('en', { timeZone: value }); return true; } catch { return false; }
   }),
   calendar: z.enum(['auto', 'jalali', 'gregorian']), digits: z.enum(['auto', 'persian', 'latin']),
-  autoApproveMoves: z.boolean(), maxSteps: z.number().int().min(1).max(30),
+  maxSteps: z.number().int().min(1).max(30),
 });
 export type AgentSettings = z.infer<typeof agentSchema>;
 export const DEFAULT_AGENT: AgentSettings = {
   instructions: '', timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-  maxSteps: 12, autoApproveMoves: false, calendar: 'auto', digits: 'auto',
+  maxSteps: 12, calendar: 'auto', digits: 'auto',
 };
 
 interface CatalogCache { baseURL: string; models: ModelInfo[]; clientVersion?: string }
@@ -43,6 +44,7 @@ export interface ProviderProfile {
 }
 
 export interface Settings {
+  exchange?: ExchangeServer & { hostAccess: boolean };
   selectedProvider: ProviderId;
   agent: AgentSettings;
   codex: CodexStatus;
@@ -69,7 +71,7 @@ export async function containsProviderAccess(id: ProviderId, baseURL?: string) {
 }
 
 export async function readSettings(): Promise<Settings> {
-  const keys = [SELECTED_KEY, AGENT_KEY, ...PROVIDER_IDS.flatMap(id => [providerKey(id), catalogKey(id)])];
+  const keys = [SELECTED_KEY, AGENT_KEY, EXCHANGE_KEY, ...PROVIDER_IDS.flatMap(id => [providerKey(id), catalogKey(id)])];
   const [values, codex] = await Promise.all([
     chrome.storage.local.get(keys), codexCommand({ action: 'status' }),
   ]);
@@ -87,7 +89,9 @@ export async function readSettings(): Promise<Settings> {
     };
     return [id, profile] as const;
   }));
+  const exchange = parseExchangeServer(values[EXCHANGE_KEY]);
   return {
+    exchange: exchange && { ...exchange, hostAccess: await chrome.permissions.contains({ origins: [exchangePermission(exchange.origin)] }) },
     selectedProvider: z.object({ selectedProvider: providerIdSchema }).safeParse(values[SELECTED_KEY]).data?.selectedProvider ?? 'codex',
     profiles: Object.fromEntries(pairs) as Settings['profiles'],
     agent: agentSchema.safeParse(values[AGENT_KEY]).data ?? DEFAULT_AGENT,
@@ -96,7 +100,7 @@ export async function readSettings(): Promise<Settings> {
 }
 
 export function isSettingsKey(key: string) {
-  return [SELECTED_KEY, AGENT_KEY, CODEX_STATUS_KEY].includes(key) ||
+  return [SELECTED_KEY, AGENT_KEY, CODEX_STATUS_KEY, EXCHANGE_KEY].includes(key) ||
     PROVIDER_IDS.some(id => key === providerKey(id) || key === catalogKey(id));
 }
 
@@ -104,9 +108,44 @@ export function saveAgentSettings(settings: AgentSettings) {
   return chrome.storage.local.set({ [AGENT_KEY]: agentSchema.parse(settings) });
 }
 
+export async function assertSeparateProvider(baseURL: string) {
+  if ((await savedExchangeServer())?.origin === new URL(baseURL).origin) throw new ProviderError('exchangeOrigin');
+}
+
+export async function saveExchangeServer(origin: string) {
+  origin = normalizeExchangeURL(origin);
+  const pattern = exchangePermission(origin);
+  if (!await chrome.permissions.contains({ origins: [pattern] })) throw new ProviderError('permission');
+  const profile = await savedProfile('custom');
+  if ([...providerOrigins('codex'), ...providerOrigins('openrouter')].includes(pattern) ||
+      (profile && new URL(profile.baseURL).origin === origin)) throw new ProviderError('exchangeOrigin');
+  const previous = await savedExchangeServer();
+  await chrome.storage.local.set({ [EXCHANGE_KEY]: { origin, revision: crypto.randomUUID() } });
+  return !previous || exchangePermission(previous.origin) === pattern || await releaseExchangePermission(previous.origin);
+}
+
+export async function forgetExchangeServer() {
+  const previous = await savedExchangeServer();
+  await chrome.storage.local.remove(EXCHANGE_KEY);
+  return !previous || await releaseExchangePermission(previous.origin);
+}
+
+async function releaseExchangePermission(origin: string) {
+  try {
+    const pattern = exchangePermission(origin);
+    for (const id of PROVIDER_IDS) {
+      const profile = await savedProfile(id);
+      if (profile && providerOrigins(id, profile.baseURL).includes(pattern)) return true;
+    }
+    await chrome.permissions.remove({ origins: [pattern] });
+    return !await chrome.permissions.contains({ origins: [pattern] });
+  } catch { return false; }
+}
+
 export async function saveProfile(id: ProviderId, form: ProviderForm) {
   await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
   const baseURL = id === 'custom' ? normalizeBaseURL(form.baseURL) : '';
+  if (id === 'custom') await assertSeparateProvider(baseURL);
   await assertProviderAccess(id, baseURL);
   const previous = await savedProfile(id);
   const key = (id === 'codex' || form.clearKey) ? '' : form.apiKey.trim() ||
@@ -138,6 +177,8 @@ export function saveCatalog(id: ProviderId, baseURL: string, models: ModelInfo[]
 }
 
 async function releaseOrigins(id: ProviderId, baseURL: string, keep: string[] = []) {
+  const exchange = await savedExchangeServer();
+  if (exchange) keep.push(exchangePermission(exchange.origin));
   const otherIds = PROVIDER_IDS.filter(other => other !== id);
   const profiles = await Promise.all(otherIds.map(savedProfile));
   otherIds.forEach((other, index) => {

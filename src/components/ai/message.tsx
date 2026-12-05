@@ -132,6 +132,7 @@ function AssistantParts({
             <Reasoning
               key={`reasoning-${index}`}
               text={part.text}
+              streaming={streaming}
             />
           );
         }

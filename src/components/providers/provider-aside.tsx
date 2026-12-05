@@ -28,7 +28,7 @@ export function ProviderAside({ providerId }: { providerId: ProviderId }) {
         </div>
         <p className="mt-2.5 text-[11px] leading-relaxed text-content-default-secondary">
           {t(
-            'When you send a message, the current conversation and your assistant instructions go to the selected provider. This build does not access your mailbox.',
+            'Your chat, assistant instructions, and mailbox data the assistant reads go to your selected AI provider. Tool results are saved in local chat history. Your Outlook session stays in the browser.',
           )}
         </p>
         <p className="mt-2 text-[10.5px] leading-relaxed text-content-default-secondary">

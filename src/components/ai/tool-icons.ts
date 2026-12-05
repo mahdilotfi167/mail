@@ -1,0 +1,55 @@
+import {
+  AppWindow,
+  Archive,
+  Calendar,
+  CalendarDays,
+  CalendarPlus,
+  CalendarSync,
+  Flag,
+  FolderInput,
+  Folders,
+  MailCheck,
+  MailOpen,
+  Mails,
+  MessagesSquare,
+  Paperclip,
+  PencilLine,
+  Reply,
+  Search,
+  Send,
+  Tags,
+  Trash2,
+  Users,
+  Wrench,
+  type LucideIcon,
+} from 'lucide-react';
+import type { Operation } from '@/owa/protocol';
+
+const TOOL_ICONS: Record<Operation, LucideIcon> = {
+  list_folders: Folders,
+  list_messages: Mails,
+  search_mail: Search,
+  read_message: MailOpen,
+  read_conversation: MessagesSquare,
+  get_current_context: AppWindow,
+  list_calendars: Calendar,
+  list_calendar: CalendarDays,
+  find_people: Users,
+  read_attachment_text: Paperclip,
+  get_auto_reply: Reply,
+  create_draft: PencilLine,
+  send_message: Send,
+  move_messages: FolderInput,
+  archive: Archive,
+  delete_messages: Trash2,
+  mark_read: MailCheck,
+  set_flag: Flag,
+  set_categories: Tags,
+  create_event: CalendarPlus,
+  respond_to_meeting: CalendarSync,
+  set_auto_reply: Reply,
+};
+
+export function toolIcon(name: string): LucideIcon {
+  return Object.hasOwn(TOOL_ICONS, name) ? TOOL_ICONS[name as Operation] : Wrench;
+}

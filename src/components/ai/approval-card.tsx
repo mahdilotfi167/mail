@@ -3,39 +3,15 @@ import {
   Check,
   CheckCircle2,
   Info,
-  PencilLine,
   ShieldCheck,
   X,
   XCircle,
 } from 'lucide-react';
-import { useState } from 'react';
 import type { ApprovalRequest } from '@/app/types';
 import { useI18n } from '@/i18n/i18n';
 import { detectDirection } from '@/i18n/direction';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogTitle,
-} from '@/components/ui/dialog';
-import { Textarea } from '@/components/ui/input';
-
-const DRAFT_PREVIEWS = {
-  en: `Hi Sara,
-
-Thanks for following up. I'll review the contract tomorrow and send my final notes before the end of the day.
-
-Best,
-Mehdi`,
-  fa: `سلام سارا،
-
-ممنون از پیگیری. فردا قرارداد را بررسی می‌کنم و پیش از پایان روز نظر نهایی‌ام را می‌فرستم.
-
-با احترام،
-مهدی`,
-} as const;
 
 export function ApprovalCard({
   approval,
@@ -46,11 +22,8 @@ export function ApprovalCard({
   onApprove: (approval: ApprovalRequest) => void;
   onDeny: (approval: ApprovalRequest) => void;
 }) {
-  const { t, language } = useI18n();
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState<string>(DRAFT_PREVIEWS[language]);
+  const { t } = useI18n();
   const pending = approval.status === 'pending';
-  const canEdit = approval.toolName === 'create_draft';
 
   if (!pending) {
     const approved = approval.status === 'approved';
@@ -96,18 +69,10 @@ export function ApprovalCard({
         role="group"
         aria-labelledby={`approval-title-${approval.id}`}
         onKeyDown={(event) => {
-          if (event.key === 'Escape') {
+          if (event.key === 'Escape' && !approval.denyDisabled) {
             event.preventDefault();
             onDeny(approval);
             return;
-          }
-          if (
-            event.key === 'Enter' &&
-            !(event.target instanceof HTMLButtonElement) &&
-            !(event.target instanceof HTMLTextAreaElement)
-          ) {
-            event.preventDefault();
-            onApprove(approval);
           }
         }}
         className="overflow-hidden rounded-2xl border border-border-brand-primary/55 bg-surface-default-primary"
@@ -153,7 +118,7 @@ export function ApprovalCard({
                 </dt>
                 <dd
                   className={cn(
-                    'min-w-0 flex-1 font-content text-[11.5px] leading-snug text-content-default-primary',
+                    'min-w-0 flex-1 whitespace-pre-wrap break-words font-content text-[11.5px] leading-snug text-content-default-primary',
                     detail.emphasize && 'font-medium',
                   )}
                   dir={detectDirection(detail.value)}
@@ -171,7 +136,7 @@ export function ApprovalCard({
               </p>
               <p
                 dir={detectDirection(approval.bodyPreview ?? '')}
-                className="line-clamp-3 whitespace-pre-wrap font-content text-[11.5px] leading-relaxed text-content-default-primary"
+                className="max-h-64 overflow-auto whitespace-pre-wrap break-words font-content text-[11.5px] leading-relaxed text-content-default-primary"
               >
                 {approval.bodyPreview}
               </p>
@@ -189,8 +154,8 @@ export function ApprovalCard({
             <Button
               type="button"
               variant="primary"
+              disabled={approval.approveDisabled}
               onClick={() => onApprove(approval)}
-              title={`${t('Approve')} (Enter)`}
             >
               <Check aria-hidden="true" />
               {t('Approve')}
@@ -198,28 +163,13 @@ export function ApprovalCard({
             <Button
               type="button"
               variant="outline"
+              disabled={approval.denyDisabled}
               onClick={() => onDeny(approval)}
               title={`${t('Deny')} (Esc)`}
             >
               <X aria-hidden="true" />
               {t('Deny')}
             </Button>
-            {canEdit ? (
-              <Button
-                type="button"
-                variant="ghost"
-                onClick={() => {
-                  setDraft(DRAFT_PREVIEWS[language]);
-                  setEditing(true);
-                }}
-              >
-                <PencilLine aria-hidden="true" />
-                {t('Edit')}
-              </Button>
-            ) : null}
-            <span className="ms-auto hidden text-[10px] text-content-default-secondary sm:block">
-              {t('Enter to approve · Esc to deny')}
-            </span>
           </div>
           <p className="text-[10.5px] text-content-default-secondary">
             {t('Nothing changes until you approve.')}
@@ -227,41 +177,6 @@ export function ApprovalCard({
         </div>
       </div>
 
-      <Dialog open={editing} onOpenChange={setEditing}>
-        <DialogContent className="max-w-lg">
-          <DialogTitle>{t('Edit draft before approving')}</DialogTitle>
-          <DialogDescription>
-            {t('The assistant will save this text to Drafts. Sending is a separate step.')}
-          </DialogDescription>
-          <Textarea
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-            dir="auto"
-            className="mt-4 min-h-48 text-[14px] leading-relaxed"
-            aria-label={t('Draft body')}
-          />
-          <div className="mt-5 flex flex-row-reverse items-center gap-2">
-            <Button
-              type="button"
-              variant="primary"
-              onClick={() => {
-                setEditing(false);
-                onApprove(approval);
-              }}
-            >
-              <Check aria-hidden="true" />
-              {t('Save and approve')}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              onClick={() => setEditing(false)}
-            >
-              {t('Cancel')}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
     </>
   );
 }

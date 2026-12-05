@@ -14,7 +14,7 @@ describe('provider transport', () => {
   it('scopes permissions and validates the exact configured base', () => {
     expect(normalizeBaseURL('http://127.0.0.1:1234/v1/')).toBe('http://127.0.0.1:1234/v1');
     expect(providerOrigins('custom', 'http://127.0.0.1:1234/v1')).toEqual(['http://127.0.0.1/*']);
-    for (const url of ['http://example.test', 'https://user:pass@example.test', 'https://example.test/v1?key=x', 'https://example.test/#', 'https://email.bluteam.ir/owa']) {
+    for (const url of ['http://example.test', 'https://user:pass@example.test', 'https://example.test/v1?key=x', 'https://example.test/#', 'https://mail.example.test/owa']) {
       expect(() => normalizeBaseURL(url)).toThrow();
     }
   });

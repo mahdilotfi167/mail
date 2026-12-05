@@ -51,7 +51,7 @@ export function ConnectCard() {
 
       <div className="mt-5 flex items-center gap-1.5 text-[10.5px] text-content-default-secondary">
         <ShieldCheck className="size-3.5" aria-hidden="true" />
-        {t('Mailbox integration is not available in this build.')}
+        {t('Keep a signed-in Outlook tab open to use mailbox tools.')}
       </div>
     </div>
   );

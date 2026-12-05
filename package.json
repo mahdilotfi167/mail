@@ -12,6 +12,8 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "test:ai": "npm run build && node scripts/test-ai.mjs",
+    "mock:owa": "node scripts/serve-mock-owa.mjs",
+    "test:mock-owa": "npm run build && node scripts/mock-owa.mjs --self-test",
     "check": "npm run typecheck && npm test && npm run build"
   },
   "dependencies": {

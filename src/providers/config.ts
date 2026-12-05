@@ -1,3 +1,5 @@
+import { isLoopback } from '@/owa/server-config';
+
 export const PROVIDER_IDS = ['codex', 'openrouter', 'custom'] as const;
 export type ProviderId = (typeof PROVIDER_IDS)[number];
 
@@ -34,11 +36,9 @@ export interface ModelInfo {
 
 export function normalizeBaseURL(value: string): string {
   const url = new URL(value.trim());
-  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
   if (
-    !(url.protocol === 'https:' || (url.protocol === 'http:' && loopback)) ||
-    url.username || url.password || url.href.includes('?') || url.href.includes('#') ||
-    url.hostname.replace(/\.$/, '') === 'email.bluteam.ir'
+    !(url.protocol === 'https:' || (url.protocol === 'http:' && isLoopback(url.hostname))) ||
+    url.username || url.password || url.href.includes('?') || url.href.includes('#') || /^\/owa(?:\/|$)/i.test(url.pathname)
   ) throw new Error('Invalid provider base URL');
   return url.href.replace(/\/+$/, '');
 }

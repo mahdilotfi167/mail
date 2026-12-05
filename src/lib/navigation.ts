@@ -1,4 +1,5 @@
 import type { ProviderId } from '@/providers/config';
+import { savedExchangeServer } from '@/owa/server-config';
 
 function hasExtensionRuntime(): boolean {
   return (
@@ -8,12 +9,12 @@ function hasExtensionRuntime(): boolean {
   );
 }
 
-export function openOptionsAt(provider?: ProviderId): void {
-  const fragment = provider ? `#providers/${provider}` : '';
+export function openOptionsAt(provider?: ProviderId | 'exchange'): void {
+  const fragment = provider === 'exchange' ? '#exchange' : provider ? `#providers/${provider}` : '';
 
   if (hasExtensionRuntime()) {
     try {
-      if (provider) {
+      if (provider && provider !== 'exchange') {
         localStorage.setItem('owaagent:options-target', provider);
       }
       const url = chrome.runtime.getURL(`options.html${fragment}`);
@@ -32,8 +33,9 @@ export function openOptionsAt(provider?: ProviderId): void {
 }
 
 export function openOwaMessage(messageId: string): void {
-  const url = `https://email.bluteam.ir/owa/?ItemID=${encodeURIComponent(messageId)}`;
-  window.open(url, '_blank', 'noopener,noreferrer');
+  void savedExchangeServer().then(server => {
+    if (server) return chrome.tabs.create({ url: `${server.origin}/owa/?ItemID=${encodeURIComponent(messageId)}` });
+  }).catch(() => undefined);
 }
 
 export function openExternal(url: string): void {
@@ -46,6 +48,6 @@ export function openExternal(url: string): void {
   }
 }
 
-export function openOwa(): void {
-  window.open('https://email.bluteam.ir/owa/', '_blank', 'noopener,noreferrer');
+export function openOwa(origin: string): void {
+  window.open(`${origin}/owa/`, '_blank', 'noopener,noreferrer');
 }

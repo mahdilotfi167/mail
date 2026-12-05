@@ -3,11 +3,14 @@ import { Collapsible as CollapsiblePrimitive } from 'radix-ui';
 import { useState } from 'react';
 import { useI18n } from '@/i18n/i18n';
 import { detectDirection } from '@/i18n/direction';
+import { Markdown } from './markdown';
 
 export function Reasoning({
   text,
+  streaming,
 }: {
   text: string;
+  streaming: boolean;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
@@ -30,12 +33,12 @@ export function Reasoning({
         />
       </CollapsiblePrimitive.Trigger>
       <CollapsiblePrimitive.Content className="overflow-hidden">
-        <p
-          className="my-2 whitespace-pre-wrap break-words border-s-2 border-border-default-secondary ps-3 font-content text-[12px] leading-relaxed text-content-default-secondary"
+        <div
+          className="my-2 border-s-2 border-border-default-secondary ps-3"
           dir={detectDirection(text)}
         >
-          {text}
-        </p>
+          <Markdown streaming={streaming} className="agent-markdown--reasoning">{text}</Markdown>
+        </div>
       </CollapsiblePrimitive.Content>
     </CollapsiblePrimitive.Root>
   );

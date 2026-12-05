@@ -10,15 +10,17 @@ import { ThemeMenu } from '@/components/app/theme-menu';
 import { AgentSettings } from '@/components/options/agent-settings';
 import { DataPrivacy } from '@/components/options/data-privacy';
 import { OverviewCards } from '@/components/options/overview-cards';
+import { ExchangeSettings } from '@/components/options/exchange-settings';
 import { ProviderAside } from '@/components/providers/provider-aside';
 import { ProviderPanel } from '@/components/providers/provider-panel';
 import { ProviderSelect } from '@/components/providers/provider-select';
 
-const SECTIONS = ['overview', 'providers', 'agent', 'privacy'] as const;
+const SECTIONS = ['overview', 'exchange', 'providers', 'agent', 'privacy'] as const;
 type SectionId = (typeof SECTIONS)[number];
 
 const NAV: Array<{ id: SectionId; label: string }> = [
   { id: 'overview', label: 'Overview' },
+  { id: 'exchange', label: 'Exchange' },
   { id: 'providers', label: 'Providers' },
   { id: 'agent', label: 'Agent' },
   { id: 'privacy', label: 'Data & privacy' },
@@ -47,7 +49,7 @@ export function OptionsApp() {
     const storedTarget = localStorage.getItem('owaagent:options-target');
     const hash = window.location.hash;
     const match = hash.match(/^#providers\/([a-z-]+)/);
-    const target = match?.[1] ?? storedTarget;
+    const target = match?.[1] ?? (hash ? undefined : storedTarget);
     if (!loaded) return;
     if (isProviderId(target)) void selectProvider(target).catch(() => setSwitchError(true));
     const section = (match?.[1] ? 'providers' : hash.replace('#', '').split('/')[0]) as
@@ -192,7 +194,13 @@ export function OptionsApp() {
         </div>
 
         <div className="mt-7 space-y-12">
-          <OverviewCards onManage={() => navigate('providers')} />
+          <OverviewCards onManage={() => navigate('providers')} onExchange={() => navigate('exchange')} />
+
+          <section id="exchange" className="scroll-mt-28 md:scroll-mt-24">
+            <SectionHeading eyebrow={t('Exchange')} title={t('Connect your mailbox')}
+              description={t('An Exchange server is required. The extension uses the Outlook tab and its existing signed-in session.')}/>
+            {loaded ? <ExchangeSettings /> : null}
+          </section>
 
           <section id="providers" className="scroll-mt-28 md:scroll-mt-24">
             <SectionHeading

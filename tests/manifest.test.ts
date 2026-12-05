@@ -4,6 +4,12 @@ import manifest from '../public/manifest.json';
 import pkg from '../package.json';
 
 describe('extension manifest', () => {
+  it('has no default mailbox permission or static mailbox script', () => {
+    expect(manifest).not.toHaveProperty('host_permissions');
+    expect(manifest).not.toHaveProperty('content_scripts');
+    expect(manifest.permissions).toContain('scripting');
+    expect(manifest.optional_host_permissions).toEqual(expect.arrayContaining(['http://*/*', 'https://*/*']));
+  });
   it('uses the package version and references existing pages and icons', () => {
     expect(manifest.version).toBe(pkg.version);
     for (const page of [manifest.side_panel.default_path, manifest.options_page]) {

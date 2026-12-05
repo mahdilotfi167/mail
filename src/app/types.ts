@@ -19,7 +19,7 @@ export interface ToolCall {
   name: string;
   label: string;
   summary: string;
-  status: 'running' | 'completed' | 'error';
+  status: 'waiting' | 'running' | 'completed' | 'error';
   input: Array<{ label: string; value: string }>;
   output: Array<{ label: string; value: string }>;
   duration?: string;
@@ -39,6 +39,8 @@ export interface ApprovalRequest {
   details: Array<{ label: string; value: string; emphasize?: boolean }>;
   bodyPreview?: string;
   note?: string;
+  approveDisabled?: boolean;
+  denyDisabled?: boolean;
 }
 
 export type MessagePart =

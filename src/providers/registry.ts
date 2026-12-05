@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { CODEX_BASE, normalizeBaseURL, OPENROUTER_BASE, type ModelInfo, type ProviderId } from './config';
 import { codexFetch, fetchCodexCatalog } from './codex/client';
 import { assertProviderAccess, exactEndpointFetch, providerFetch, ProviderError, rejectHTTP } from './network';
-import { savedProfile, type ProviderForm, type SavedProfile } from '@/storage/settings';
+import { assertSeparateProvider, savedProfile, type ProviderForm, type SavedProfile } from '@/storage/settings';
 
 const listing = z.object({
   id: z.string().min(1).max(512).optional(), slug: z.string().min(1).max(512).optional(),
@@ -38,6 +38,7 @@ export function normalizeCatalog(id: ProviderId, value: unknown): ModelInfo[] {
 export async function listModels(id: ProviderId, form?: ProviderForm, signal?: AbortSignal): Promise<ModelInfo[]> {
   const stored = id !== 'codex' ? await savedProfile(id) : undefined;
   const baseURL = id === 'custom' ? normalizeBaseURL(form?.baseURL ?? stored?.baseURL ?? '') : '';
+  if (id === 'custom') await assertSeparateProvider(baseURL);
   const apiKey = form?.clearKey ? '' : form?.apiKey.trim() || (stored?.baseURL === baseURL ? stored.apiKey : '');
   await assertProviderAccess(id, baseURL);
   const response = id === 'codex' ? await fetchCodexCatalog(signal) :
@@ -72,6 +73,7 @@ export function getModel(id: ProviderId, profile: SavedProfile): LanguageModel {
 export async function resolveModel(id: ProviderId) {
   const profile = await savedProfile(id);
   if (!profile) throw new ProviderError('auth');
+  if (id === 'custom') await assertSeparateProvider(profile.baseURL);
   await assertProviderAccess(id, profile.baseURL);
   return { model: getModel(id, profile), profile };
 }

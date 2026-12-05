@@ -1,8 +1,11 @@
 import { AlertTriangle, ArrowDown, History as HistoryIcon, Plus, Settings2 } from 'lucide-react';
 import { useChat } from '@ai-sdk/react';
+import { isStaticToolUIPart } from 'ai';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { createChatTransport } from '@/agent/chat';
+import { approvalsComplete, createChatTransport } from '@/agent/chat';
+import { canRegenerate, estimateTokens, historyBudget, historyDestination, matchesDestination, recentTurns, requestHistory } from '@/agent/history';
 import { displayMessage, textOf, usageFor, type AgentMessage } from '@/agent/messages';
+import { toolTitlesFor } from '@/agent/tool-titles';
 import { useSettings, withProviderLock } from '@/storage/settings-context';
 import { providerReadiness, saveModel, selectProvider } from '@/storage/settings';
 import { ACTIVE_THREAD_KEY, createThread, deleteThread, listThreads, threadSnapshot, updateThread, watchHistory, type ChatThread } from '@/storage/threads';
@@ -21,6 +24,8 @@ import { ModelPicker } from '@/components/ai/model-picker';
 import { LanguageMenu } from '@/components/app/language-menu';
 import { ThemeMenu } from '@/components/app/theme-menu';
 import { useCodexModelBootstrap } from './codex-model';
+import { MailboxStatus } from '@/components/app/mailbox-status';
+import { failures } from '@/owa/protocol';
 
 export function SidePanelApp() {
   const { t } = useI18n();
@@ -78,6 +83,7 @@ function Conversation({ id, initial, threads, onOpen, historyError }: {
 }) {
   const { t, dir } = useI18n();
   const { state, providerBusy } = useSettings();
+  const exchangeReady = state.exchange?.hostAccess === true;
   const providerId = state.selectedProvider;
   const profile = state.profiles[providerId];
   const readiness = providerReadiness(state, providerId);
@@ -87,7 +93,8 @@ function Conversation({ id, initial, threads, onOpen, historyError }: {
   const showCodexRecovery = codexAuthorized && !readiness.ready;
   const codexModel = useCodexModelBootstrap(needsCodexModel);
   const model = profile.catalog?.find(item => item.id === profile.model);
-  const transport = useMemo(() => createChatTransport(providerId, state.agent), [providerId, state.agent]);
+  const contextWindow = model?.contextWindow;
+  const transport = useMemo(() => createChatTransport(providerId, state.agent, contextWindow), [providerId, state.agent, contextWindow]);
   const [draft, setDraft] = useState('');
   const [historyOpen, setHistoryOpen] = useState(false);
   const [running, setRunning] = useState(false);
@@ -116,7 +123,7 @@ function Conversation({ id, initial, threads, onOpen, historyError }: {
       if (!mounted.current || isAbort || isError) return;
       const last = messages.at(-1);
       if (isDisconnect || finishReason === 'interrupted') setTurnError(errorKey(undefined, 'network'));
-      else if (last?.role !== 'assistant' || !textOf(last).trim()) {
+      else if (last?.role !== 'assistant' || (!textOf(last).trim() && !last.parts.some(isStaticToolUIPart))) {
         setTurnError(errorKey(undefined, providerId === 'codex' ? 'codexBackend' : 'noAnswer'));
       }
     },
@@ -125,7 +132,17 @@ function Conversation({ id, initial, threads, onOpen, historyError }: {
   const streaming = chat.status === 'submitted' || chat.status === 'streaming';
   const busy = running || streaming;
   const last = messages.at(-1);
-  const usage = useMemo(() => usageFor(messages), [messages]);
+  const destination = state.exchange && historyDestination(providerId, profile.baseURL, state.exchange);
+  const sameDestination = Boolean(destination && matchesDestination(last?.metadata?.toolHistory, destination));
+  const retryable = canRegenerate(last);
+  const pending = last?.role === 'assistant' ? last.parts.filter(isStaticToolUIPart).filter(part => part.state === 'approval-requested') : [];
+  const usage = useMemo(() => {
+    const target = state.exchange && historyDestination(providerId, profile.baseURL, state.exchange);
+    const scope = target && messages.slice().reverse().find(message => matchesDestination(message.metadata?.toolHistory, target))?.metadata?.toolHistory;
+    const context = target ? estimateTokens(recentTurns(requestHistory(messages, target, scope?.mailboxId), historyBudget(contextWindow))) : 0;
+    return usageFor(messages, context);
+  }, [messages, state.exchange, providerId, profile.baseURL, contextWindow]);
+  const toolTitles = useMemo(() => toolTitlesFor(messages, state.exchange?.revision), [messages, state.exchange?.revision]);
 
   useEffect(() => {
     mounted.current = true;
@@ -149,8 +166,11 @@ function Conversation({ id, initial, threads, onOpen, historyError }: {
     if (el) el.scrollTop = el.scrollHeight;
   };
 
-  const run = async (prompt?: string) => {
-    if (inFlight.current || !readiness.ready || (prompt === undefined && !last)) return;
+  const run = async (prompt?: string, decision?: { messageId: string; approvalId: string; approved: boolean }) => {
+    if (inFlight.current || !exchangeReady || !readiness.ready || (prompt === undefined && !last)) return;
+    if (!decision && (pending.length || (prompt === undefined && !retryable))) return;
+    const part = decision && last?.id === decision.messageId ? pending.find(part => part.approval?.id === decision.approvalId) : undefined;
+    if (decision && !part) return;
     inFlight.current = true;
     setRunning(true);
     setTurnError(undefined);
@@ -159,6 +179,24 @@ function Conversation({ id, initial, threads, onOpen, historyError }: {
       const ran = await withProviderLock(async () => {
         if (!mounted.current) return;
         scrollToLatest();
+        if (decision && part) {
+          const permit = last?.metadata?.permits?.[part.toolCallId];
+          if (decision.approved && (!sameDestination || !permit || permit.expiresAt <= Date.now() || permit.binding?.revision !== state.exchange?.revision)) {
+            setTurnError(failures.approval);
+            return;
+          }
+          await chat.addToolApprovalResponse({ id: decision.approvalId, approved: decision.approved });
+          // useChat's rendered messages are throttled, so read its current state, not this render's snapshot.
+          let complete = false;
+          chat.setMessages(current => {
+            persist(current);
+            complete = approvalsComplete(current);
+            return current;
+          });
+          // Trigger explicitly so the existing provider lock covers the full continuation.
+          if (mounted.current && complete && sameDestination) await chat.sendMessage(undefined, { metadata: { approvalMessageId: decision.messageId } });
+          return;
+        }
         if (prompt === undefined) {
           await chat.regenerate({ messageId: last?.id });
           return;
@@ -200,7 +238,7 @@ function Conversation({ id, initial, threads, onOpen, historyError }: {
   };
   const send = (value: string) => { if (value.trim()) void run(value.trim()); };
   const newChat = () => { if (!inFlight.current) onOpen(); };
-  const notice = error ? errorKey(error, providerId === 'codex' ? 'codexBackend' : 'response') : turnError;
+  const notice = error ? (Object.values(failures).some(value => value === error.message) ? error.message : errorKey(error, providerId === 'codex' ? 'codexBackend' : 'response')) : turnError;
 
   return (
     <div className="flex h-dvh min-h-0 flex-col overflow-hidden bg-surface-default-primary text-content-default-primary">
@@ -236,10 +274,17 @@ function Conversation({ id, initial, threads, onOpen, historyError }: {
             </Tooltip>
           </div>
         ) : null}
+        {exchangeReady ? <div className="px-2.5 pb-2.5"><MailboxStatus compact server={state.exchange} /></div> : null}
       </header>
 
       <h1 className="sr-only">{t('AI Mail Agent')}</h1>
-      {!readiness.ready && !showCodexRecovery && !messages.length ? (
+      {!exchangeReady ? (
+        <main className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-5 text-center">
+          <h2 className="text-lg font-bold">{t('Connect your mailbox')}</h2>
+          <p className="text-sm text-content-default-secondary">{t(state.exchange ? failures.access : failures.configure)}</p>
+          <Button variant="primary" onClick={() => openOptionsAt('exchange')}>{t('Set up Exchange')}</Button>
+        </main>
+      ) : !readiness.ready && !showCodexRecovery && !messages.length ? (
         <main className="min-h-0 flex-1"><ConnectCard /></main>
       ) : (
         <>
@@ -256,10 +301,14 @@ function Conversation({ id, initial, threads, onOpen, historyError }: {
                   {messages.map((message, index) => {
                     const isLast = index === messages.length - 1;
                     const live = streaming && isLast && message.role === 'assistant';
-                    const display = displayMessage(message, live, initial?.updatedAt ?? 0);
+                    const canAnswer = isLast && !busy && !providerBusy && readiness.ready;
+                    const display = displayMessage(message, live, initial?.updatedAt ?? 0, t, canAnswer, canAnswer &&
+                      sameDestination, state.exchange?.revision, toolTitles);
                     if (!display.parts.length && !live) return null;
                     return <Message key={message.id} message={display} streaming={live} isLast={isLast}
-                      onRetry={isLast && !busy && !providerBusy && readiness.ready ? () => void run() : undefined} />;
+                      onApprove={(messageId, approvalId) => void run(undefined, { messageId, approvalId, approved: true })}
+                      onDeny={(messageId, approvalId) => void run(undefined, { messageId, approvalId, approved: false })}
+                      onRetry={canAnswer && !pending.length && retryable ? () => void run() : undefined} />;
                   })}
                   {busy && last?.role === 'user' ? (
                     <div className="flex items-center gap-2.5 text-[12px] text-content-default-secondary" role="status">
@@ -270,7 +319,7 @@ function Conversation({ id, initial, threads, onOpen, historyError }: {
                     <div className="flex items-start gap-2 rounded-lg bg-surface-negative-secondary p-3 text-xs text-content-negative-on-secondary" role="alert">
                       <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
                       <span className="flex-1">{t(notice)}</span>
-                      {last && readiness.ready && !busy ? <Button type="button" size="sm" variant="ghost" onClick={() => void run()}>{t('Retry')}</Button> : null}
+                       {last && readiness.ready && !busy && !pending.length && retryable ? <Button type="button" size="sm" variant="ghost" onClick={() => void run()}>{t('Retry')}</Button> : null}
                     </div>
                   ) : null}
                   {!busy && !notice && last?.role === 'user' && readiness.ready ? (
@@ -288,7 +337,7 @@ function Conversation({ id, initial, threads, onOpen, historyError }: {
           </main>
           {notice && !messages.length ? <p role="alert" className="px-3 py-2 text-xs text-content-negative-primary">{t(notice)}</p> : null}
           {readiness.ready ? <ChatComposer value={draft} onChange={setDraft} onSend={() => send(draft)} onStop={() => void stop()}
-            streaming={streaming} disabled={busy || providerBusy} usedTokens={usage.context} contextWindow={model?.contextWindow}
+            streaming={streaming} disabled={busy || providerBusy || pending.length > 0} usedTokens={usage.context} contextWindow={contextWindow}
             modelName={model?.name ?? profile.model} totalTokens={usage.totalTokens} reportedCost={usage.reportedCost} /> : (
             showCodexRecovery ? (
               <div className="space-y-2 border-t border-border-default-secondary p-3 text-xs">

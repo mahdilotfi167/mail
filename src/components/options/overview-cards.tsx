@@ -12,7 +12,7 @@ import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { StatusPill } from '@/components/ui/status-pill';
 
-export function OverviewCards({ onManage }: { onManage: () => void }) {
+export function OverviewCards({ onManage, onExchange }: { onManage: () => void; onExchange: () => void }) {
   const { state } = useSettings();
   const { t } = useI18n();
   const provider = PROVIDERS[state.selectedProvider];
@@ -81,9 +81,10 @@ export function OverviewCards({ onManage }: { onManage: () => void }) {
               {t('Mailbox connection')}
             </p>
           </div>
-          <p className="mt-4 text-[12px] text-content-default-secondary">
-            {t('Mailbox integration is not available in this build.')}
-          </p>
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+            <StatusPill tone={state.exchange?.hostAccess ? 'positive' : 'warning'} label={t(state.exchange?.hostAccess ? 'Configured' : state.exchange ? 'Site access required' : 'Exchange setup required')} />
+            <Button type="button" variant="ghost" size="sm" onClick={onExchange}>{t(state.exchange ? 'Manage Exchange' : 'Set up Exchange')}</Button>
+          </div>
         </Card>
       </div>
     </section>

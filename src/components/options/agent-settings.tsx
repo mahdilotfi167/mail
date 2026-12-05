@@ -47,7 +47,6 @@ export function AgentSettings() {
     () =>
       form.instructions !== state.agent.instructions ||
       form.timeZone !== state.agent.timeZone ||
-      form.autoApproveMoves !== state.agent.autoApproveMoves ||
       form.maxSteps !== state.agent.maxSteps ||
       form.calendar !== state.agent.calendar ||
       form.digits !== state.agent.digits,
@@ -158,7 +157,6 @@ export function AgentSettings() {
               min={1}
               max={30}
               value={form.maxSteps}
-              disabled
               onChange={(event) =>
                 update('maxSteps', Number(event.target.value))
               }
@@ -167,7 +165,7 @@ export function AgentSettings() {
             />
             <p className="mt-1.5 text-[10.5px] leading-relaxed text-content-default-secondary">
               {t(
-                  'Tool chaining is not available in this build.',
+                  'Limits the number of model steps in a tool turn.',
               )}
             </p>
           </div>

@@ -3,13 +3,14 @@ import { useMemo } from 'react';
 import {
   Streamdown,
   Block,
+  defaultComponents,
   type BlockProps,
   type Components,
   type ExtraProps,
   type LinkSafetyModalProps,
 } from 'streamdown';
 import { useI18n } from '@/i18n/i18n';
-import { directionEvidence, useLockedDirection } from '@/i18n/direction';
+import { directionEvidence, useLockedDirection, type Direction } from '@/i18n/direction';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -20,17 +21,69 @@ import {
 
 type MarkdownNode = NonNullable<ExtraProps['node']>;
 
-function listItemText(node: MarkdownNode['children'][number]): string {
+function directionText(node: MarkdownNode['children'][number]): string {
   if (node.type === 'text') return node.value;
-  if (node.type !== 'element' || ['ul', 'ol', 'pre', 'code'].includes(node.tagName)) return '';
-  return node.children.map(listItemText).join('');
+  if (node.type !== 'element') return '';
+  if (['ul', 'ol', 'pre', 'code', 'br'].includes(node.tagName)) return ' ';
+  const text = node.children.map(directionText).join('');
+  return node.tagName === 'p' ? `${text} ` : text;
 }
 
-function listDirection(node: ExtraProps['node']) {
-  // Streamdown sets direction on list items, not the list that reserves marker space.
-  const firstItem = node?.children.find(child => child.type === 'element' && child.tagName === 'li');
-  return directionEvidence(firstItem ? listItemText(firstItem) : '').firstStrong ?? 'ltr';
+function itemDirection(node?: MarkdownNode): Direction | undefined {
+  if (!node) return;
+  const evidence = directionEvidence(directionText(node));
+  return evidence.letterCount ? evidence.direction : undefined;
 }
+
+function listItemDirection(node?: MarkdownNode): Direction | undefined {
+  if (!node) return;
+  const { direction, firstStrong } = directionEvidence(directionText(node));
+  // Keep a Persian opening RTL even if it is followed by a long Latin name.
+  // Conversely, a Latin label followed by mostly Persian prose is still RTL.
+  return firstStrong === 'rtl' ? 'rtl' : firstStrong ? direction : undefined;
+}
+
+function dominantDirection(
+  nodes: MarkdownNode[],
+  directionOf = itemDirection,
+): Direction | undefined {
+  let first: Direction | undefined;
+  let balance = 0;
+  for (const node of nodes) {
+    const direction = directionOf(node);
+    if (!direction) continue;
+    first ??= direction;
+    balance += direction === 'rtl' ? 1 : -1;
+  }
+  return balance === 0 ? first : balance > 0 ? 'rtl' : 'ltr';
+}
+
+function childElements(node: ExtraProps['node'], tagName: string): MarkdownNode[] {
+  return (node?.children ?? []).filter((child): child is MarkdownNode =>
+    child.type === 'element' && child.tagName === tagName);
+}
+
+function listDirection(node: ExtraProps['node']): Direction | undefined {
+  // Give each direct item one vote; nested lists don't steer parent markers.
+  return dominantDirection(childElements(node, 'li'), listItemDirection);
+}
+
+function tableDirection(node: ExtraProps['node']): Direction {
+  // Headers establish column order before the body streams in. Use the body
+  // only when the headers have no direction (e.g. numeric column labels).
+  const cells = (section: string, cell: string) => childElements(node, section)
+    .flatMap(group => childElements(group, 'tr'))
+    .flatMap(row => childElements(row, cell));
+  return dominantDirection(cells('thead', 'th')) ?? dominantDirection(cells('tbody', 'td')) ?? 'ltr';
+}
+
+function cellDirection(node?: MarkdownNode): Direction | undefined {
+  // Follow the opening text of the cell: a long Latin name shouldn't flip a
+  // Persian title to LTR. Keep the table's column direction independent.
+  return node ? directionEvidence(directionText(node)).firstStrong ?? undefined : undefined;
+}
+
+const { th: TableHeaderCell, td: TableCell } = defaultComponents;
 
 const MARKDOWN_COMPONENTS: Components = {
   p: ({ children, ...props }) => (
@@ -62,7 +115,7 @@ const MARKDOWN_COMPONENTS: Components = {
   li: ({ children, dir, node, ...props }) => (
     <li {...props} className="ps-0.5 leading-[1.6]">
       {/* Keep the marker on the list's start side, independently of the text. */}
-      <div dir={dir} className="text-start">{children}</div>
+      <div dir={node ? listItemDirection(node) : dir} className="text-start">{children}</div>
     </li>
   ),
   h1: ({ children, ...props }) => (
@@ -106,13 +159,18 @@ const MARKDOWN_COMPONENTS: Components = {
       {children}
     </code>
   ),
-  table: ({ children, ...props }) => (
-    <div className="my-3 w-full overflow-x-auto rounded-xl border border-border-default-secondary">
-      <table {...props} className="w-full border-collapse text-[13px]">
-        {children}
-      </table>
-    </div>
-  ),
+  table: ({ children, node, ...props }) => {
+    const dir = tableDirection(node);
+    return (
+      <div dir={dir} className="my-3 w-full overflow-x-auto rounded-xl border border-border-default-secondary">
+        <table {...props} dir={dir} className="w-full border-collapse text-[13px]">
+          {children}
+        </table>
+      </div>
+    );
+  },
+  th: ({ node, ...props }) => <TableHeaderCell {...props} dir={cellDirection(node)} />,
+  td: ({ node, ...props }) => <TableCell {...props} dir={cellDirection(node)} />,
 };
 
 function DirectionalBlock(props: BlockProps) {

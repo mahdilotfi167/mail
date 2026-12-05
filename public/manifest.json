@@ -5,9 +5,8 @@
   "default_locale": "en",
   "version": "0.1.0",
   "minimum_chrome_version": "127",
-  "permissions": ["sidePanel", "storage", "alarms", "identity"],
-  "host_permissions": ["https://email.bluteam.ir/*"],
-  "optional_host_permissions": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*", "http://[::1]/*"],
+  "permissions": ["sidePanel", "storage", "alarms", "identity", "scripting"],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
   "action": {
     "default_title": "__MSG_actionTitle__",
     "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png" }
@@ -27,13 +26,6 @@
       "description": "__MSG_actionTitle__"
     }
   },
-  "content_scripts": [
-    {
-      "matches": ["https://email.bluteam.ir/owa/*"],
-      "js": ["content/owa-bridge.js"],
-      "run_at": "document_idle"
-    }
-  ],
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'; base-uri 'self'"
   }

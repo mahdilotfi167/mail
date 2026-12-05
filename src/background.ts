@@ -1,6 +1,14 @@
 import { CODEX_ALARM } from './providers/codex/protocol';
 import { handleCodex, pollCodex, restoreCodexAlarm } from './providers/codex/worker';
 import { errorKey } from './providers/network';
+import { isExchangePage, savedExchangeServer } from './owa/server-config';
+
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message?.type !== 'owaagent:bridge-config' || sender.id !== chrome.runtime.id || !sender.tab || sender.frameId !== 0 || !sender.url) return;
+  const url = sender.url;
+  void savedExchangeServer().then(server => respond(server && isExchangePage(url, server.origin) ? server : null), () => respond(null));
+  return true;
+});
 
 function initializeStorage() {
   void chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }).catch(() => undefined);

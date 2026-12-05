@@ -20,6 +20,7 @@ export const ERRORS = {
   noAnswer: 'The model did not return a reply. Try again or choose another model.',
   probe: 'The model answered but did not call the test tool. Plain chat is available; choose a different model for tools.',
   storage: 'Could not save or load local data. Try again.',
+  exchangeOrigin: 'Use separate addresses for Exchange and the AI provider.',
 } as const;
 
 export type ProviderErrorCode = keyof typeof ERRORS;
