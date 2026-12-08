@@ -1,0 +1,17 @@
+[package]
+name = "spike-storage"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "PLAN-platform Spike R3: keyed SQLCipher + FTS5 validation harness (synthetic data only)."
+
+# Keep this crate standalone when the repository grows a top-level Cargo workspace.
+[workspace]
+
+[dependencies]
+# Pinned on purpose. `bundled-sqlcipher-vendored-openssl` compiles SQLCipher and
+# OpenSSL from source so the evidence does not depend on a system SQLCipher.
+rusqlite = { version = "=0.43.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[profile.release]
+opt-level = 3

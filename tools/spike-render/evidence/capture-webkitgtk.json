@@ -1,0 +1,557 @@
+{
+  "engine": "webkitgtk",
+  "status": "done",
+  "webkit": {
+    "major": 2,
+    "minor": 54,
+    "micro": 3
+  },
+  "gtk": {
+    "major": 3,
+    "minor": 24,
+    "micro": 49
+  },
+  "display": ":99",
+  "dwellMs": 1800,
+  "jobCount": 67,
+  "failures": 0,
+  "records": [
+    {
+      "name": "matrix/en-light-comfortable",
+      "kind": "matrix",
+      "fixture": "e08",
+      "url": "http://127.0.0.1:8765/src/index.html?fixture=e08&lang=en&theme=light&density=comfortable&body=auto&agent=1&controls=0&static=1",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/matrix/en-light-comfortable.png"
+    },
+    {
+      "name": "matrix/en-light-compact",
+      "kind": "matrix",
+      "fixture": "e08",
+      "url": "http://127.0.0.1:8765/src/index.html?fixture=e08&lang=en&theme=light&density=compact&body=auto&agent=1&controls=0&static=1",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/matrix/en-light-compact.png"
+    },
+    {
+      "name": "matrix/en-dark-comfortable",
+      "kind": "matrix",
+      "fixture": "e08",
+      "url": "http://127.0.0.1:8765/src/index.html?fixture=e08&lang=en&theme=dark&density=comfortable&body=auto&agent=1&controls=0&static=1",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/matrix/en-dark-comfortable.png"
+    },
+    {
+      "name": "matrix/en-dark-compact",
+      "kind": "matrix",
+      "fixture": "e08",
+      "url": "http://127.0.0.1:8765/src/index.html?fixture=e08&lang=en&theme=dark&density=compact&body=auto&agent=1&controls=0&static=1",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/matrix/en-dark-compact.png"
+    },
+    {
+      "name": "matrix/fa-light-comfortable",
+      "kind": "matrix",
+      "fixture": "e07",
+      "url": "http://127.0.0.1:8765/src/index.html?fixture=e07&lang=fa&theme=light&density=comfortable&body=auto&agent=1&controls=0&static=1",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/matrix/fa-light-comfortable.png"
+    },
+    {
+      "name": "matrix/fa-light-compact",
+      "kind": "matrix",
+      "fixture": "e07",
+      "url": "http://127.0.0.1:8765/src/index.html?fixture=e07&lang=fa&theme=light&density=compact&body=auto&agent=1&controls=0&static=1",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/matrix/fa-light-compact.png"
+    },
+    {
+      "name": "matrix/fa-dark-comfortable",
+      "kind": "matrix",
+      "fixture": "e07",
+      "url": "http://127.0.0.1:8765/src/index.html?fixture=e07&lang=fa&theme=dark&density=comfortable&body=auto&agent=1&controls=0&static=1",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/matrix/fa-dark-comfortable.png"
+    },
+    {
+      "name": "matrix/fa-dark-compact",
+      "kind": "matrix",
+      "fixture": "e07",
+      "url": "http://127.0.0.1:8765/src/index.html?fixture=e07&lang=fa&theme=dark&density=compact&body=auto&agent=1&controls=0&static=1",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/matrix/fa-dark-compact.png"
+    },
+    {
+      "name": "state/en-blocked-remote",
+      "kind": "state",
+      "fixture": "e24",
+      "url": "http://127.0.0.1:8765/src/index.html?fixture=e24&lang=en&theme=light&density=comfortable&body=auto&agent=1&controls=0&static=1",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/state/en-blocked-remote.png"
+    },
+    {
+      "name": "state/fa-mixed-thread",
+      "kind": "state",
+      "fixture": "e15",
+      "url": "http://127.0.0.1:8765/src/index.html?fixture=e15&lang=fa&theme=dark&density=comfortable&body=auto&agent=1&controls=0&static=1",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/state/fa-mixed-thread.png"
+    },
+    {
+      "name": "body/e01-fa-adaptive",
+      "kind": "body",
+      "fixture": "e01",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e01&lang=fa&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e01-fa-adaptive.png"
+    },
+    {
+      "name": "body/e02-en-adaptive",
+      "kind": "body",
+      "fixture": "e02",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e02&lang=en&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e02-en-adaptive.png"
+    },
+    {
+      "name": "body/e03-fa-adaptive",
+      "kind": "body",
+      "fixture": "e03",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e03&lang=fa&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e03-fa-adaptive.png"
+    },
+    {
+      "name": "body/e04-en-adaptive",
+      "kind": "body",
+      "fixture": "e04",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e04&lang=en&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e04-en-adaptive.png"
+    },
+    {
+      "name": "body/e05-mixed-adaptive",
+      "kind": "body",
+      "fixture": "e05",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e05&lang=en&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e05-mixed-adaptive.png"
+    },
+    {
+      "name": "body/e06-en-adaptive",
+      "kind": "body",
+      "fixture": "e06",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e06&lang=en&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e06-en-adaptive.png"
+    },
+    {
+      "name": "body/e07-fa-adaptive",
+      "kind": "body",
+      "fixture": "e07",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e07&lang=fa&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e07-fa-adaptive.png"
+    },
+    {
+      "name": "body/e08-en-adaptive",
+      "kind": "body",
+      "fixture": "e08",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e08&lang=en&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e08-en-adaptive.png"
+    },
+    {
+      "name": "body/e09-fa-adaptive",
+      "kind": "body",
+      "fixture": "e09",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e09&lang=fa&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e09-fa-adaptive.png"
+    },
+    {
+      "name": "body/e10-mixed-adaptive",
+      "kind": "body",
+      "fixture": "e10",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e10&lang=en&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e10-mixed-adaptive.png"
+    },
+    {
+      "name": "body/e11-fa-adaptive",
+      "kind": "body",
+      "fixture": "e11",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e11&lang=fa&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e11-fa-adaptive.png"
+    },
+    {
+      "name": "body/e12-en-adaptive",
+      "kind": "body",
+      "fixture": "e12",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e12&lang=en&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e12-en-adaptive.png"
+    },
+    {
+      "name": "body/e13-fa-adaptive",
+      "kind": "body",
+      "fixture": "e13",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e13&lang=fa&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e13-fa-adaptive.png"
+    },
+    {
+      "name": "body/e14-en-adaptive",
+      "kind": "body",
+      "fixture": "e14",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e14&lang=en&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e14-en-adaptive.png"
+    },
+    {
+      "name": "body/e15-mixed-adaptive",
+      "kind": "body",
+      "fixture": "e15",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e15&lang=en&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e15-mixed-adaptive.png"
+    },
+    {
+      "name": "body/e16-en-adaptive",
+      "kind": "body",
+      "fixture": "e16",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e16&lang=en&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e16-en-adaptive.png"
+    },
+    {
+      "name": "body/e17-fa-adaptive",
+      "kind": "body",
+      "fixture": "e17",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e17&lang=fa&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e17-fa-adaptive.png"
+    },
+    {
+      "name": "body/e18-en-adaptive",
+      "kind": "body",
+      "fixture": "e18",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e18&lang=en&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e18-en-adaptive.png"
+    },
+    {
+      "name": "body/e19-fa-adaptive",
+      "kind": "body",
+      "fixture": "e19",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e19&lang=fa&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e19-fa-adaptive.png"
+    },
+    {
+      "name": "body/e20-mixed-adaptive",
+      "kind": "body",
+      "fixture": "e20",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e20&lang=en&theme=light&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e20-mixed-adaptive.png"
+    },
+    {
+      "name": "body/e21-fa-paper",
+      "kind": "body",
+      "fixture": "e21",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e21&lang=fa&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e21-fa-paper.png"
+    },
+    {
+      "name": "body/e22-en-paper",
+      "kind": "body",
+      "fixture": "e22",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e22&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e22-en-paper.png"
+    },
+    {
+      "name": "body/e23-fa-paper",
+      "kind": "body",
+      "fixture": "e23",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e23&lang=fa&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e23-fa-paper.png"
+    },
+    {
+      "name": "body/e24-en-paper",
+      "kind": "body",
+      "fixture": "e24",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e24&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e24-en-paper.png"
+    },
+    {
+      "name": "body/e25-mixed-paper",
+      "kind": "body",
+      "fixture": "e25",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e25&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e25-mixed-paper.png"
+    },
+    {
+      "name": "body/e26-en-paper",
+      "kind": "body",
+      "fixture": "e26",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e26&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e26-en-paper.png"
+    },
+    {
+      "name": "body/e27-fa-paper",
+      "kind": "body",
+      "fixture": "e27",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e27&lang=fa&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e27-fa-paper.png"
+    },
+    {
+      "name": "body/e28-en-paper",
+      "kind": "body",
+      "fixture": "e28",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e28&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e28-en-paper.png"
+    },
+    {
+      "name": "body/e29-fa-paper",
+      "kind": "body",
+      "fixture": "e29",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e29&lang=fa&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e29-fa-paper.png"
+    },
+    {
+      "name": "body/e30-mixed-paper",
+      "kind": "body",
+      "fixture": "e30",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e30&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e30-mixed-paper.png"
+    },
+    {
+      "name": "body/e31-fa-paper",
+      "kind": "body",
+      "fixture": "e31",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e31&lang=fa&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e31-fa-paper.png"
+    },
+    {
+      "name": "body/e32-en-paper",
+      "kind": "body",
+      "fixture": "e32",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e32&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e32-en-paper.png"
+    },
+    {
+      "name": "body/e33-fa-paper",
+      "kind": "body",
+      "fixture": "e33",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e33&lang=fa&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e33-fa-paper.png"
+    },
+    {
+      "name": "body/e34-en-paper",
+      "kind": "body",
+      "fixture": "e34",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e34&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e34-en-paper.png"
+    },
+    {
+      "name": "body/e35-mixed-paper",
+      "kind": "body",
+      "fixture": "e35",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e35&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e35-mixed-paper.png"
+    },
+    {
+      "name": "body/e36-en-paper",
+      "kind": "body",
+      "fixture": "e36",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e36&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e36-en-paper.png"
+    },
+    {
+      "name": "body/e37-fa-paper",
+      "kind": "body",
+      "fixture": "e37",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e37&lang=fa&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e37-fa-paper.png"
+    },
+    {
+      "name": "body/e38-en-paper",
+      "kind": "body",
+      "fixture": "e38",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e38&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e38-en-paper.png"
+    },
+    {
+      "name": "body/e39-fa-paper",
+      "kind": "body",
+      "fixture": "e39",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e39&lang=fa&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e39-fa-paper.png"
+    },
+    {
+      "name": "body/e40-mixed-paper",
+      "kind": "body",
+      "fixture": "e40",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e40&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e40-mixed-paper.png"
+    },
+    {
+      "name": "body/e41-fa-paper",
+      "kind": "body",
+      "fixture": "e41",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e41&lang=fa&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e41-fa-paper.png"
+    },
+    {
+      "name": "body/e42-en-paper",
+      "kind": "body",
+      "fixture": "e42",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e42&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e42-en-paper.png"
+    },
+    {
+      "name": "body/e43-fa-paper",
+      "kind": "body",
+      "fixture": "e43",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e43&lang=fa&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e43-fa-paper.png"
+    },
+    {
+      "name": "body/e44-en-paper",
+      "kind": "body",
+      "fixture": "e44",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e44&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e44-en-paper.png"
+    },
+    {
+      "name": "body/e45-mixed-paper",
+      "kind": "body",
+      "fixture": "e45",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e45&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e45-mixed-paper.png"
+    },
+    {
+      "name": "body/e46-en-paper",
+      "kind": "body",
+      "fixture": "e46",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e46&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e46-en-paper.png"
+    },
+    {
+      "name": "body/e47-fa-paper",
+      "kind": "body",
+      "fixture": "e47",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e47&lang=fa&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e47-fa-paper.png"
+    },
+    {
+      "name": "body/e48-en-paper",
+      "kind": "body",
+      "fixture": "e48",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e48&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e48-en-paper.png"
+    },
+    {
+      "name": "body/e49-fa-paper",
+      "kind": "body",
+      "fixture": "e49",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e49&lang=fa&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e49-fa-paper.png"
+    },
+    {
+      "name": "body/e50-mixed-paper",
+      "kind": "body",
+      "fixture": "e50",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e50&lang=en&theme=light&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body/e50-mixed-paper.png"
+    },
+    {
+      "name": "body-dark/e01-fa",
+      "kind": "body-dark",
+      "fixture": "e01",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e01&lang=fa&theme=dark&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body-dark/e01-fa.png"
+    },
+    {
+      "name": "body-dark/e02-en",
+      "kind": "body-dark",
+      "fixture": "e02",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e02&lang=en&theme=dark&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body-dark/e02-en.png"
+    },
+    {
+      "name": "body-dark/e03-fa",
+      "kind": "body-dark",
+      "fixture": "e03",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e03&lang=fa&theme=dark&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body-dark/e03-fa.png"
+    },
+    {
+      "name": "body-dark/e04-en",
+      "kind": "body-dark",
+      "fixture": "e04",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e04&lang=en&theme=dark&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body-dark/e04-en.png"
+    },
+    {
+      "name": "body-dark/e05-mixed",
+      "kind": "body-dark",
+      "fixture": "e05",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e05&lang=en&theme=dark&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body-dark/e05-mixed.png"
+    },
+    {
+      "name": "body-dark/e06-en",
+      "kind": "body-dark",
+      "fixture": "e06",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e06&lang=en&theme=dark&body=adaptive",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body-dark/e06-en.png"
+    },
+    {
+      "name": "body-dark/e21-fa-paper",
+      "kind": "body-dark",
+      "fixture": "e21",
+      "url": "http://127.0.0.1:8765/src/body.html?fixture=e21&lang=fa&theme=dark&body=paper",
+      "ok": true,
+      "out": "/work/artifacts/webkitgtk/body-dark/e21-fa-paper.png"
+    }
+  ],
+  "finishedAt": "2026-12-08T20:42:28Z"
+}

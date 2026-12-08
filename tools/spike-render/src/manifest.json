@@ -1,0 +1,406 @@
+{
+  "synthetic": true,
+  "note": "Synthetic fixtures only. R2 requires 50 real sanitized emails from dump/.",
+  "emails": [
+    {
+      "id": "e01",
+      "lang": "fa",
+      "shape": "letter",
+      "mode": "adaptive",
+      "subject": "بررسی بودجهٔ سه‌ماههٔ چهارم",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e02",
+      "lang": "en",
+      "shape": "letter",
+      "mode": "adaptive",
+      "subject": "Deployment window on Thursday",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e03",
+      "lang": "fa",
+      "shape": "letter",
+      "mode": "adaptive",
+      "subject": "یادداشت‌های تماس با مشتری",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e04",
+      "lang": "en",
+      "shape": "letter",
+      "mode": "adaptive",
+      "subject": "Access request needs your approval",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e05",
+      "lang": "mixed",
+      "shape": "letter",
+      "mode": "adaptive",
+      "subject": "بازبینی طراحی: پنجرهٔ خواندن — Design review: reading pane",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e06",
+      "lang": "en",
+      "shape": "letter",
+      "mode": "adaptive",
+      "subject": "Invoice 2041 and payment terms",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e07",
+      "lang": "fa",
+      "shape": "letter",
+      "mode": "adaptive",
+      "subject": "دستور جلسهٔ هفتگی",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e08",
+      "lang": "en",
+      "shape": "letter",
+      "mode": "adaptive",
+      "subject": "Release checklist before Friday",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e09",
+      "lang": "fa",
+      "shape": "letter",
+      "mode": "adaptive",
+      "subject": "برنامهٔ سفر و هتل",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e10",
+      "lang": "mixed",
+      "shape": "letter",
+      "mode": "adaptive",
+      "subject": "Proposal for the new onboarding flow / پیشنهاد برای جریان آنبوردینگ تازه",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e11",
+      "lang": "fa",
+      "shape": "thread",
+      "mode": "adaptive",
+      "subject": "بررسی بودجهٔ سه‌ماههٔ چهارم",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e12",
+      "lang": "en",
+      "shape": "thread",
+      "mode": "adaptive",
+      "subject": "Deployment window on Thursday",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e13",
+      "lang": "fa",
+      "shape": "thread",
+      "mode": "adaptive",
+      "subject": "یادداشت‌های تماس با مشتری",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e14",
+      "lang": "en",
+      "shape": "thread",
+      "mode": "adaptive",
+      "subject": "Access request needs your approval",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e15",
+      "lang": "mixed",
+      "shape": "thread",
+      "mode": "adaptive",
+      "subject": "Design review: reading pane / بازبینی طراحی: پنجرهٔ خواندن",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e16",
+      "lang": "en",
+      "shape": "thread",
+      "mode": "adaptive",
+      "subject": "Invoice 2041 and payment terms",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e17",
+      "lang": "fa",
+      "shape": "thread",
+      "mode": "adaptive",
+      "subject": "دستور جلسهٔ هفتگی",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e18",
+      "lang": "en",
+      "shape": "thread",
+      "mode": "adaptive",
+      "subject": "Release checklist before Friday",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e19",
+      "lang": "fa",
+      "shape": "thread",
+      "mode": "adaptive",
+      "subject": "برنامهٔ سفر و هتل",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e20",
+      "lang": "mixed",
+      "shape": "thread",
+      "mode": "adaptive",
+      "subject": "Proposal for the new onboarding flow / پیشنهاد برای جریان آنبوردینگ تازه",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e21",
+      "lang": "fa",
+      "shape": "newsletter",
+      "mode": "paper",
+      "subject": "بررسی بودجهٔ سه‌ماههٔ چهارم",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e22",
+      "lang": "en",
+      "shape": "newsletter",
+      "mode": "paper",
+      "subject": "Deployment window on Thursday",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e23",
+      "lang": "fa",
+      "shape": "newsletter",
+      "mode": "paper",
+      "subject": "یادداشت‌های تماس با مشتری",
+      "blockedRemote": 1
+    },
+    {
+      "id": "e24",
+      "lang": "en",
+      "shape": "newsletter",
+      "mode": "paper",
+      "subject": "Access request needs your approval",
+      "blockedRemote": 1
+    },
+    {
+      "id": "e25",
+      "lang": "mixed",
+      "shape": "newsletter",
+      "mode": "paper",
+      "subject": "بازبینی طراحی: پنجرهٔ خواندن — Design review: reading pane",
+      "blockedRemote": 1
+    },
+    {
+      "id": "e26",
+      "lang": "en",
+      "shape": "newsletter",
+      "mode": "paper",
+      "subject": "Invoice 2041 and payment terms",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e27",
+      "lang": "fa",
+      "shape": "newsletter",
+      "mode": "paper",
+      "subject": "دستور جلسهٔ هفتگی",
+      "blockedRemote": 1
+    },
+    {
+      "id": "e28",
+      "lang": "en",
+      "shape": "newsletter",
+      "mode": "paper",
+      "subject": "Release checklist before Friday",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e29",
+      "lang": "fa",
+      "shape": "newsletter",
+      "mode": "paper",
+      "subject": "برنامهٔ سفر و هتل",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e30",
+      "lang": "mixed",
+      "shape": "newsletter",
+      "mode": "paper",
+      "subject": "Proposal for the new onboarding flow / پیشنهاد برای جریان آنبوردینگ تازه",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e31",
+      "lang": "fa",
+      "shape": "report",
+      "mode": "paper",
+      "subject": "بررسی بودجهٔ سه‌ماههٔ چهارم",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e32",
+      "lang": "en",
+      "shape": "report",
+      "mode": "paper",
+      "subject": "Deployment window on Thursday",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e33",
+      "lang": "fa",
+      "shape": "report",
+      "mode": "paper",
+      "subject": "یادداشت‌های تماس با مشتری",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e34",
+      "lang": "en",
+      "shape": "report",
+      "mode": "paper",
+      "subject": "Access request needs your approval",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e35",
+      "lang": "mixed",
+      "shape": "report",
+      "mode": "paper",
+      "subject": "Design review: reading pane / بازبینی طراحی: پنجرهٔ خواندن",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e36",
+      "lang": "en",
+      "shape": "report",
+      "mode": "paper",
+      "subject": "Invoice 2041 and payment terms",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e37",
+      "lang": "fa",
+      "shape": "report",
+      "mode": "paper",
+      "subject": "دستور جلسهٔ هفتگی",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e38",
+      "lang": "en",
+      "shape": "report",
+      "mode": "paper",
+      "subject": "Release checklist before Friday",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e39",
+      "lang": "fa",
+      "shape": "report",
+      "mode": "paper",
+      "subject": "برنامهٔ سفر و هتل",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e40",
+      "lang": "mixed",
+      "shape": "report",
+      "mode": "paper",
+      "subject": "Proposal for the new onboarding flow / پیشنهاد برای جریان آنبوردینگ تازه",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e41",
+      "lang": "fa",
+      "shape": "technical",
+      "mode": "paper",
+      "subject": "بررسی بودجهٔ سه‌ماههٔ چهارم",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e42",
+      "lang": "en",
+      "shape": "technical",
+      "mode": "paper",
+      "subject": "Deployment window on Thursday",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e43",
+      "lang": "fa",
+      "shape": "technical",
+      "mode": "paper",
+      "subject": "یادداشت‌های تماس با مشتری",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e44",
+      "lang": "en",
+      "shape": "technical",
+      "mode": "paper",
+      "subject": "Access request needs your approval",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e45",
+      "lang": "mixed",
+      "shape": "technical",
+      "mode": "paper",
+      "subject": "بازبینی طراحی: پنجرهٔ خواندن — Design review: reading pane",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e46",
+      "lang": "en",
+      "shape": "technical",
+      "mode": "paper",
+      "subject": "Invoice 2041 and payment terms",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e47",
+      "lang": "fa",
+      "shape": "technical",
+      "mode": "paper",
+      "subject": "دستور جلسهٔ هفتگی",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e48",
+      "lang": "en",
+      "shape": "technical",
+      "mode": "paper",
+      "subject": "Release checklist before Friday",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e49",
+      "lang": "fa",
+      "shape": "technical",
+      "mode": "paper",
+      "subject": "برنامهٔ سفر و هتل",
+      "blockedRemote": 0
+    },
+    {
+      "id": "e50",
+      "lang": "mixed",
+      "shape": "technical",
+      "mode": "paper",
+      "subject": "Proposal for the new onboarding flow / پیشنهاد برای جریان آنبوردینگ تازه",
+      "blockedRemote": 0
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "spike": "R3",
+  "generated_unix_s": 1796758139,
+  "harness_version": "0.1.0",
+  "platform": {
+    "os": "linux",
+    "arch": "x86_64",
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)"
+  },
+  "scope": {
+    "tested_here": "only the platform above",
+    "unverified": ["Windows", "macOS", "Android", "iOS"],
+    "real_mail": false,
+    "persian_search_quality": "not measured; Spike R5",
+    "key_management": "not tested; fixed synthetic passphrase",
+    "timing_note": "schema includes SQLCipher first-write key derivation for a new database; reopen+count includes key derivation for an existing database"
+  },
+  "dataset": {
+    "rows": 3200,
+    "seed": "0x9e3779b97f4a7c15",
+    "synthetic": true
+  },
+  "sqlcipher": {
+    "cipher_version": "4.20.0 community",
+    "cipher_provider": "openssl",
+    "sqlite_version": "3.54.1",
+    "journal_mode": "wal",
+    "fts5_compile_option": true,
+    "fts5_table": "items_fts",
+    "compile_options": ["ATOMIC_INTRINSICS=1", "COMPILER=gcc-14.2.0", "DEFAULT_AUTOVACUUM", "DEFAULT_CACHE_SIZE=-2000", "DEFAULT_FILE_FORMAT=4", "DEFAULT_FOREIGN_KEYS", "DEFAULT_JOURNAL_SIZE_LIMIT=-1", "DEFAULT_MMAP_SIZE=0", "DEFAULT_PAGE_SIZE=4096", "DEFAULT_PCACHE_INITSZ=20", "DEFAULT_RECURSIVE_TRIGGERS", "DEFAULT_SECTOR_SIZE=4096", "DEFAULT_SYNCHRONOUS=2", "DEFAULT_WAL_AUTOCHECKPOINT=1000", "DEFAULT_WAL_SYNCHRONOUS=2", "DEFAULT_WORKER_THREADS=0", "DIRECT_OVERFLOW_READ", "ENABLE_API_ARMOR", "ENABLE_COLUMN_METADATA", "ENABLE_DBSTAT_VTAB", "ENABLE_FTS3", "ENABLE_FTS3_PARENTHESIS", "ENABLE_FTS5", "ENABLE_LOAD_EXTENSION", "ENABLE_RTREE", "ENABLE_STAT4", "EXTRA_INIT=sqlcipher_extra_init", "EXTRA_SHUTDOWN=sqlcipher_extra_shutdown", "HAS_CODEC", "HAVE_ISNAN", "MALLOC_SOFT_LIMIT=1024", "MAX_ATTACHED=10", "MAX_COLUMN=2000", "MAX_COMPOUND_SELECT=500", "MAX_DEFAULT_PAGE_SIZE=8192", "MAX_EXPR_DEPTH=1000", "MAX_FUNCTION_ARG=1000", "MAX_LENGTH=1000000000", "MAX_LIKE_PATTERN_LENGTH=50000", "MAX_MMAP_SIZE=0x7fff0000", "MAX_PAGE_COUNT=0xfffffffe", "MAX_PAGE_SIZE=65536", "MAX_SCHEMA=10000000", "MAX_SQL_LENGTH=1000000000", "MAX_TRIGGER_DEPTH=1000", "MAX_VARIABLE_NUMBER=32766", "MAX_VDBE_OP=250000000", "MAX_WORKER_THREADS=8", "MUTEX_PTHREADS", "SOUNDEX", "SYSTEM_MALLOC", "TEMP_STORE=2", "THREADSAFE=1", "USE_URI"]
+  },
+  "encryption_at_rest": {
+    "db_kept_after_run": false,
+    "db_size_bytes": 2080768,
+    "page_count": 508,
+    "page_size": 4096,
+    "db_header_hex": "da0e1d869d8a7e667c462258e5e12e46",
+    "db_header_is_sqlite": false,
+    "sentinel": "R3PLAINTEXTSENTINEL7f3c9b1e-must-not-appear",
+    "sentinel_found_in_any_file": false,
+    "sidecars": [
+      {"suffix":"","bytes":2080768,"header_hex":"da0e1d869d8a7e667c462258e5e12e46","sqlite_header":false,"sentinel_found":false}
+    ],
+    "cipher_integrity_check": "no rows (not returned by this build)",
+    "integrity_check": "ok"
+  },
+  "keying": {
+    "key_source": "fixed synthetic passphrase in the harness; production keychain is not tested",
+    "key_bytes": 40,
+    "correct_reopen": {"rejected":false,"rows":3200,"error_code":"","message":""},
+    "wrong_key": {"rejected":true,"rows":null,"error_code":"NotADatabase","message":"file is not a database"},
+    "missing_key": {"rejected":true,"rows":null,"error_code":"NotADatabase","message":"file is not a database"}
+  },
+  "timings_ms": {
+    "open_and_key": 0.300,
+    "schema": 270.908,
+    "insert_and_index": 98.458,
+    "checkpoint": 10.028,
+    "build_total": 382.570,
+    "reopen_and_count": 270.700,
+    "cold_first_query": 3.853,
+    "cold_first_query_returned_rows": 20,
+    "warm_queries": [
+      {"name":"fa_project","expression":"\"پروژه\"","returned_rows":20,"limit":20,"warm":{"samples":200,"min_ms":2.132,"mean_ms":2.627,"median_ms":2.568,"p95_ms":2.870,"max_ms":5.790}},
+      {"name":"fa_meeting_report","expression":"\"جلسه\" AND \"گزارش\"","returned_rows":20,"limit":20,"warm":{"samples":200,"min_ms":2.090,"mean_ms":2.502,"median_ms":2.490,"p95_ms":2.746,"max_ms":3.886}},
+      {"name":"fa_arabic_variant","expression":"\"همکاری\"","returned_rows":20,"limit":20,"warm":{"samples":200,"min_ms":1.170,"mean_ms":1.412,"median_ms":1.418,"p95_ms":1.531,"max_ms":2.156}},
+      {"name":"en_project","expression":"\"project\"","returned_rows":20,"limit":20,"warm":{"samples":200,"min_ms":1.651,"mean_ms":1.973,"median_ms":2.000,"p95_ms":2.188,"max_ms":2.480}},
+      {"name":"mixed_budget","expression":"\"budget\" AND \"پروژه\"","returned_rows":20,"limit":20,"warm":{"samples":200,"min_ms":1.053,"mean_ms":1.222,"median_ms":1.243,"p95_ms":1.378,"max_ms":1.834}}
+    ]
+  },
+  "acceptance": {
+    "threshold_ms": 50.0,
+    "encryption_ok": true,
+    "keying_ok": true,
+    "warm_p95_under_threshold": true,
+    "warm_max_under_threshold": true,
+    "pass": true
+  }
+}

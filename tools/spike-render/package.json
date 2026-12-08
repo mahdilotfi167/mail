@@ -1,0 +1,23 @@
+{
+  "name": "spike-render",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PLAN-platform R2: WebKitGTK rendering spike for the desktop UI and mail HTML.",
+  "type": "module",
+  "scripts": {
+    "fixtures": "node scripts/generate-fixtures.mjs",
+    "jobs": "node scripts/make-jobs.mjs",
+    "serve": "node scripts/serve.mjs",
+    "compare": "node scripts/compare.mjs",
+    "report": "node scripts/report.mjs",
+    "webkitgtk": "bash scripts/docker-webkitgtk.sh",
+    "evidence": "bash scripts/docker-webkitgtk.sh",
+    "check": "npm run fixtures && node scripts/check-fixtures.mjs"
+  },
+  "devDependencies": {
+    "pixelmatch": "7.1.0",
+    "playwright": "1.65.2",
+    "pngjs": "7.0.0",
+    "sanitize-html": "2.17.0"
+  }
+}

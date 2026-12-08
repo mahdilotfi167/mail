@@ -1,0 +1,1686 @@
+{
+  "engine": "chromium",
+  "startedAt": "2026-12-08T20:38:50.850Z",
+  "jobCount": 67,
+  "status": "done",
+  "errors": [],
+  "jobs": [
+    {
+      "name": "matrix/en-light-comfortable",
+      "out": "/work/artifacts/chromium/matrix/en-light-comfortable.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 50,
+        "selected": 1,
+        "agentVisible": true,
+        "subject": "Release checklist before Friday",
+        "subjectFontSize": "20px",
+        "subjectLineHeight": "28px",
+        "iframeBox": {
+          "width": 476,
+          "height": 440
+        },
+        "fonts": {
+          "inter": true,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "matrix/en-light-compact",
+      "out": "/work/artifacts/chromium/matrix/en-light-compact.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 50,
+        "selected": 1,
+        "agentVisible": true,
+        "subject": "Release checklist before Friday",
+        "subjectFontSize": "20px",
+        "subjectLineHeight": "28px",
+        "iframeBox": {
+          "width": 476,
+          "height": 440
+        },
+        "fonts": {
+          "inter": true,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "matrix/en-dark-comfortable",
+      "out": "/work/artifacts/chromium/matrix/en-dark-comfortable.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "dark",
+        "rows": 50,
+        "selected": 1,
+        "agentVisible": true,
+        "subject": "Release checklist before Friday",
+        "subjectFontSize": "20px",
+        "subjectLineHeight": "28px",
+        "iframeBox": {
+          "width": 476,
+          "height": 440
+        },
+        "fonts": {
+          "inter": true,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "matrix/en-dark-compact",
+      "out": "/work/artifacts/chromium/matrix/en-dark-compact.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "dark",
+        "rows": 50,
+        "selected": 1,
+        "agentVisible": true,
+        "subject": "Release checklist before Friday",
+        "subjectFontSize": "20px",
+        "subjectLineHeight": "28px",
+        "iframeBox": {
+          "width": 476,
+          "height": 440
+        },
+        "fonts": {
+          "inter": true,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "matrix/fa-light-comfortable",
+      "out": "/work/artifacts/chromium/matrix/fa-light-comfortable.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 50,
+        "selected": 1,
+        "agentVisible": true,
+        "subject": "دستور جلسهٔ هفتگی",
+        "subjectFontSize": "20px",
+        "subjectLineHeight": "32px",
+        "iframeBox": {
+          "width": 476,
+          "height": 440
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": true
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "matrix/fa-light-compact",
+      "out": "/work/artifacts/chromium/matrix/fa-light-compact.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 50,
+        "selected": 1,
+        "agentVisible": true,
+        "subject": "دستور جلسهٔ هفتگی",
+        "subjectFontSize": "20px",
+        "subjectLineHeight": "32px",
+        "iframeBox": {
+          "width": 476,
+          "height": 440
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": true
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "matrix/fa-dark-comfortable",
+      "out": "/work/artifacts/chromium/matrix/fa-dark-comfortable.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "dark",
+        "rows": 50,
+        "selected": 1,
+        "agentVisible": true,
+        "subject": "دستور جلسهٔ هفتگی",
+        "subjectFontSize": "20px",
+        "subjectLineHeight": "32px",
+        "iframeBox": {
+          "width": 476,
+          "height": 440
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": true
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "matrix/fa-dark-compact",
+      "out": "/work/artifacts/chromium/matrix/fa-dark-compact.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "dark",
+        "rows": 50,
+        "selected": 1,
+        "agentVisible": true,
+        "subject": "دستور جلسهٔ هفتگی",
+        "subjectFontSize": "20px",
+        "subjectLineHeight": "32px",
+        "iframeBox": {
+          "width": 476,
+          "height": 440
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": true
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "state/en-blocked-remote",
+      "out": "/work/artifacts/chromium/state/en-blocked-remote.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 50,
+        "selected": 1,
+        "agentVisible": true,
+        "subject": "Access request needs your approval",
+        "subjectFontSize": "20px",
+        "subjectLineHeight": "28px",
+        "iframeBox": {
+          "width": 474,
+          "height": 440
+        },
+        "fonts": {
+          "inter": true,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "state/fa-mixed-thread",
+      "out": "/work/artifacts/chromium/state/fa-mixed-thread.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "dark",
+        "rows": 50,
+        "selected": 1,
+        "agentVisible": true,
+        "subject": "Design review: reading pane / بازبینی طراحی: پنجرهٔ خواندن",
+        "subjectFontSize": "20px",
+        "subjectLineHeight": "32px",
+        "iframeBox": {
+          "width": 476,
+          "height": 440
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": true
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e01-fa-adaptive",
+      "out": "/work/artifacts/chromium/body/e01-fa-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e02-en-adaptive",
+      "out": "/work/artifacts/chromium/body/e02-en-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e03-fa-adaptive",
+      "out": "/work/artifacts/chromium/body/e03-fa-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e04-en-adaptive",
+      "out": "/work/artifacts/chromium/body/e04-en-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e05-mixed-adaptive",
+      "out": "/work/artifacts/chromium/body/e05-mixed-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e06-en-adaptive",
+      "out": "/work/artifacts/chromium/body/e06-en-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e07-fa-adaptive",
+      "out": "/work/artifacts/chromium/body/e07-fa-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e08-en-adaptive",
+      "out": "/work/artifacts/chromium/body/e08-en-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e09-fa-adaptive",
+      "out": "/work/artifacts/chromium/body/e09-fa-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e10-mixed-adaptive",
+      "out": "/work/artifacts/chromium/body/e10-mixed-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e11-fa-adaptive",
+      "out": "/work/artifacts/chromium/body/e11-fa-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e12-en-adaptive",
+      "out": "/work/artifacts/chromium/body/e12-en-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e13-fa-adaptive",
+      "out": "/work/artifacts/chromium/body/e13-fa-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e14-en-adaptive",
+      "out": "/work/artifacts/chromium/body/e14-en-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e15-mixed-adaptive",
+      "out": "/work/artifacts/chromium/body/e15-mixed-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e16-en-adaptive",
+      "out": "/work/artifacts/chromium/body/e16-en-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e17-fa-adaptive",
+      "out": "/work/artifacts/chromium/body/e17-fa-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e18-en-adaptive",
+      "out": "/work/artifacts/chromium/body/e18-en-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e19-fa-adaptive",
+      "out": "/work/artifacts/chromium/body/e19-fa-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e20-mixed-adaptive",
+      "out": "/work/artifacts/chromium/body/e20-mixed-adaptive.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e21-fa-paper",
+      "out": "/work/artifacts/chromium/body/e21-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e22-en-paper",
+      "out": "/work/artifacts/chromium/body/e22-en-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e23-fa-paper",
+      "out": "/work/artifacts/chromium/body/e23-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e24-en-paper",
+      "out": "/work/artifacts/chromium/body/e24-en-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e25-mixed-paper",
+      "out": "/work/artifacts/chromium/body/e25-mixed-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e26-en-paper",
+      "out": "/work/artifacts/chromium/body/e26-en-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e27-fa-paper",
+      "out": "/work/artifacts/chromium/body/e27-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e28-en-paper",
+      "out": "/work/artifacts/chromium/body/e28-en-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e29-fa-paper",
+      "out": "/work/artifacts/chromium/body/e29-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e30-mixed-paper",
+      "out": "/work/artifacts/chromium/body/e30-mixed-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e31-fa-paper",
+      "out": "/work/artifacts/chromium/body/e31-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e32-en-paper",
+      "out": "/work/artifacts/chromium/body/e32-en-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e33-fa-paper",
+      "out": "/work/artifacts/chromium/body/e33-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e34-en-paper",
+      "out": "/work/artifacts/chromium/body/e34-en-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e35-mixed-paper",
+      "out": "/work/artifacts/chromium/body/e35-mixed-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e36-en-paper",
+      "out": "/work/artifacts/chromium/body/e36-en-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e37-fa-paper",
+      "out": "/work/artifacts/chromium/body/e37-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e38-en-paper",
+      "out": "/work/artifacts/chromium/body/e38-en-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e39-fa-paper",
+      "out": "/work/artifacts/chromium/body/e39-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e40-mixed-paper",
+      "out": "/work/artifacts/chromium/body/e40-mixed-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e41-fa-paper",
+      "out": "/work/artifacts/chromium/body/e41-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e42-en-paper",
+      "out": "/work/artifacts/chromium/body/e42-en-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e43-fa-paper",
+      "out": "/work/artifacts/chromium/body/e43-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e44-en-paper",
+      "out": "/work/artifacts/chromium/body/e44-en-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e45-mixed-paper",
+      "out": "/work/artifacts/chromium/body/e45-mixed-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e46-en-paper",
+      "out": "/work/artifacts/chromium/body/e46-en-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e47-fa-paper",
+      "out": "/work/artifacts/chromium/body/e47-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e48-en-paper",
+      "out": "/work/artifacts/chromium/body/e48-en-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e49-fa-paper",
+      "out": "/work/artifacts/chromium/body/e49-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body/e50-mixed-paper",
+      "out": "/work/artifacts/chromium/body/e50-mixed-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "light",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body-dark/e01-fa",
+      "out": "/work/artifacts/chromium/body-dark/e01-fa.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "dark",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body-dark/e02-en",
+      "out": "/work/artifacts/chromium/body-dark/e02-en.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "dark",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body-dark/e03-fa",
+      "out": "/work/artifacts/chromium/body-dark/e03-fa.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "dark",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body-dark/e04-en",
+      "out": "/work/artifacts/chromium/body-dark/e04-en.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "dark",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body-dark/e05-mixed",
+      "out": "/work/artifacts/chromium/body-dark/e05-mixed.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "dark",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body-dark/e06-en",
+      "out": "/work/artifacts/chromium/body-dark/e06-en.png",
+      "ok": true,
+      "checks": {
+        "dir": "ltr",
+        "lang": "en",
+        "theme": "dark",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    },
+    {
+      "name": "body-dark/e21-fa-paper",
+      "out": "/work/artifacts/chromium/body-dark/e21-fa-paper.png",
+      "ok": true,
+      "checks": {
+        "dir": "rtl",
+        "lang": "fa",
+        "theme": "dark",
+        "rows": 0,
+        "selected": 0,
+        "agentVisible": false,
+        "subject": null,
+        "subjectFontSize": null,
+        "subjectLineHeight": null,
+        "iframeBox": {
+          "width": 800,
+          "height": 900
+        },
+        "fonts": {
+          "inter": false,
+          "vazirmatn": false
+        }
+      },
+      "errors": []
+    }
+  ],
+  "finishedAt": "2026-12-08T20:39:54.951Z",
+  "failures": 0
+}

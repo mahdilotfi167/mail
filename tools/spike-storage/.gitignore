@@ -1,0 +1,7 @@
+/target/
+/artifacts/*.sqlcipher
+/artifacts/*.sqlcipher-wal
+/artifacts/*.sqlcipher-shm
+/artifacts/*.db
+/artifacts/*.db-wal
+/artifacts/*.db-shm
