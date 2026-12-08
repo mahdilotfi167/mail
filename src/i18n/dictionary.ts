@@ -55,6 +55,7 @@ export const fa: Record<string, string> = {
   "Outlook is busy. Try again shortly.": "Outlook مشغول است. کمی بعد دوباره تلاش کنید.",
   "The mailbox tool received invalid arguments.": "ابزار صندوق پستی ورودی نامعتبر دریافت کرد.",
   "The mailbox session or item changed. Ask for a fresh approval.": "نشست یا مورد صندوق پستی تغییر کرده است. تأیید تازه‌ای درخواست کنید.",
+  "The Outlook connection changed during the check. Check the connection again.": "اتصال Outlook هنگام بررسی تغییر کرد. اتصال را دوباره بررسی کنید.",
   "This action needs a new, explicit approval.": "این کار به تأیید صریح تازه نیاز دارد.",
   "Outlook did not confirm the write. Check the mailbox before trying again.": "Outlook تغییر را تأیید نکرد. پیش از تلاش مجدد، صندوق پستی را بررسی کنید.",
   "Only small plain-text attachments are supported by this tool.": "این ابزار تنها از پیوست‌های کوچک متن ساده پشتیبانی می‌کند.",

@@ -11,22 +11,38 @@ const tickets = new Map<string, { key: string; expiresAt: number }>();
 const TTL = 15 * 60_000;
 let lastCanary: string | undefined;
 let lastRevision: string | undefined;
+let mailboxId: string | undefined;
 let session = randomOwaId();
 let reads = 0;
 let writing = false;
+let networkQueue = Promise.resolve();
+
+function invalidateSession() {
+  mailboxId = undefined;
+  lastCanary = undefined;
+  session = randomOwaId();
+  tickets.clear();
+}
 
 function cookie(origin: string, revision: string) {
-  if (!isExchangePage(location.href, origin) ||
-      /^\/owa\/auth(?:\/|$)/i.test(location.pathname) || document.querySelector('input[type="password"]')) throw new MailboxError('signIn');
-  const canary = canaryCookie(document.cookie);
-  if (canary !== lastCanary || revision !== lastRevision) {
-    lastCanary = canary;
+  if (revision !== lastRevision) {
     lastRevision = revision;
-    session = randomOwaId();
-    tickets.clear();
+    invalidateSession();
   }
-  if (!canary) throw new MailboxError('signIn');
+  if (!isExchangePage(location.href, origin) ||
+      /^\/owa\/auth(?:\/|$)/i.test(location.pathname) || document.querySelector('input[type="password"]')) {
+    invalidateSession();
+    throw new MailboxError('signIn');
+  }
+  const canary = canaryCookie(document.cookie);
+  if (!canary) { invalidateSession(); throw new MailboxError('signIn'); }
   return canary;
+}
+
+function serial<T>(run: () => Promise<T>) {
+  const result = networkQueue.then(run);
+  networkQueue = result.then(() => undefined, () => undefined);
+  return result;
 }
 
 async function handle(message: z.infer<typeof request>) {
@@ -37,24 +53,64 @@ async function handle(message: z.infer<typeof request>) {
     if (stored?.origin !== origin || stored.revision !== revision) throw new MailboxError('stale');
   };
   await assertCurrent();
-  const canary = cookie(origin, revision), current = session;
-  const fetchOwa = createClient(origin, () => {
-    if (cookie(origin, revision) !== canary || session !== current) throw new MailboxError('stale');
-    return canary;
-  });
-  const call: typeof fetchOwa = async (...args) => { await assertCurrent(); return fetchOwa(...args); };
+  const currentCanary = () => cookie(origin, revision);
+  const invalidateOnAuthError = (error: unknown) => {
+    if (error instanceof MailboxError && (error.code === 'signIn' || error.code === 'canary')) invalidateSession();
+  };
+  const probe = async () => {
+    let refreshedCanary: string | undefined;
+    try {
+      const state = await health(createClient(origin, currentCanary, async (url, init) => {
+        const response = await fetch(url, init);
+        if (response.ok) refreshedCanary = currentCanary();
+        return response;
+      }));
+      await assertCurrent();
+      if (currentCanary() !== refreshedCanary) throw new MailboxError('stale');
+      // The canary protects requests, not mailbox identity. Exchange can renew it
+      // on every successful response. Only a different Inbox invalidates approvals.
+      if (mailboxId !== state.mailboxId) invalidateSession();
+      mailboxId = state.mailboxId;
+      lastCanary = refreshedCanary;
+      return state;
+    } catch (error) {
+      invalidateOnAuthError(error);
+      throw error;
+    }
+  };
   if (message.action === 'health') {
     if (reads >= 3 || writing) throw new MailboxError('busy');
     reads++;
-    try {
-      const state = await health(call);
-      await assertCurrent();
-      if (cookie(origin, revision) !== canary || session !== current) throw new MailboxError('stale');
-      return { ...state, session: current };
-    }
+    try { return await serial(async () => { await assertCurrent(); return { ...await probe(), session }; }); }
     finally { reads--; }
   }
-  if (message.session !== current) throw new MailboxError('stale');
+  const assertSession = () => {
+    currentCanary();
+    if (!mailboxId || message.session !== session) throw new MailboxError('stale');
+  };
+  const verifyMailbox = async () => {
+    await assertCurrent();
+    assertSession();
+    if (currentCanary() !== lastCanary) await probe();
+    assertSession();
+  };
+  const fetchOwa = createClient(origin, () => {
+    assertSession();
+    const canary = currentCanary();
+    if (canary !== lastCanary) throw new MailboxError('stale');
+    return canary;
+  });
+  const boundCall = (beforeRequest?: (action: Parameters<typeof fetchOwa>[0]) => void): typeof fetchOwa => (...args) => serial(async () => {
+    await verifyMailbox();
+    if (currentCanary() !== lastCanary) throw new MailboxError('stale');
+    beforeRequest?.(args[0]);
+    try { return await fetchOwa(...args); }
+    catch (error) {
+      invalidateOnAuthError(error);
+      throw error;
+    }
+  });
+  assertSession();
   if (!message.name || !Object.hasOwn(schemas, message.name) || !message.options) throw new MailboxError('input');
   const name = message.name as Operation;
   const parsed = schemas[name].safeParse(message.input);
@@ -67,8 +123,8 @@ async function handle(message: z.infer<typeof request>) {
     if (!write) throw new MailboxError('input');
     reads++;
     try {
-      const review = name === 'send_message' ? await inspectDraft(call, schemas.send_message.parse(input)) : undefined;
-      if (cookie(origin, revision) !== canary || current !== session) throw new MailboxError('stale');
+      const review = name === 'send_message' ? await inspectDraft(boundCall(), schemas.send_message.parse(input)) : undefined;
+      await serial(verifyMailbox);
       const now = Date.now();
       for (const [id, ticket] of tickets) if (ticket.expiresAt <= now) tickets.delete(id);
       if (tickets.size >= 100) throw new MailboxError('limit');
@@ -80,8 +136,8 @@ async function handle(message: z.infer<typeof request>) {
   if (!write) {
     reads++;
     try {
-      const value = await operate(name, input, call, message.options);
-      if (cookie(origin, revision) !== canary || session !== current) throw new MailboxError('stale');
+      const value = await operate(name, input, boundCall(), message.options);
+      await serial(verifyMailbox);
       return value;
     } finally { reads--; }
   }
@@ -91,12 +147,9 @@ async function handle(message: z.infer<typeof request>) {
   writing = true;
   let sent = false;
   try {
-    return await operate(name, input, async (action, body, zone) => {
-      await assertCurrent();
-      if (cookie(origin, revision) !== canary || session !== current) throw new MailboxError('stale');
+    return await operate(name, input, boundCall(action => {
       if (['CreateItem', 'SendItem', 'MoveItem', 'UpdateItem', 'SetMailboxAutoReplyConfiguration'].includes(action)) sent = true;
-      return fetchOwa(action, body, zone);
-    }, message.options);
+    }), message.options);
   } catch (error) {
     // A failed batch may have succeeded for some items. Never retry a submitted mutation.
     if (sent) throw new MailboxError('uncertain');

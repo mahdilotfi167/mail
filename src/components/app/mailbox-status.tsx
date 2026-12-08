@@ -18,7 +18,9 @@ export function MailboxStatus({ compact = false, server }: { compact?: boolean; 
     void connect(server).then(result => {
       if (id === generation.current) setStatus({ ok: true, message: result.mock ? 'Connected to mock Outlook' : 'Connected to Outlook', version: result.version, mock: result.mock });
     }, error => {
-      if (id === generation.current) setStatus({ ok: false, message: error instanceof MailboxError ? error.message : failures.network });
+      if (id === generation.current) setStatus({ ok: false, message: error instanceof MailboxError
+        ? error.code === 'stale' ? 'The Outlook connection changed during the check. Check the connection again.' : error.message
+        : failures.network });
     }).finally(() => { if (id === generation.current) setChecking(false); });
   };
   useEffect(() => {

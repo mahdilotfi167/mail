@@ -28,17 +28,16 @@ const reject = code => { throw new Rejected(code); };
 export const wireActions = {
   GetFolder: ['Exchange2013', 'header'], FindFolder: ['Exchange2013', 'header'], FindItem: ['Exchange2016', 'header'],
   GetItem: ['Exchange2015', 'header'], GetConversationItems: ['V2017_08_18', 'header'], FindPeople: ['Exchange2013', 'header'],
-  GetCalendarView: ['V2017_08_18', 'header'], StartSearchSession: ['V2016_06_15', 'header'], ExecuteSearch: ['V2016_06_15', 'header'],
-  EndSearchSession: ['V2016_06_15', 'header'], CreateItem: ['V2015_10_15', 'body'], SendItem: ['Exchange2013', 'body'],
+  GetCalendarView: ['V2017_08_18', 'header'], ExecuteSearch: ['V2016_06_15', 'header'],
+  CreateItem: ['V2015_10_15', 'body'], SendItem: ['Exchange2013', 'body'],
   MoveItem: ['Exchange2013', 'body'], UpdateItem: ['Exchange2013', 'body'], GetAttachment: ['Exchange2013', 'header'],
   GetMailboxAutoReplyConfiguration: ['Exchange2013', 'header'], SetMailboxAutoReplyConfiguration: ['Exchange2013', 'body'],
 };
 
 export function createMailbox(seed) {
-  let items, sessions, oof, writes, revision, generation = 0;
+  let items, oof, writes, revision, generation = 0;
   const reset = () => {
     items = new Map(seed.items);
-    sessions = new Map();
     oof = defaultOOF();
     writes = [];
     revision = 1;
@@ -106,11 +105,6 @@ export function createMailbox(seed) {
       catch (err) { if (err instanceof Rejected) return error(err.message); throw err; }
     }));
   };
-  const searchId = (fields) => {
-    const id = fields.SearchSessionId;
-    if (typeof id !== 'string' || id.length < 1 || id.length > 128) reject('ErrorInvalidRequest');
-    return id;
-  };
   const actions = {
     GetFolder(fields) {
       const lookup = counts();
@@ -142,15 +136,14 @@ export function createMailbox(seed) {
         return { Conversation: { ConversationId: { Id: id }, ConversationNodes: thread.slice(0, take).map(item => ({ Items: [item] })) } };
       });
     },
-    StartSearchSession(fields) {
-      const id = searchId(fields), now = Date.now();
-      for (const [id, expires] of sessions) if (expires <= now) sessions.delete(id);
-      if (sessions.size >= 100) reject('ErrorServerBusy');
-      sessions.set(id, now + 5 * 60_000);
-      return ok();
-    },
     ExecuteSearch(fields) {
-      if ((sessions.get(searchId(fields)) ?? 0) <= Date.now()) reject('ErrorInvalidRequest');
+      const id = fields.SearchSessionId;
+      if (typeof id !== 'string' || id.length < 1 || id.length > 128) reject('ErrorInvalidRequest');
+      const base = list(fields.SearchScope)[0];
+      if (fields.ApplicationId !== 'Owa' || fields.SortOrder !== 'DateTime' || fields.ItemTypes !== 'MailConversations' ||
+          base?.__type !== 'PrimaryMailboxSearchScopeType:#Exchange' ||
+          base.FolderScope?.__type !== 'SearchFolderScopeType:#Exchange' ||
+          folderId(base.FolderScope.BaseFolderId) !== special('msgfolderroot')) reject('ErrorInvalidRequest');
       const query = asText(fields.Query);
       if (!query || query.length > 350) reject('ErrorInvalidRequest');
       let match;
@@ -158,6 +151,7 @@ export function createMailbox(seed) {
       catch { reject('ErrorInvalidRequest'); }
       const threads = new Map();
       for (const item of [...items.values()].filter(isMail).sort(byDate)) {
+        if (fields.IncludeDeleted === false && item.ParentFolderId.Id === special('deleteditems')) continue;
         const id = item.ConversationId.Id;
         const entry = threads.get(id) ?? { matches: [], total: 0, unread: 0 };
         entry.total++;
@@ -166,13 +160,13 @@ export function createMailbox(seed) {
         threads.set(id, entry);
       }
       const matches = [...threads.values()].filter(entry => entry.matches.length).sort((a, b) => byDate(a.matches[0], b.matches[0]));
-      const Conversations = matches.slice(0, 20).map(({ matches: [first, ...others], total, unread }) => ({
+      const page = paged(matches, { Offset: fields.ResultRowOffset, MaxEntriesReturned: fields.ResultRowCount }, 'matches', 20);
+      const Conversations = page.matches.map(({ matches: [first, ...others], total, unread }) => ({
         ConversationId: first.ConversationId, ItemIds: [first, ...others].slice(0, 15).map(item => item.ItemId), ConversationTopic: first.ConversationTopic || first.Subject,
         LastDeliveryTime: first.DateTimeReceived ?? first.DateTimeSent, From: first.From ?? first.Sender, Preview: first.Preview, MessageCount: total, UnreadCount: unread,
       }));
-      return ok({ SearchResults: { Conversations, SearchResultsCount: matches.length, MoreResultsAvailable: matches.length > 20 } });
+      return ok({ SearchResults: { Conversations, SearchResultsCount: matches.length, MoreResultsAvailable: !page.IncludesLastItemInRange } });
     },
-    EndSearchSession(fields) { sessions.delete(searchId(fields)); return ok(); },
     GetCalendarView(fields, header) {
       const id = folderId(fields.CalendarId);
       const zone = windowsZones.get(header.TimeZoneContext?.TimeZoneDefinition?.Id);

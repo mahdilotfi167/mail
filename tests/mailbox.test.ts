@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
-import { canaryCookie, createClient, envelope, parseResponse, type Json, type OwaCall } from '../src/owa/client';
+import { canaryCookie, createClient, envelope, parseResponse, typed, type Json, type OwaCall } from '../src/owa/client';
 import { safeText, untrusted } from '../src/owa/normalize';
-import { operate } from '../src/owa/operations';
+import { health, operate } from '../src/owa/operations';
 import { schemas } from '../src/owa/protocol';
 
 const options = { timeZone: 'Asia/Tehran' };
@@ -15,6 +15,20 @@ const mocked = (responses: Json[]) => vi.fn<OwaCall>().mockImplementation(async 
 });
 
 describe('mailbox HTTP contract', () => {
+  it('puts the WCF type hint first at every level of the live Inbox probe', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async (_url, request) => {
+      const encoded = new Headers(request?.headers).get('X-OWA-UrlPostData')!;
+      const payload = JSON.parse(decodeURIComponent(encoded));
+      const { Header, Body } = payload;
+      for (const entry of [payload, Header, Header.TimeZoneContext, Header.TimeZoneContext.TimeZoneDefinition,
+        Body, Body.FolderShape, Body.FolderIds[0]]) expect(Object.keys(entry)[0]).toBe('__type');
+      expect(Body.FolderIds[0]).toEqual(typed('DistinguishedFolderId', { Id: 'inbox' }));
+      return Response.json(fixture('GetFolder.default.52').response.body);
+    });
+    await expect(health(createClient('https://mail.example.test', () => 'fake', fetcher))).resolves.toMatchObject({ version: '15.2.2562.57' });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
   it('uses the cookie as recorded, and the per-action header or POST body', async () => {
     expect(canaryCookie('other=a; X-OWA-CANARY=abc%2F; ignored=x')).toBe('abc%2F');
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ Body: status }));
@@ -30,10 +44,12 @@ describe('mailbox HTTP contract', () => {
     expect(JSON.parse(decodeURIComponent(headers.get('X-OWA-UrlPostData')!))).toEqual(envelope('GetItem', {}, 'UTC'));
     expect(read?.body).toBeUndefined();
     expect(new Headers(write!.headers).get('X-OWA-UrlPostData')).toBeNull();
-    expect(JSON.parse(String(write?.body))).toEqual(envelope('CreateItem', {}, 'UTC'));
+    const writePayload = String(write?.body);
+    expect(writePayload).toMatch(/^\{"__type":"CreateItemJsonRequest:#Exchange"/);
+    expect(JSON.parse(writePayload)).toEqual(envelope('CreateItem', {}, 'UTC'));
   });
 
-  it.each([[302, 'signIn'], [440, 'signIn'], [449, 'canary'], [429, 'busy'], [500, 'network']])('reports HTTP %s without replaying the call', async (code, expected) => {
+  it.each([[302, 'signIn'], [440, 'signIn'], [449, 'canary'], [429, 'busy'], [500, 'exchange']])('reports HTTP %s without replaying the call', async (code, expected) => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: code }));
     await expect(createClient('https://mail.example.test', () => 'fake', fetcher)('CreateItem', {})).rejects.toMatchObject({ code: expected });
     expect(fetcher).toHaveBeenCalledTimes(1);
@@ -82,15 +98,35 @@ describe('mailbox operation contracts', () => {
     expect(call.mock.calls[1]).toMatchObject(['FindFolder', { Paging: { Offset: 4 } }]);
   });
 
-  it('uses one search session and cleans up on success and failure', async () => {
+  it('requests subjects in the message page without fetching individual messages or bodies', async () => {
+    const call = mocked([{ RootFolder: { IncludesLastItemInRange: false, IndexedPagingOffset: 6, Items: [
+      { ItemId: { Id: 'with-subject', ChangeKey: 'key-1' }, Subject: 'Example subject' },
+      { ItemId: { Id: 'empty-subject', ChangeKey: 'key-2' }, Subject: '' },
+    ] } }]);
+    expect(await operate('list_messages', { offset: 4, limit: 2 }, call, options)).toMatchObject({ nextOffset: 6, messages: [
+      { id: 'with-subject', changeKey: 'key-1', subject: 'Example subject' },
+      { id: 'empty-subject', changeKey: 'key-2', subject: '' },
+    ] });
+    expect(call.mock.calls[0]).toMatchObject(['FindItem', {
+      ItemShape: { BaseShape: 'IdOnly', AdditionalProperties: [{ __type: 'PropertyUri:#Exchange', FieldURI: 'Subject' }] },
+      Paging: { Offset: 4, MaxEntriesReturned: 2 },
+    }]);
+    expect(call).toHaveBeenCalledOnce();
+  });
+
+  it('uses the live one-request search shape and accepts a no-hit response', async () => {
     const { entries } = parseResponse(fixture('ExecuteSearch.default.117').response.body);
-    const call = mocked([{}, ...entries, {}]);
+    const call = mocked(entries);
     expect(await operate('search_mail', { query: 'پیام' }, call, options)).toMatchObject({ conversations: expect.arrayContaining([expect.objectContaining({ id: expect.any(String) })]) });
-    expect(call.mock.calls.map(([action]) => action)).toEqual(['StartSearchSession', 'ExecuteSearch', 'EndSearchSession']);
-    expect(new Set(call.mock.calls.map(([, body]) => body.SearchSessionId)).size).toBe(1);
-    const failure = mocked([{}]);
-    await expect(operate('search_mail', { query: 'missing' }, failure, options)).rejects.toThrow();
-    expect(failure.mock.calls.at(-1)?.[0]).toBe('EndSearchSession');
+    expect(call).toHaveBeenCalledOnce();
+    expect(call).toHaveBeenCalledWith('ExecuteSearch', expect.objectContaining({
+      ApplicationId: 'Owa', SearchSessionId: expect.stringMatching(/^[\da-f-]{36}$/i), Query: 'پیام',
+      SearchScope: [{ __type: 'PrimaryMailboxSearchScopeType:#Exchange', FolderScope: { __type: 'SearchFolderScopeType:#Exchange',
+        BaseFolderId: { __type: 'DistinguishedFolderId:#Exchange', Id: 'msgfolderroot' } } }],
+      SortOrder: 'DateTime', ItemTypes: 'MailConversations', ResultRowCount: 20, IncludeDeleted: false,
+    }));
+    const empty = mocked([{ SearchResults: { Conversations: null, SearchResultsCount: 0 } }]);
+    expect(await operate('search_mail', { query: 'missing' }, empty, options)).toEqual({ conversations: [], total: 0, more: false });
   });
 
   it('encodes calendar ranges as local time, not UTC, with the selected folder', async () => {

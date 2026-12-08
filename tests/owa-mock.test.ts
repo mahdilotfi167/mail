@@ -132,7 +132,7 @@ describe('offline OWA mailbox', () => {
     expect(mailbox.outbox()).toEqual([]);
   });
 
-  it('rejects unknown actions, incorrect transports, missing search sessions and stale item revisions', async () => {
+  it('rejects unknown actions, incorrect transports, missing search IDs and stale item revisions', async () => {
     const { mailbox, call } = fixture();
     for (const [action, config] of Object.entries(wireActions) as [Parameters<typeof envelope>[0], string[]][]) {
       const fields = envelope(action, {}, 'UTC'), json = JSON.stringify(fields), headers = { action, 'content-type': 'application/json' };
@@ -141,7 +141,7 @@ describe('offline OWA mailbox', () => {
       expect(decodeWire(action, 'GET', headers, json)).toBeUndefined();
     }
     expect(decodeWire('HardDelete', 'POST', {}, '{}')).toBeUndefined();
-    await expect(call('ExecuteSearch', { SearchSessionId: 'missing', Query: 'invoice' })).rejects.toMatchObject({ code: 'exchange' });
+    await expect(call('ExecuteSearch', { Query: 'invoice' })).rejects.toMatchObject({ code: 'exchange' });
     const prior = mailbox.getItem(id).ItemId;
     mailbox.touch(id);
     const response = await mailbox.dispatch('MoveItem', { Body: { ItemIds: [prior], ToFolderId: type('DistinguishedFolderId', { Id: 'deleteditems' }) } });

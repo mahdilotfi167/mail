@@ -67,17 +67,21 @@ export async function inspectDraft(call: OwaCall, input: Input<'send_message'>) 
 }
 
 async function search(call: OwaCall, query: string) {
-  // S2 proved the lifecycle with native fields, not construction of these enum/scope values.
-  const common = { ApplicationId: 'OWA', SearchSessionId: randomOwaId() };
-  await call('StartSearchSession', common);
-  try {
-    const result = first(await call('ExecuteSearch', { ...common, SearchScope: [typed('PrimaryMailboxSearchScopeType', {
-      FolderScope: typed('SearchFolderScopeType', { FolderId: distinguished('msgfolderroot'), IsDeepTraversal: true }),
-    })], Query: query, SortOrder: 'DateTimeDescending', SearchRefiners: null }));
-    const results = obj(result.SearchResults), total = num(results.SearchResultsCount);
-    const hits = results.Conversations === undefined && total === 0 ? [] : array(results.Conversations);
-    return { conversations: hits.slice(0, 20).map(conversation), total, more: bool(results.MoreResultsAvailable) === true || hits.length > 20 };
-  } finally { await call('EndSearchSession', common).catch(() => undefined); }
+  // The live one-shot mail search accepts a fresh ID without start/end calls.
+  const limit = 20;
+  const result = first(await call('ExecuteSearch', {
+    ApplicationId: 'Owa', SearchSessionId: randomOwaId(),
+    SearchScope: [typed('PrimaryMailboxSearchScopeType', {
+      FolderScope: typed('SearchFolderScopeType', { BaseFolderId: distinguished('msgfolderroot') }),
+    })],
+    Query: query, SearchRefiners: null, SearchRestrictions: null, IdFormat: 'EwsId', RetrieveRefiners: false,
+    MaxRefinersCountPerRefinerType: 5, ItemTypes: 'MailConversations', ResultRowOffset: 0, ResultRowCount: limit,
+    MaxResultsCountHint: 250, MaxPreviewLength: 60, PropertySetName: 'Owa16', SortOrder: 'DateTime', IncludeDeleted: false, Scenario: 'MailSearch',
+  }));
+  const results = obj(result.SearchResults), total = num(results.SearchResultsCount);
+  const hits = results.Conversations == null && total === 0 ? [] : array(results.Conversations);
+  return { conversations: hits.slice(0, limit).map(conversation), total,
+    more: bool(results.MoreResultsAvailable) === true || (total ?? hits.length) > limit || hits.length > limit };
 }
 
 async function update(call: OwaCall, items: Input<'mark_read'>['items'], field: string, value: unknown) {
@@ -129,7 +133,8 @@ export const handlers: { [K in Operation]: Handler<K> } = {
     return { folders, offset: start, nextOffset: offset };
   },
   async list_messages({ folderId, offset = 0, limit = 10 }, call) {
-    const root = obj(first(await call('FindItem', { ItemShape: idOnly, ParentFolderIds: [selector(folderId, 'inbox')],
+    const root = obj(first(await call('FindItem', { ItemShape: { ...idOnly, AdditionalProperties: [property('Subject')] },
+      ParentFolderIds: [selector(folderId, 'inbox')],
       Traversal: 'Shallow', Paging: paging(offset, limit) })).RootFolder);
     const items = array(root.Items);
     if (items.length > limit) throw new MailboxError('response');
