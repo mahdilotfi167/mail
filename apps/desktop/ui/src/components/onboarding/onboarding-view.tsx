@@ -7,14 +7,13 @@ import {
   Loader2,
   LockKeyhole,
   Mail,
-  Server,
   ShieldCheck,
   Sparkles,
-  UserRound,
   Wifi,
 } from 'lucide-react';
-import { mailCommand } from '@/api/client';
-import type { Account, Settings } from '@/api/types';
+import { mailCommand, useMock } from '@/api/client';
+import type { Settings, SyncState } from '@/api/types';
+import { checkEwsEndpoint, connectExchangeFields, isMailboxAddress } from '@/lib/account-setup';
 import { useApp } from '@/app/app-context';
 import { useSettings } from '@/app/settings-context';
 import { useI18n } from '@/i18n/i18n';
@@ -34,15 +33,19 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
   const { t, number, list } = useI18n();
   const { settings, setSettings } = useSettings();
   const { toast, refresh } = useApp();
+  const mockMode = useMock();
   const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
+  const [connectionMode, setConnectionMode] = useState<'exchange' | 'mock'>(() => (mockMode ? 'mock' : 'exchange'));
   const [email, setEmail] = useState('');
   const [server, setServer] = useState('');
-  const [method, setMethod] = useState<Account['signInMethod']>('negotiate');
   const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
+  const [domain, setDomain] = useState('');
   const [discovering, setDiscovering] = useState(false);
   const [discovered, setDiscovered] = useState(false);
   const [discoveryError, setDiscoveryError] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
+  const [signInError, setSignInError] = useState<string | null>(null);
+  const [productionSync, setProductionSync] = useState<SyncState | null>(null);
   const [mockOpen, setMockOpen] = useState(false);
   const [mockEndpoint, setMockEndpoint] = useState(DEMO_ENDPOINT);
   const [certificateOpen, setCertificateOpen] = useState(false);
@@ -52,7 +55,7 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
   const [testing, setTesting] = useState(false);
 
   useEffect(() => {
-    if (step !== 3) return;
+    if (step !== 3 || connectionMode !== 'mock') return;
     const timer = window.setInterval(() => {
       setSyncProgress((current) => {
         if (current >= 1204) {
@@ -63,19 +66,28 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
       });
     }, 240);
     return () => window.clearInterval(timer);
-  }, [step]);
+  }, [step, connectionMode]);
 
   const discover = () => {
+    if (!isMailboxAddress(email)) {
+      setDiscoveryError(true);
+      toast(t('Enter a complete email address.'), { tone: 'negative' });
+      return;
+    }
     setDiscovering(true);
     setDiscoveryError(false);
     setDiscovered(false);
+    setSignInError(null);
     window.setTimeout(async () => {
       try {
-        const response = await mailCommand('discover_account', { email });
+        const response = await mailCommand('discover_account', { email: email.trim() });
         setDiscovering(false);
         if (response.ok) {
-          setServer(response.server ?? '');
-          setMethod((response.signInMethod as Account['signInMethod']) ?? 'negotiate');
+          const mailbox = response.mailbox ?? email.trim();
+          setEmail(mailbox);
+          setServer(response.endpoint ?? response.server ?? '');
+          setUsername(response.username ?? mailbox);
+          setDomain(typeof response.domain === 'string' ? response.domain : '');
           setDiscovered(true);
         } else {
           setDiscoveryError(true);
@@ -88,9 +100,61 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
     }, 900);
   };
 
+  const signIn = async () => {
+    const endpoint = checkEwsEndpoint(server);
+    if (!isMailboxAddress(email)) {
+      setSignInError(t('Enter a complete email address.'));
+      return;
+    }
+    if (!endpoint.ok) {
+      setSignInError(t(endpoint.reason === 'insecure' ? 'Use an https:// EWS endpoint for production sign-in.' : 'Enter a complete EWS server URL.'));
+      return;
+    }
+    if (!username.trim()) {
+      setSignInError(t('Enter the Exchange username.'));
+      return;
+    }
+    setSigningIn(true);
+    setSignInError(null);
+    try {
+      const response = await mailCommand(
+        'connect_exchange',
+        connectExchangeFields({ mailbox: email, endpoint: endpoint.url, username, domain }),
+      );
+      setSigningIn(false);
+      setConnectionMode('exchange');
+      setProductionSync(response.sync);
+      if (response.sync.status === 'error') {
+        toast(response.sync.message || t('Connected, but sync failed'), { tone: 'negative' });
+      } else {
+        toast(t('Connected'));
+      }
+      setStep(3);
+      refresh();
+    } catch (error) {
+      setSigningIn(false);
+      const message = error instanceof Error && error.message ? error.message : typeof error === 'string' && error ? error : t('Something went wrong.');
+      setSignInError(message);
+      toast(message, { tone: 'negative' });
+    }
+  };
+
+  const canSignIn =
+    isMailboxAddress(email) &&
+    checkEwsEndpoint(server).ok &&
+    username.trim().length > 0 &&
+    !signingIn;
+
+  const selectConnectionMode = (mode: 'exchange' | 'mock') => {
+    setConnectionMode(mode);
+    setSignInError(null);
+  };
+
   const connectMock = async () => {
     try {
       const response = await mailCommand('connect_mock', { endpoint: mockEndpoint });
+      setConnectionMode('mock');
+      setProductionSync(null);
       setEmail((current) => current || 'demo@example.test');
       setServer(mockEndpoint);
       setDiscovered(true);
@@ -140,52 +204,101 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
           {step === 2 ? (
             <div>
               <h1 className="text-xl font-medium">{t('Add your account')}</h1>
-              <p className="mt-1 text-sm text-content-default-secondary">{t('Email address')}</p>
-              <div className="mt-4 flex gap-1.5">
-                <Input value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com" type="email" dir="ltr" autoFocus />
-                <Button variant="primary" disabled={!email.trim() || discovering} onClick={discover}>{discovering ? <Loader2 className="size-4 animate-spin" /> : null} {t('Continue')}</Button>
+              <p className="mt-1 text-sm text-content-default-secondary">{t('Choose how this app should connect.')}</p>
+              <div className="mt-3">
+                <SegmentedControl
+                  label={t('Connection type')}
+                  value={connectionMode}
+                  onChange={selectConnectionMode}
+                  options={[
+                    { value: 'exchange', label: t('Production Exchange') },
+                    { value: 'mock', label: t('Local mock') },
+                  ]}
+                />
               </div>
-              {discovering ? <div className="mt-2 flex items-center gap-2 text-sm text-content-default-secondary"><Loader2 className="size-4 animate-spin" /> {t('Looking up your mail server…')}</div> : null}
-              {discoveryError ? (
-                <div className="mt-3 rounded-lg bg-surface-warning-secondary px-2.5 py-2 text-sm text-content-warning-on-secondary">{t('We couldn’t find your server automatically.')}</div>
-              ) : null}
-              {(discovered || discoveryError) ? (
-                <div className="mt-4 space-y-3">
-                  <label className="block space-y-1 text-sm"><span className="text-content-default-secondary">{t('Server URL')}</span><Input value={server} onChange={(event) => setServer(event.target.value)} dir="ltr" /><span className="text-2xs text-content-default-secondary">{t('Usually ends with /EWS/Exchange.asmx')}</span></label>
-                  <div>
-                    <div className="mb-1 text-sm text-content-default-secondary">{t('Sign-in method')}</div>
-                    <div className="grid gap-1.5">
-                      <MethodCard icon={<UserRound />} title={t('Windows sign-in (no password)')} active={method === 'negotiate'} onClick={() => setMethod('negotiate')} />
-                      <MethodCard icon={<LockKeyhole />} title={t('Username and password')} active={method === 'ntlm'} onClick={() => setMethod('ntlm')} />
+
+              {connectionMode === 'exchange' ? (
+                <div className="mt-4">
+                  <div className="space-y-1 text-sm">
+                    <span className="text-content-default-secondary">{t('Email address')}</span>
+                    <div className="flex gap-1.5">
+                      <Input
+                        value={email}
+                        onChange={(event) => setEmail(event.target.value)}
+                        placeholder="you@example.com"
+                        type="email"
+                        autoComplete="email"
+                        dir="ltr"
+                        autoFocus
+                      />
+                      <Button variant="primary" disabled={!email.trim() || discovering} onClick={discover}>
+                        {discovering ? <Loader2 className="size-4 animate-spin" /> : null} {t('Continue')}
+                      </Button>
                     </div>
                   </div>
-                  {method !== 'negotiate' ? (
-                    <div className="grid grid-cols-2 gap-2">
-                      <Input value={username} onChange={(event) => setUsername(event.target.value)} placeholder={t('Username')} dir="ltr" />
-                      <Input value={password} onChange={(event) => setPassword(event.target.value)} placeholder={t('Password')} type="password" dir="ltr" />
+                  {discovering ? <div className="mt-2 flex items-center gap-2 text-sm text-content-default-secondary"><Loader2 className="size-4 animate-spin" /> {t('Looking up your mail server…')}</div> : null}
+                  <div className="mt-3 flex gap-2 rounded-lg bg-surface-default-secondary px-2.5 py-2 text-xs leading-relaxed text-content-default-secondary">
+                    <LockKeyhole className="mt-0.5 size-4 shrink-0 text-content-brand-primary" />
+                    <span>{t('Your password is never entered here. The native app asks your operating system for it.')}</span>
+                  </div>
+                  <p className="mt-2 text-2xs text-content-default-secondary">{t('Connects directly over HTTPS. Uses your system proxy if one is configured.')}</p>
+                  {discoveryError ? (
+                    <div className="mt-3 rounded-lg bg-surface-warning-secondary px-2.5 py-2 text-sm text-content-warning-on-secondary">{t('We couldn’t find your server automatically.')}</div>
+                  ) : null}
+                  {(discovered || discoveryError) ? (
+                    <div className="mt-4 space-y-3">
+                      <label className="block space-y-1 text-sm"><span className="text-content-default-secondary">{t('Server URL')}</span><Input value={server} onChange={(event) => setServer(event.target.value)} autoComplete="url" dir="ltr" /><span className="text-2xs text-content-default-secondary">{t('Usually ends with /EWS/Exchange.asmx')}</span></label>
+                      <div>
+                        <div className="mb-1 text-sm text-content-default-secondary">{t('Sign-in method')}</div>
+                        <div className="rounded-xl border border-border-default-secondary p-3">
+                          <div className="flex items-center gap-2 text-sm font-medium"><LockKeyhole className="size-4 text-content-brand-primary" /> {t('NTLM')}</div>
+                          <p className="mt-1 text-xs leading-relaxed text-content-default-secondary">{t('Uses your username and the Exchange password stored by your OS keychain.')}</p>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="space-y-1 text-sm"><span className="text-content-default-secondary">{t('Username')}</span><Input value={username} onChange={(event) => setUsername(event.target.value)} placeholder="DOMAIN\\user" autoComplete="username" spellCheck={false} dir="ltr" /></label>
+                        <label className="space-y-1 text-sm"><span className="text-content-default-secondary">{t('Domain (optional)')}</span><Input value={domain} onChange={(event) => setDomain(event.target.value)} placeholder="DOMAIN" autoComplete="off" spellCheck={false} dir="ltr" /></label>
+                        <p className="col-span-2 text-2xs text-content-default-secondary">{t('Username accepts DOMAIN\\user or user@domain. Leave Domain blank when it is already included.')}</p>
+                      </div>
+                      {signInError ? <div role="alert" className="rounded-lg bg-surface-negative-secondary px-2.5 py-2 text-sm text-content-negative-on-secondary">{signInError}</div> : null}
+                      <button type="button" onClick={() => setCertificateOpen(true)} className="flex items-center gap-1 text-xs text-content-brand-primary"><ShieldCheck className="size-3.5" /> {t('Certificate')}</button>
                     </div>
                   ) : null}
-                  <button type="button" onClick={() => setCertificateOpen(true)} className="flex items-center gap-1 text-xs text-content-brand-primary"><ShieldCheck className="size-3.5" /> {t('Certificate')}</button>
                 </div>
-              ) : null}
-              <div className="mt-5 rounded-xl border border-border-default-secondary p-3">
-                <div className="flex items-center gap-2 text-sm font-medium"><Wifi className="size-4 text-content-brand-primary" /> {t('Local demo server')} <Badge tone="ai">{t('Dev')}</Badge></div>
-                <p className="mt-1 text-xs text-content-default-secondary">{t('Connect to a local Exchange mock for a native smoke test.')}</p>
-                <Button variant="secondary" size="sm" className="mt-2" onClick={() => setMockOpen(true)}>{t('Connect demo')}</Button>
-              </div>
+              ) : (
+                <div className="mt-5 rounded-xl border border-border-default-secondary p-3">
+                  <div className="flex items-center gap-2 text-sm font-medium"><Wifi className="size-4 text-content-brand-primary" /> {t('Local demo server')} <Badge tone="ai">{t('Dev')}</Badge></div>
+                  <p className="mt-1 text-xs text-content-default-secondary">{t('Connect to a local Exchange mock for a native smoke test.')}</p>
+                  <Button variant="secondary" size="sm" className="mt-2" onClick={() => setMockOpen(true)}>{t('Connect demo')}</Button>
+                </div>
+              )}
             </div>
           ) : null}
 
           {step === 3 ? (
-            <div className="pt-4">
-              <h1 className="text-xl font-medium">{t('Getting your folders…')}</h1>
-              <p className="mt-1 text-sm text-content-default-secondary">{t('Getting recent mail… {done} of {total}', { done: number(syncProgress), total: number(1204) })}</p>
-              <Progress value={(syncProgress / 1204) * 100} className="mt-4" />
-              <div className="mt-4 space-y-1 text-sm text-content-default-secondary">
-                <div className="flex items-center gap-2"><Check className="size-4 text-content-positive-primary" /> {t('Getting your folders…')}</div>
-                <div className="flex items-center gap-2"><Loader2 className="size-4 animate-spin" /> {t('Getting recent mail… {done} of {total}', { done: number(syncProgress), total: number(1204) })}</div>
+            connectionMode === 'exchange' && productionSync ? (
+              <div className="pt-4">
+                <h1 className="text-xl font-medium">{productionSync.status === 'error' ? t('Connected, but sync failed') : t('Mailbox connected')}</h1>
+                <p className="mt-1 text-sm text-content-default-secondary">{productionSync.message}</p>
+                {productionSync.status === 'error' ? (
+                  <div className="mt-4 rounded-lg bg-surface-warning-secondary px-2.5 py-2 text-sm text-content-warning-on-secondary">
+                    {t('The account is connected, but Exchange did not finish synchronizing. Retry sync from Settings when the server is reachable.')}
+                  </div>
+                ) : (
+                  <div className="mt-4 flex items-center gap-2 text-sm text-content-positive-primary"><Check className="size-4" /> {t('Your mailbox is ready.')}</div>
+                )}
               </div>
-            </div>
+            ) : (
+              <div className="pt-4">
+                <h1 className="text-xl font-medium">{t('Getting your folders…')}</h1>
+                <p className="mt-1 text-sm text-content-default-secondary">{t('Getting recent mail… {done} of {total}', { done: number(syncProgress), total: number(1204) })}</p>
+                <Progress value={(syncProgress / 1204) * 100} className="mt-4" />
+                <div className="mt-4 space-y-1 text-sm text-content-default-secondary">
+                  <div className="flex items-center gap-2"><Check className="size-4 text-content-positive-primary" /> {t('Getting your folders…')}</div>
+                  <div className="flex items-center gap-2"><Loader2 className="size-4 animate-spin" /> {t('Getting recent mail… {done} of {total}', { done: number(syncProgress), total: number(1204) })}</div>
+                </div>
+              </div>
+            )
           ) : null}
 
           {step === 4 ? (
@@ -193,8 +306,14 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
               <h1 className="text-xl font-medium">{t('Choose how AI works')}</h1>
               <div className="mt-4 grid gap-2">
                 <AiCard icon={<HardDrive />} title={t('Local only')} description={t('Uses a model on this computer, such as Ollama or LM Studio. Nothing leaves your machine.')} active={aiMode === 'local'} onClick={() => setAiMode('local')} badge={t('Recommended for private mail')} />
-                <AiCard icon={<Cloud />} title={t('Cloud, with redaction')} description={t('Sends mail to the provider you choose, with addresses and numbers masked.')} active={aiMode === 'cloud-redacted'} onClick={() => setAiMode('cloud-redacted')} />
-                <AiCard icon={<Cloud />} title={t('Cloud')} description={t('Sends the mail the assistant reads to the provider you choose.')} active={aiMode === 'cloud'} onClick={() => setAiMode('cloud')} />
+                {mockMode ? (
+                  <>
+                    <AiCard icon={<Cloud />} title={t('Cloud, with redaction')} description={t('Sends mail to the provider you choose, with addresses and numbers masked.')} active={aiMode === 'cloud-redacted'} onClick={() => setAiMode('cloud-redacted')} />
+                    <AiCard icon={<Cloud />} title={t('Cloud')} description={t('Sends the mail the assistant reads to the provider you choose.')} active={aiMode === 'cloud'} onClick={() => setAiMode('cloud')} />
+                  </>
+                ) : (
+                  <p className="rounded-lg bg-surface-default-secondary px-2.5 py-2 text-xs leading-relaxed text-content-default-secondary">{t('Cloud models are not enabled in this build.')}</p>
+                )}
               </div>
               <Button variant="link" size="sm" className="mt-3" onClick={() => setAiMode(null)}>{t('Skip, set up AI later')}</Button>
             </div>
@@ -203,18 +322,24 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
           {step === 5 ? (
             <div>
               <h1 className="text-xl font-medium">{t('Connect a provider')}</h1>
-              <p className="mt-1 text-sm text-content-default-secondary">{t('Test connection must pass, or skip for now.')}</p>
-              <div className="mt-4 space-y-2">
-                {settings.providers.map((item) => (
-                  <button key={item.id} type="button" onClick={() => setProvider(item.id)} className={cn('flex w-full items-center gap-2 rounded-xl border px-3 py-2 text-start', provider === item.id ? 'border-border-brand-primary bg-surface-brand-secondary' : 'border-border-default-secondary hover:bg-surface-hover')}>
-                    {item.kind === 'local' ? <HardDrive className="size-4" /> : <Cloud className="size-4" />}
-                    <span className="flex-1 text-sm">{item.name}</span>
-                    <span className="text-xs text-content-default-secondary">{item.model}</span>
-                    {provider === item.id ? <Check className="size-4 text-content-brand-primary" /> : null}
-                  </button>
-                ))}
-              </div>
-              <Button variant="secondary" size="sm" className="mt-3" loading={testing} onClick={() => { setTesting(true); window.setTimeout(() => { setTesting(false); toast(t('Connected')); }, 800); }}>{t('Test connection')}</Button>
+              {mockMode ? (
+                <>
+                  <p className="mt-1 text-sm text-content-default-secondary">{t('Test connection must pass, or skip for now.')}</p>
+                  <div className="mt-4 space-y-2">
+                    {settings.providers.map((item) => (
+                      <button key={item.id} type="button" onClick={() => setProvider(item.id)} className={cn('flex w-full items-center gap-2 rounded-xl border px-3 py-2 text-start', provider === item.id ? 'border-border-brand-primary bg-surface-brand-secondary' : 'border-border-default-secondary hover:bg-surface-hover')}>
+                        {item.kind === 'local' ? <HardDrive className="size-4" /> : <Cloud className="size-4" />}
+                        <span className="flex-1 text-sm">{item.name}</span>
+                        <span className="text-xs text-content-default-secondary">{item.model}</span>
+                        {provider === item.id ? <Check className="size-4 text-content-brand-primary" /> : null}
+                      </button>
+                    ))}
+                  </div>
+                  <Button variant="secondary" size="sm" className="mt-3" loading={testing} onClick={() => { setTesting(true); window.setTimeout(() => { setTesting(false); toast(t('Connected')); }, 800); }}>{t('Test connection')}</Button>
+                </>
+              ) : (
+                <p className="mt-4 rounded-lg bg-surface-default-secondary px-2.5 py-2 text-xs leading-relaxed text-content-default-secondary">{t('Provider setup is not available in this build. Configure a local model from Settings when it is ready.')}</p>
+              )}
               <div className="mt-8 text-center">
                 <div className="mx-auto mb-2 flex size-16 items-center justify-center rounded-full bg-surface-ai-secondary text-content-ai-primary"><Sparkles className="size-8" /></div>
                 <h2 className="text-lg font-medium">{t('You’re all set.')}</h2>
@@ -232,8 +357,14 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
         <footer className="mt-6 flex shrink-0 items-center gap-2 border-t border-border-default-secondary pt-4">
           {step > 1 ? <Button variant="ghost" onClick={() => setStep((current) => (current - 1) as 1 | 2 | 3 | 4 | 5)}><ArrowLeft data-mirror-rtl className="size-4" /> {t('Back')}</Button> : null}
           <span className="ms-auto flex items-center gap-2">
-            {step === 3 ? <Button variant="ghost" onClick={() => setStep(4)}>{t('Continue while syncing')}</Button> : null}
-            {step === 2 ? <Button variant="primary" disabled={!server || (!discovered && !discoveryError)} onClick={() => setStep(3)}>{t('Continue')}</Button> : null}
+            {step === 3 ? (
+              connectionMode === 'exchange' && productionSync ? (
+                <Button variant="primary" onClick={() => setStep(4)}>{t('Continue')}</Button>
+              ) : (
+                <Button variant="ghost" onClick={() => setStep(4)}>{t('Continue while syncing')}</Button>
+              )
+            ) : null}
+            {step === 2 && connectionMode === 'exchange' && (discovered || discoveryError) ? <Button variant="primary" loading={signingIn} disabled={!canSignIn} onClick={() => void signIn()}>{t('Sign in')}</Button> : null}
             {step === 1 ? <Button variant="primary" onClick={() => setStep(2)}>{t('Continue')}</Button> : null}
             {step === 4 ? <Button variant="primary" onClick={() => setStep(5)}>{t('Continue')}</Button> : null}
             {step === 5 ? <Button variant="primary" onClick={complete}>{t('Start using Mail Agent')}</Button> : null}
@@ -272,16 +403,6 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
         </DialogContent>
       </Dialog>
     </div>
-  );
-}
-
-function MethodCard({ icon, title, active, onClick }: { icon: React.ReactNode; title: string; active: boolean; onClick: () => void }) {
-  return (
-    <button type="button" onClick={onClick} className={cn('flex items-center gap-2 rounded-xl border px-3 py-2 text-start text-sm', active ? 'border-border-brand-primary bg-surface-brand-secondary' : 'border-border-default-secondary hover:bg-surface-hover')}>
-      <span className="flex size-5 items-center justify-center text-content-brand-primary [&_svg]:size-4">{icon}</span>
-      <span className="flex-1">{title}</span>
-      <Checkbox checked={active} aria-hidden="true" />
-    </button>
   );
 }
 

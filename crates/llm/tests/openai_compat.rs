@@ -19,6 +19,18 @@ async fn serve(
     status: u16,
     chunks: Vec<(Duration, String)>,
 ) -> (std::net::SocketAddr, oneshot::Receiver<String>) {
+    serve_with_headers(status, Vec::new(), chunks).await
+}
+
+async fn serve_with_headers(
+    status: u16,
+    extra_headers: Vec<(&str, String)>,
+    chunks: Vec<(Duration, String)>,
+) -> (std::net::SocketAddr, oneshot::Receiver<String>) {
+    let extra_headers: Vec<(String, String)> = extra_headers
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = oneshot::channel();
@@ -57,9 +69,13 @@ async fn serve(
         let _ = tx.send(request);
 
         let reason = if status == 200 { "OK" } else { "Error" };
-        let header = format!(
-            "HTTP/1.1 {status} {reason}\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+        let mut header = format!(
+            "HTTP/1.1 {status} {reason}\r\ncontent-type: text/event-stream\r\nconnection: close\r\n"
         );
+        for (name, value) in extra_headers {
+            header.push_str(&format!("{name}: {value}\r\n"));
+        }
+        header.push_str("\r\n");
         socket.write_all(header.as_bytes()).await.unwrap();
         for (delay, chunk) in chunks {
             tokio::time::sleep(delay).await;
@@ -68,6 +84,18 @@ async fn serve(
         let _ = socket.shutdown().await;
     });
     (addr, rx)
+}
+
+async fn accept_without_response() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buffer = [0u8; 1024];
+        let _ = socket.read(&mut buffer).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    addr
 }
 
 fn sse(value: serde_json::Value) -> String {
@@ -215,6 +243,142 @@ async fn authentication_errors_are_typed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn redirects_are_not_followed() {
+    let (addr, _rx) = serve_with_headers(
+        302,
+        vec![(
+            "location",
+            "http://127.0.0.1:9/v1/chat/completions".to_string(),
+        )],
+        Vec::new(),
+    )
+    .await;
+    let model = model(addr);
+    let error = match model.stream(request(), CancellationToken::new()).await {
+        Ok(_) => panic!("a redirect must fail"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, agent_api::LlmErrorKind::Other);
+    assert_eq!(error.status, Some(302));
+    assert!(error.message.contains("redirect"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_error_bodies_are_not_surfaced() {
+    let secret = "PROMPT-DATA-THAT-MUST-NOT-ESCAPE";
+    let (addr, _rx) = serve(500, vec![(Duration::ZERO, secret.to_string())]).await;
+    let model = model(addr);
+    let error = match model.stream(request(), CancellationToken::new()).await {
+        Ok(_) => panic!("a 500 must fail"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, agent_api::LlmErrorKind::Provider);
+    assert_eq!(error.status, Some(500));
+    assert!(error.retryable);
+    assert!(!error.message.contains(secret));
+    assert!(!error.message.contains("PROMPT"));
+}
+
+#[test]
+fn endpoint_validation_rejects_unsafe_urls() {
+    for config in [
+        OpenAiCompatConfig::new("http://example.test/v1", "test-model"),
+        OpenAiCompatConfig::new("ftp://127.0.0.1/v1", "test-model"),
+        OpenAiCompatConfig::new("file:///tmp/model", "test-model"),
+        OpenAiCompatConfig::new("http://user:pass@127.0.0.1:1/v1", "test-model"),
+    ] {
+        assert!(
+            config.validate().is_err(),
+            "unsafe endpoint was accepted: {}",
+            config.base_url
+        );
+    }
+
+    assert!(
+        OpenAiCompatConfig::new("https://example.test/v1", "test-model")
+            .validate()
+            .is_ok()
+    );
+    assert!(
+        OpenAiCompatConfig::new("http://127.0.0.1:11434/v1", "test-model")
+            .validate()
+            .is_ok()
+    );
+}
+
+#[test]
+fn local_only_requires_a_loopback_endpoint() {
+    for base_url in [
+        "https://example.test/v1",
+        "http://192.0.2.10/v1",
+        "http://localhost.example.test/v1",
+        "http://localhost:11434/v1",
+        "http://127.0.0.1:11434/v1?api_key=secret",
+    ] {
+        assert!(
+            OpenAiCompatConfig::local(base_url, "test-model")
+                .validate()
+                .is_err(),
+            "a remote local-only endpoint was accepted: {base_url}"
+        );
+    }
+
+    for base_url in [
+        "http://127.0.0.1:11434/v1",
+        "http://127.42.0.9:8080/v1",
+        "http://[::1]:11434/v1",
+        "https://127.0.0.1/v1",
+    ] {
+        OpenAiCompatConfig::local(base_url, "test-model")
+            .validate()
+            .unwrap_or_else(|_| panic!("a loopback endpoint was rejected: {base_url}"));
+    }
+}
+
+#[test]
+fn debug_redacts_key_and_header_values() {
+    let config = OpenAiCompatConfig::new("https://example.test/v1", "test-model")
+        .api_key("secret-api-key")
+        .header("x-token", "secret-header-value");
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("secret-api-key"));
+    assert!(!debug.contains("secret-header-value"));
+    assert!(debug.contains("x-token"));
+    assert!(debug.contains("redacted"));
+
+    let config =
+        OpenAiCompatConfig::new("https://example.test/v1?api_key=secret-query", "test-model");
+    let debug = format!("{config:?}");
+    assert!(!debug.contains("secret-query"));
+}
+
+#[test]
+fn local_only_rejects_an_injected_client() {
+    let config = OpenAiCompatConfig::local("http://127.0.0.1:11434/v1", "test-model");
+    let error = OpenAiCompatModel::with_client(config, reqwest::Client::new())
+        .expect_err("an injected client cannot prove that proxies are disabled");
+    assert_eq!(error.kind, agent_api::LlmErrorKind::InvalidRequest);
+}
+
+#[test]
+fn model_debug_redacts_parsed_query() {
+    let config =
+        OpenAiCompatConfig::new("https://example.test/v1?api_key=secret-query", "test-model");
+    let model = OpenAiCompatModel::new(config).unwrap();
+    let debug = format!("{model:?}");
+    assert!(!debug.contains("secret-query"));
+    assert!(!debug.contains("api_key="));
+    assert!(!debug.contains('?'));
+}
+
+#[test]
+fn local_presets_are_local_only() {
+    assert!(OpenAiCompatConfig::ollama("qwen3").local_only);
+    assert!(OpenAiCompatConfig::lm_studio("local-model").local_only);
+    assert!(OpenAiCompatConfig::local("http://127.0.0.1:8000/v1", "m").local_only);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cancelling_drops_the_stream_promptly() {
     let (addr, _rx) = serve(
         200,
@@ -244,4 +408,24 @@ async fn cancelling_drops_the_stream_promptly() {
         event,
         Err(error) if error.kind == agent_api::LlmErrorKind::Cancelled
     )));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancellation_stops_waiting_for_headers() {
+    let addr = accept_without_response().await;
+    let model = model(addr);
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task = tokio::spawn(async move { model.stream(request(), task_cancel).await.map(|_| ()) });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    cancel.cancel();
+    let result = match tokio::time::timeout(Duration::from_secs(2), task).await {
+        Ok(joined) => joined.unwrap(),
+        Err(_) => panic!("cancel did not abort the header wait"),
+    };
+    assert!(matches!(
+        result,
+        Err(error) if error.kind == agent_api::LlmErrorKind::Cancelled
+    ));
 }

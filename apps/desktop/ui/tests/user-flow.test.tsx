@@ -117,4 +117,66 @@ describe('mail flow', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Connect demo' }));
     await waitFor(() => expect(screen.getAllByText('Getting your folders…').length).toBeGreaterThan(0));
   });
+
+  it('offers an explicit Exchange or local mock choice without a password field', async () => {
+    resetMockRuntime();
+    const user = userEvent.setup();
+    renderApp('#/onboarding');
+    await user.click(await screen.findByRole('button', { name: 'Continue' }));
+    expect(screen.getByText('Add your account')).toBeInTheDocument();
+
+    // Browser dev/tests start on the mock path; production is one deliberate click away.
+    expect(screen.getByRole('button', { name: 'Local mock' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Connect demo' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Production Exchange' }));
+    expect(screen.getByRole('button', { name: 'Production Exchange' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText(/password is never entered here/i)).toBeInTheDocument();
+    expect(screen.getByText(/Connects directly over HTTPS/i)).toBeInTheDocument();
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+  });
+
+  it('signs in to production Exchange without collecting a password in the webview', async () => {
+    resetMockRuntime();
+    const user = userEvent.setup();
+    renderApp('#/onboarding');
+    await user.click(await screen.findByRole('button', { name: 'Continue' }));
+    await user.click(screen.getByRole('button', { name: 'Production Exchange' }));
+
+    await user.type(screen.getByPlaceholderText('you@example.com'), 'owner@example.test');
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(
+      () => expect(screen.getByDisplayValue('https://mail.example.test/EWS/Exchange.asmx')).toBeInTheDocument(),
+      { timeout: 5000 },
+    );
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+    await waitFor(
+      () => expect(screen.getByText('Mailbox connected')).toBeInTheDocument(),
+      { timeout: 5000 },
+    );
+    expect(screen.getByText('Your mailbox is ready.')).toBeInTheDocument();
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+  });
+
+  it('shows a production sync failure honestly instead of fake progress', async () => {
+    resetMockRuntime();
+    const user = userEvent.setup();
+    renderApp('#/onboarding');
+    await user.click(await screen.findByRole('button', { name: 'Continue' }));
+    await user.click(screen.getByRole('button', { name: 'Production Exchange' }));
+
+    await user.type(screen.getByPlaceholderText('you@example.com'), 'sync-error@example.test');
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(
+      () => expect(screen.getByDisplayValue('https://mail.example.test/EWS/Exchange.asmx')).toBeInTheDocument(),
+      { timeout: 5000 },
+    );
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    expect(await screen.findByText('Connected, but sync failed', {}, { timeout: 5000 })).toBeInTheDocument();
+    expect(screen.getAllByText('Could not synchronize the mailbox').length).toBeGreaterThan(0);
+    expect(screen.queryByText(/Getting recent mail…/)).not.toBeInTheDocument();
+  });
 });

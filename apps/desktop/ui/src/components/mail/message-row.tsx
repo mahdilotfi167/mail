@@ -71,6 +71,25 @@ export function MessageRow({
 
   const time = useMemo(() => listTime(item.receivedAt), [item.receivedAt, listTime]);
 
+  const actions = (compactCell: boolean) => (
+    <div
+      data-row-actions
+      className={cn(
+        'flex shrink-0 items-center justify-end gap-0.5 overflow-hidden opacity-0',
+        'w-0 group-hover/row:w-auto group-hover/row:opacity-100 group-focus-within/row:w-auto group-focus-within/row:opacity-100',
+        // Same inset as the date on the first line: its text ends 12.3px from the right
+        // edge (pe-0.5 inside the pe-3 row padding) and sits 8px from the top, so the
+        // box gets the same 12.3px on the right and 8px at the bottom.
+        !compactCell && '-my-1 me-0.5 translate-y-[4px]',
+      )}
+    >
+      {onArchive ? <Tooltip content={t('Archive')}><IconButton label={t('Archive')} size="xs" onClick={(event) => { event.stopPropagation(); onArchive(); }}><Archive /></IconButton></Tooltip> : null}
+      {onDelete ? <Tooltip content={t('Delete')}><IconButton label={t('Delete')} size="xs" onClick={(event) => { event.stopPropagation(); onDelete(); }}><Trash2 /></IconButton></Tooltip> : null}
+      {onToggleRead ? <Tooltip content={unread ? t('Mark read') : t('Mark unread')}><IconButton label={unread ? t('Mark read') : t('Mark unread')} size="xs" onClick={(event) => { event.stopPropagation(); onToggleRead(); }}>{unread ? <MailOpen /> : <Mail />}</IconButton></Tooltip> : null}
+      {onFlag ? <Tooltip content={t('Flag')}><IconButton label={t('Flag')} size="xs" onClick={(event) => { event.stopPropagation(); onFlag(); }}><Flag className={cn(item.flagged && 'fill-content-negative-primary text-content-negative-primary')} /></IconButton></Tooltip> : null}
+    </div>
+  );
+
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
@@ -123,7 +142,10 @@ export function MessageRow({
                 <span className={cn(unread ? 'font-bold' : 'font-normal')} dir={detectDirection(item.subject)}>{bdi(item.subject)}</span>
                 <span className="text-content-default-secondary" dir={detectDirection(item.preview)}> — {bdi(item.preview)}</span>
               </div>
-              <RowIcons item={item} time={time} compact />
+              <div className="flex items-center justify-end">
+                <RowIcons item={item} time={time} compact className="group-hover/row:hidden group-focus-within/row:hidden" />
+                {actions(true)}
+              </div>
             </div>
           ) : (
             <div className="flex h-full items-start gap-2 py-2 ps-3 pe-3">
@@ -147,26 +169,23 @@ export function MessageRow({
                 <div className={cn('truncate text-sm', unread ? 'font-bold' : 'font-normal')} dir={detectDirection(item.subject)}>
                   {bdi(item.subject)}
                 </div>
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="min-w-0 flex-1 truncate text-xs text-content-default-secondary" dir={detectDirection(item.preview)}>{bdi(item.preview)}</span>
-                  {visibleCategories.map((color) => (
-                    <span key={color} className="inline-flex h-4 shrink-0 items-center gap-1 rounded-full px-1.5 text-2xs font-medium" style={{ background: `var(--cat-${color}-tint)`, color: `var(--cat-${color}-text)` }}>
-                      <span className="size-1 rounded-full" style={{ background: `var(--cat-${color}-solid)` }} aria-hidden="true" />
-                      {t(categoryNames[color] ?? 'Category')}
-                    </span>
-                  ))}
-                  {extra > 0 ? <span className="shrink-0 text-2xs text-content-default-secondary">+{extra}</span> : null}
-                  {item.aiTriage ? <Badge tone="ai" icon={<Sparkles className="size-2.5" />} className="h-4 px-1 text-2xs">{t(triageLabels[item.aiTriage])}</Badge> : null}
+                <div className="flex h-4 min-w-0 items-center gap-1.5">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    <span className="min-w-0 flex-1 truncate text-xs text-content-default-secondary" dir={detectDirection(item.preview)}>{bdi(item.preview)}</span>
+                    {visibleCategories.map((color) => (
+                      <span key={color} className="inline-flex h-4 shrink-0 items-center gap-1 rounded-full px-1.5 text-2xs font-medium" style={{ background: `var(--cat-${color}-tint)`, color: `var(--cat-${color}-text)` }}>
+                        <span className="size-1 rounded-full" style={{ background: `var(--cat-${color}-solid)` }} aria-hidden="true" />
+                        {t(categoryNames[color] ?? 'Category')}
+                      </span>
+                    ))}
+                    {extra > 0 ? <span className="shrink-0 text-2xs text-content-default-secondary">+{extra}</span> : null}
+                    {item.aiTriage ? <Badge tone="ai" icon={<Sparkles className="size-2.5" />} className="h-4 px-1 text-2xs">{t(triageLabels[item.aiTriage])}</Badge> : null}
+                  </div>
+                  {actions(false)}
                 </div>
               </div>
             </div>
           )}
-          <div className={cn('absolute inset-y-0 end-2 flex items-center gap-0.5 bg-gradient-to-s from-surface-default-primary via-surface-default-primary to-transparent ps-4 opacity-0 transition-opacity group-hover/row:opacity-100', selected && 'from-surface-selected via-surface-selected', compact && 'end-10')}>
-            {onArchive ? <Tooltip content={t('Archive')}><IconButton label={t('Archive')} size="sm" onClick={(event) => { event.stopPropagation(); onArchive(); }}><Archive /></IconButton></Tooltip> : null}
-            {onDelete ? <Tooltip content={t('Delete')}><IconButton label={t('Delete')} size="sm" onClick={(event) => { event.stopPropagation(); onDelete(); }}><Trash2 /></IconButton></Tooltip> : null}
-            {onToggleRead ? <Tooltip content={unread ? t('Mark read') : t('Mark unread')}><IconButton label={unread ? t('Mark read') : t('Mark unread')} size="sm" onClick={(event) => { event.stopPropagation(); onToggleRead(); }}>{unread ? <MailOpen /> : <Mail />}</IconButton></Tooltip> : null}
-            {onFlag ? <Tooltip content={t('Flag')}><IconButton label={t('Flag')} size="sm" onClick={(event) => { event.stopPropagation(); onFlag(); }}><Flag className={cn(item.flagged && 'fill-content-negative-primary text-content-negative-primary')} /></IconButton></Tooltip> : null}
-          </div>
         </div>
       </ContextMenuTrigger>
       <ContextMenuContent>
@@ -213,9 +232,9 @@ function SelectCell({ unread, selected, onSelect }: { unread: boolean; selected:
   );
 }
 
-function RowIcons({ item, time, compact }: { item: ConversationSummary; time: string; compact?: boolean }) {
+function RowIcons({ item, time, compact, className }: { item: ConversationSummary; time: string; compact?: boolean; className?: string }) {
   return (
-    <span className="flex shrink-0 items-center gap-1.5">
+    <span className={cn('flex shrink-0 items-center gap-1.5', className)}>
       {item.hasAttachments ? <Paperclip className="size-3.5 text-content-default-secondary" /> : null}
       {item.flagged ? <Flag className="size-3.5 fill-content-negative-primary text-content-negative-primary" /> : null}
       {item.aiTriage ? <Sparkles className="size-3.5 text-content-ai-primary" /> : null}

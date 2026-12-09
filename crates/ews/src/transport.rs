@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, WWW_AUTHENTICATE};
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, WWW_AUTHENTICATE};
 use reqwest::{Certificate, Proxy, StatusCode, Url};
 
 use crate::auth::{Auth, Handshake};
@@ -289,6 +289,11 @@ impl Transport {
             .header(CONTENT_TYPE, "text/xml; charset=utf-8")
             .header("SOAPAction", operation.soap_action())
             .body(body.to_owned());
+        // IIS can reject the empty NTLM negotiation POST unless it is framed
+        // explicitly, even though no SOAP operation is being submitted yet.
+        if body.is_empty() {
+            request = request.header(CONTENT_LENGTH, "0");
+        }
         if let Some(value) = authorization {
             request = request.header(AUTHORIZATION, value);
         }

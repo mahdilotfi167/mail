@@ -51,6 +51,32 @@ The approval window is a separate Vite entry (`approval.html`) and capability
 window label. The main window can open or focus the approval window but cannot
 decide an approval.
 
+### Production Exchange (preview)
+
+Choose **Production Exchange** and supply the mailbox address, its HTTPS EWS
+URL, and the NTLM username. The app reads the password from your OS keychain;
+it never asks for it in the webview or reads a repository `.env`. See the
+[manual keychain setup](../../docs/d4-exchange-signin-contract.md#credential-source)
+for the label and account ID. The endpoint suggestion is not Autodiscover.
+
+### Local assistant (optional)
+
+Production Exchange accounts do not use an AI provider by default. To try a
+local OpenAI-compatible server, start the native app with, for example:
+
+```bash
+MAIL_AGENT_LOCAL_MODEL='your-installed-model-id' \
+MAIL_AGENT_LOCAL_MODEL_URL='http://127.0.0.1:11434/v1' \
+mail-agent-desktop
+```
+
+Use the model ID shown by your local server, and a model that supports tool
+calls for mailbox tools. The URL must use a loopback IP literal. The desktop
+does not follow model redirects, use a proxy for this connection, or provide
+cloud-provider setup. Enable this only for a trusted local server and model;
+the app cannot control what that separate process does with requests. Mock
+Exchange continues to use the deterministic assistant fixture.
+
 ### Native smoke prerequisites
 
 The runtime uses the OS trust store and keyring. On Linux, native smoke needs a

@@ -241,7 +241,7 @@ impl Store {
         let sql = format!(
             "SELECT {ITEM_COLUMNS} FROM items i \
              WHERE i.folder_id = ?1 AND i.is_deleted = 0 \
-             ORDER BY i.received_at DESC, i.id ASC LIMIT ?2 OFFSET ?3"
+             ORDER BY COALESCE(i.received_at, i.sent_at) DESC, i.id ASC LIMIT ?2 OFFSET ?3"
         );
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(params![folder_id, limit as i64, offset as i64], |row| {
@@ -259,7 +259,7 @@ impl Store {
         let limit = normalise_limit(limit);
         let sql = format!(
             "SELECT {ITEM_COLUMNS} FROM items i WHERE i.is_deleted = 0 \
-             ORDER BY i.received_at DESC, i.id ASC LIMIT ?1"
+             ORDER BY COALESCE(i.received_at, i.sent_at) DESC, i.id ASC LIMIT ?1"
         );
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(params![limit as i64], |row| row_to_item(row, 0))?;
@@ -428,6 +428,17 @@ impl Store {
             clauses.push("i.received_at <= ?".to_string());
         }
 
+        if query.group_by_conversation && expression.is_none() {
+            clauses.push(
+                "(TRIM(COALESCE(i.conversation_id, '')) = '' OR i.id = (\
+                    SELECT g.id FROM items g \
+                    WHERE g.conversation_id = i.conversation_id \
+                    AND g.folder_id = i.folder_id AND g.is_deleted = 0 \
+                    ORDER BY COALESCE(g.received_at, g.sent_at) DESC, g.id ASC LIMIT 1))"
+                    .to_string(),
+            );
+        }
+
         let from_sql = if expression.is_some() {
             "FROM item_fts JOIN items i ON i.rowid = item_fts.rowid"
         } else {
@@ -447,9 +458,9 @@ impl Store {
             "NULL"
         };
         let order_sql = if expression.is_some() {
-            "rank ASC, i.received_at DESC, i.id ASC"
+            "rank ASC, COALESCE(i.received_at, i.sent_at) DESC, i.id ASC"
         } else {
-            "i.received_at DESC, i.id ASC"
+            "COALESCE(i.received_at, i.sent_at) DESC, i.id ASC"
         };
         let select_sql = format!(
             "SELECT {ITEM_COLUMNS}, {rank_sql} AS rank {from_sql} \

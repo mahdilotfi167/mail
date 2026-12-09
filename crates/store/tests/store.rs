@@ -807,3 +807,143 @@ fn store_is_send_and_sync() {
     let _ = StoreKey::from_bytes(vec![1, 2, 3]);
     assert!(now_millis() > 0);
 }
+
+#[test]
+fn v2_migration_is_recorded_and_keeps_synced_items() {
+    use mail_agent_store::{SyncBatch, SyncScope};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("mail.db");
+    let scope = SyncScope::folder("inbox");
+
+    {
+        let store = Store::open(&path, &key()).expect("open store");
+        assert!(store.schema_version().unwrap() >= 2);
+        store
+            .upsert_item(&item("i1", "inbox", "kept", 1))
+            .expect("insert");
+        store
+            .apply_sync_batch(&SyncBatch {
+                scope: scope.clone(),
+                expected_state: None,
+                next_state: "state-1".to_owned(),
+                changes: Vec::new(),
+            })
+            .expect("cursor");
+    }
+
+    // Reopening runs no migration again, so the cursor written above survives,
+    // and the synced item is untouched.
+    let store = Store::open(&path, &key()).expect("reopen store");
+    assert!(store.get_sync_cursor(&scope).unwrap().is_some());
+    assert_eq!(store.get_item("i1").unwrap().unwrap().subject, "kept");
+}
+
+#[test]
+fn grouped_listing_returns_one_row_per_conversation_with_newest_item() {
+    let (_directory, store) = temp_store();
+
+    let mut older = item("m1", "inbox", "Re: plan", 100);
+    older.conversation_id = Some("thread-a".to_string());
+    let mut newest = item("m2", "inbox", "Re: plan", 300);
+    newest.conversation_id = Some("thread-a".to_string());
+    let mut middle = item("m3", "inbox", "Re: plan", 200);
+    middle.conversation_id = Some("thread-a".to_string());
+    let mut other = item("m4", "inbox", "Other", 250);
+    other.conversation_id = Some("thread-b".to_string());
+    let loose = item("m5", "inbox", "No thread", 50);
+    let mut blank = item("m6", "inbox", "Blank thread", 40);
+    blank.conversation_id = Some("  ".to_string());
+    // The same thread in another folder is a separate row there.
+    let mut sent = item("m7", "sent", "Re: plan", 400);
+    sent.conversation_id = Some("thread-a".to_string());
+
+    store
+        .upsert_items(&[older, newest, middle, other, loose, blank, sent])
+        .expect("items");
+
+    let flat = store
+        .search(&SearchQuery {
+            folder_id: Some("inbox".to_string()),
+            ..SearchQuery::default()
+        })
+        .unwrap();
+    assert_eq!(
+        flat.total, 6,
+        "ungrouped listing still returns every message"
+    );
+
+    let grouped = store
+        .search(&SearchQuery {
+            folder_id: Some("inbox".to_string()),
+            group_by_conversation: true,
+            ..SearchQuery::default()
+        })
+        .unwrap();
+    let ids: Vec<_> = grouped
+        .hits
+        .iter()
+        .map(|hit| hit.item.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["m2", "m4", "m5", "m6"]);
+    assert_eq!(grouped.total, 4, "total counts conversations, not messages");
+
+    let page = store
+        .search(&SearchQuery {
+            folder_id: Some("inbox".to_string()),
+            group_by_conversation: true,
+            limit: 2,
+            offset: 2,
+            ..SearchQuery::default()
+        })
+        .unwrap();
+    let ids: Vec<_> = page.hits.iter().map(|hit| hit.item.id.as_str()).collect();
+    assert_eq!(ids, vec!["m5", "m6"], "paging works over conversations");
+}
+
+#[test]
+fn listing_orders_by_sent_time_when_received_time_is_missing() {
+    let (_directory, store) = temp_store();
+
+    // Rows synced before DateTimeReceived was requested only carry a sent time.
+    let mut sent_only_new = item("a", "inbox", "sent only, newest", 0);
+    sent_only_new.received_at = None;
+    sent_only_new.sent_at = Some(3_000);
+    let mut sent_only_old = item("b", "inbox", "sent only, oldest", 0);
+    sent_only_old.received_at = None;
+    sent_only_old.sent_at = Some(1_000);
+    let received = item("c", "inbox", "received", 2_000);
+
+    store
+        .upsert_items(&[sent_only_old, received, sent_only_new])
+        .expect("items");
+
+    let ids = |query: SearchQuery| {
+        store
+            .search(&query)
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|hit| hit.item.id)
+            .collect::<Vec<_>>()
+    };
+    let listing = SearchQuery {
+        folder_id: Some("inbox".to_string()),
+        ..SearchQuery::default()
+    };
+    assert_eq!(ids(listing.clone()), vec!["a", "c", "b"]);
+    assert_eq!(
+        ids(SearchQuery {
+            group_by_conversation: true,
+            ..listing
+        }),
+        vec!["a", "c", "b"]
+    );
+    let folder: Vec<_> = store
+        .list_items_in_folder("inbox", 10, 0)
+        .unwrap()
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(folder, vec!["a", "c", "b"]);
+}

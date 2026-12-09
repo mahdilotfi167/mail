@@ -169,21 +169,21 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
     if (!summary) return;
     void actions.markRead.mutateAsync({ accountId: activeAccountId, ids: [summary.id], read });
     toast(read ? t('Mark read') : t('Mark unread'));
-    if (!read) navigate(`/mail/${folderId}`);
+    if (!read) navigate(`/mail/${encodeURIComponent(folderId)}`);
   };
 
   const archive = () => {
     if (!summary) return;
     void actions.archive.mutateAsync({ accountId: activeAccountId, ids: [summary.id] });
     toast(t('Archived'), { actionLabel: t('Undo') });
-    navigate(`/mail/${folderId}`);
+    navigate(`/mail/${encodeURIComponent(folderId)}`);
   };
 
   const remove = () => {
     if (!summary) return;
     void actions.remove.mutateAsync({ accountId: activeAccountId, ids: [summary.id] });
     toast(t('Deleted'), { actionLabel: t('Undo') });
-    navigate(`/mail/${folderId}`);
+    navigate(`/mail/${encodeURIComponent(folderId)}`);
   };
 
   const flag = () => {

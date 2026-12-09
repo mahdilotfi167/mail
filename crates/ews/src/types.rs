@@ -191,7 +191,13 @@ impl Default for ItemShape {
             base_shape: BaseShape::Default,
             body_type: BodyType::Text,
             include_mime_content: false,
-            additional_properties: Vec::new(),
+            // Exchange omits these from the default shape. Without ConversationId
+            // every message is its own conversation and threads cannot open;
+            // without DateTimeReceived the inbox has no received time to sort by.
+            additional_properties: vec![
+                "item:ConversationId".to_owned(),
+                "item:DateTimeReceived".to_owned(),
+            ],
         }
     }
 }

@@ -9,6 +9,7 @@ use serde_json::Value;
 #[cfg(feature = "app-runtime")]
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct RuntimeState {
     #[cfg(feature = "app-runtime")]
     runtime: Option<Arc<mail_agent_app_runtime::Runtime>>,
@@ -27,6 +28,18 @@ impl RuntimeState {
     pub fn open(_data_dir: std::path::PathBuf) -> Result<Self, String> {
         Ok(Self {})
     }
+
+    /// Reconnect the last saved production account. Errors are not fatal: the
+    /// app then starts on onboarding, as it does for a first launch.
+    #[cfg(feature = "app-runtime")]
+    pub async fn restore_session(&self) {
+        if let Some(runtime) = self.runtime.as_ref() {
+            let _ = runtime.restore_session().await;
+        }
+    }
+
+    #[cfg(not(feature = "app-runtime"))]
+    pub async fn restore_session(&self) {}
 
     #[cfg(feature = "app-runtime")]
     pub async fn dispatch(&self, request: Value) -> Result<Value, String> {

@@ -17,7 +17,9 @@ invoke('mail_command', { request }) => Promise<JsonValue>
 - Failure rejects with a readable string (Tauri `Err(String)`); the UI shows it
   as an inline error. No stack traces, credentials or raw EWS/XML cross the IPC.
 - The UI never sends credentials. Tokens, provider keys and the mailbox session
-  stay native.
+  stay native. In particular, `connect_exchange` carries only non-secret account
+  metadata; the native runtime obtains passwords through the OS keychain and
+  never returns them to the webview.
 - Streaming (agent tokens, sync progress) is not part of this first contract.
   Until Channels are wired, `agent_send` returns a complete thread snapshot and
   the UI animates it locally. Channel/event additions must be additive.
@@ -169,14 +171,30 @@ Each response is `{ ...fields }`; the UI ignores unknown fields.
 | `save_draft` | `draft:{accountId, id?, to, cc, bcc, subject, body, attachments, replyTo?}` | `{draftId, savedAt}` |
 | `send_message` | `draft` | `{messageId, undoToken, undoSeconds}` |
 | `sync_action` | `action:'now'|'pause'|'resume'` | `{sync: SyncState}` |
-| `discover_account` | `email` | `{ok:boolean, server?, signInMethod?, error?}` |
+| `discover_account` | `email` | `{ok:boolean, server?, endpoint?, signInMethod?, username?, mailbox?, domain?, suggested?, autodiscover?, note?, error?}` |
 | `connect_mock` | `endpoint` | `{status:'ok', inboxId, encrypted, serverVersion}` — demo path for a local Exchange mock (default `http://127.0.0.1:8080/EWS/Exchange.asmx`, mock server `--none`) |
-| `sign_in` | `email, server, method, username?, password?` | `{account: Account, sync: SyncState}` |
+| `connect_exchange` | `endpoint, username, domain?, mailbox?` — non-secret fields only; no password | `{status:'ok', accountId, inboxId, encrypted, serverVersion, account: Account, sync: SyncState}` |
 | `onboarding_complete` | `aiMode?, provider?` | `{onboarding:{complete:true}}` |
 | `simulate` (mock/dev only) | `state` | `{sync?, banners?}` |
 
 `Automation` (list contract): `{id, name, trigger, actions: string[], policy, lastRunAt,
 lastStatus:'ok'|'error'|'never', enabled}`.
+
+### Account setup and credentials
+
+- The production path is `discover_account` (alias `discover_exchange`) →
+  `connect_exchange`. It carries only the mailbox address, EWS endpoint and
+  optional non-secret username/domain. `password` is deliberately absent from
+  the contract.
+- The native runtime loads the NTLM password from the OS keychain itself and
+  resolves `connect_exchange` with `Account` and `SyncState`. A sync failure is
+  returned as `sync.status:'error'` without rejecting the connection; the UI
+  shows that message instead of a simulated progress count. Errors never
+  include raw XML, stack traces or credential material.
+- Production connects over HTTPS directly and uses the OS/system proxy (and
+  PAC) when configured. No per-account proxy field is part of D4.
+- The local demo path is still `connect_mock` with a loopback endpoint; it is
+  chosen explicitly in onboarding and is unchanged.
 
 ## Behaviour the UI assumes
 

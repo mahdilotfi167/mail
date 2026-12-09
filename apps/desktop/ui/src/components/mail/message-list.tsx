@@ -35,23 +35,14 @@ import { Skeleton } from '@/components/ui/misc';
 import { Tooltip } from '@/components/ui/tooltip';
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { EmptyState } from '@/components/states/empty-state';
-import { MessageRow } from './message-row';
+import { MessageRow as MessageRowView } from './message-row';
+import { buildRows, type MessageRow } from '@/lib/message-groups';
+import { usePullToRefresh } from '@/lib/use-pull-to-refresh';
+import { PullIndicator } from './pull-indicator';
 import { useQueryClient } from '@tanstack/react-query';
 
 type FilterState = ConversationFilter;
-type Row = { type: 'group'; key: string; label: string } | { type: 'item'; item: ConversationSummary };
-
-function dateGroup(value: string, t: (key: string) => string, now = new Date()): { key: string; label: string } {
-  const date = new Date(value);
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const diff = Math.floor((start.getTime() - new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()) / 86_400_000);
-  if (diff <= 0) return { key: 'today', label: t('Today') };
-  if (diff === 1) return { key: 'yesterday', label: t('Yesterday') };
-  if (diff < 7) return { key: 'week', label: t('Earlier this week') };
-  if (diff < 14) return { key: 'last-week', label: t('Last week') };
-  if (date.getMonth() === now.getMonth() && date.getFullYear() === now.getFullYear()) return { key: 'month', label: t('Earlier this month') };
-  return { key: `${date.getFullYear()}-${date.getMonth()}`, label: new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' }).format(date) };
-}
+type Row = MessageRow;
 
 export function MessageList({ folderId, width }: { folderId: string; width: number | 'fill' }) {
   const { t, number } = useI18n();
@@ -104,21 +95,24 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
   const loading = isSearch ? searchQuery.isLoading : listQuery.isLoading;
   const delayedLoading = useDelayed(loading, 150);
 
+  const refreshMailbox = async () => {
+    try {
+      await mailCommand('sync_action', { action: 'now' });
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['conversations'] }),
+        client.invalidateQueries({ queryKey: ['bootstrap'] }),
+      ]);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('Something went wrong.'), { tone: 'negative' });
+    }
+  };
+  const pullToRefresh = usePullToRefresh(parentRef, refreshMailbox, { enabled: !isSearch });
+
   const rows = useMemo(() => {
     if (sort !== 'date-desc' || !settings.conversationView) {
       return items.map((item) => ({ type: 'item', item }) as Row);
     }
-    const result: Row[] = [];
-    let last: string | null = null;
-    for (const item of items) {
-      const group = dateGroup(item.receivedAt, t);
-      if (group.key !== last) {
-        result.push({ type: 'group', key: group.key, label: group.label });
-        last = group.key;
-      }
-      result.push({ type: 'item', item });
-    }
-    return result;
+    return buildRows(items, t);
   }, [items, sort, settings.conversationView, t]);
 
   const virtualizer = useVirtualizer({
@@ -174,7 +168,7 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
   };
 
   const openItem = (item: ConversationSummary) => {
-    navigate(`/mail/${folderId}/${item.id}`);
+    navigate(`/mail/${encodeURIComponent(folderId)}/${encodeURIComponent(item.id)}`);
     if (settings.markRead === 'immediate') {
       void actions.markRead.mutateAsync({ accountId: item.accountId, ids: [item.id], read: true });
     }
@@ -183,13 +177,13 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
   const renderRow = (row: Row) => {
     if (row.type === 'group') {
       return (
-        <div className="sticky top-0 z-[1] flex h-7 items-center bg-surface-default-primary/95 px-3 text-xs font-medium text-content-default-secondary backdrop-blur-sm">
+        <div className="sticky top-0 z-[1] flex h-7 items-center bg-surface-default-primary px-3 text-xs font-medium text-content-default-secondary">
           {row.label}
         </div>
       );
     }
     return (
-      <MessageRow
+      <MessageRowView
         item={row.item}
         selected={selectedIds.has(row.item.id)}
         compact={settings.density === 'compact'}
@@ -199,7 +193,7 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
         onSelect={(mode) => toggleSelected(row.item.id, mode, allLoadedIds)}
         onArchive={() => void applyAction(t('Archived'), () => actions.archive.mutateAsync({ accountId: activeAccountId, ids: [row.item.id] }))}
         onDelete={() => void applyAction(t('Deleted'), () => actions.remove.mutateAsync({ accountId: activeAccountId, ids: [row.item.id] }))}
-        onToggleRead={() => void applyAction(row.item.unreadCount > 0 ? t('Mark read') : t('Mark unread'), () => actions.markRead.mutateAsync({ accountId: activeAccountId, ids: [row.item.id], read: row.item.unreadCount === 0 }))}
+        onToggleRead={() => void applyAction(row.item.unreadCount > 0 ? t('Mark read') : t('Mark unread'), () => actions.markRead.mutateAsync({ accountId: activeAccountId, ids: [row.item.id], read: row.item.unreadCount > 0 }))}
         onFlag={() => void applyAction(t('Flag'), () => actions.toggleFlag.mutateAsync({ accountId: activeAccountId, ids: [row.item.id] }))}
         onCategorize={() => void applyAction(t('Categorized'), () => actions.categorize.mutateAsync({ accountId: activeAccountId, ids: [row.item.id], add: ['blue'] }))}
         onAskAi={() => { setAgentOpen(true); }}
@@ -371,6 +365,10 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
           void listQuery.fetchNextPage();
         }
       }}>
+        <PullIndicator
+          state={pullToRefresh}
+          label={pullToRefresh.refreshing ? t('Syncing…') : pullToRefresh.armed ? t('Release to refresh') : t('Pull to refresh')}
+        />
         {delayedLoading ? (
           <div>
             {Array.from({ length: 8 }).map((_, index) => (

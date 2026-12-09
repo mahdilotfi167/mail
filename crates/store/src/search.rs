@@ -26,6 +26,11 @@ pub struct SearchQuery {
     /// Inclusive upper bound on `received_at`, UNIX milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub received_before: Option<i64>,
+    /// Return one row per conversation within each folder: the newest item of
+    /// the thread. Items without a conversation id are their own thread. Only
+    /// applies to listings without `text`; `total` then counts conversations.
+    #[serde(default)]
+    pub group_by_conversation: bool,
     #[serde(default = "default_limit")]
     pub limit: u32,
     #[serde(default)]
@@ -45,6 +50,7 @@ impl Default for SearchQuery {
             has_attachments: None,
             received_after: None,
             received_before: None,
+            group_by_conversation: false,
             limit: DEFAULT_SEARCH_LIMIT,
             offset: 0,
         }

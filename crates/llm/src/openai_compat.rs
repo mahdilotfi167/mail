@@ -15,37 +15,84 @@ use futures::{StreamExt, stream::BoxStream};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::OpenAiCompatConfig;
+use crate::config::{OpenAiCompatConfig, redacted_url};
 
 /// The OpenAI-compatible model.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OpenAiCompatModel {
     client: reqwest::Client,
+    endpoint: reqwest::Url,
     config: OpenAiCompatConfig,
     info: ModelInfo,
 }
 
+impl std::fmt::Debug for OpenAiCompatModel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenAiCompatModel")
+            .field("config", &self.config)
+            // The parsed URL can carry a gateway key in its query.
+            .field("endpoint", &redacted_url(self.endpoint.as_str()))
+            .field("info", &self.info)
+            .finish_non_exhaustive()
+    }
+}
+
 impl OpenAiCompatModel {
+    /// Build a client from `config`.
+    ///
+    /// Redirects are never followed. In local-only mode the client also
+    /// bypasses every proxy, so an on-device model cannot leak prompts through
+    /// a system proxy.
     pub fn new(config: OpenAiCompatConfig) -> Result<Self, LlmError> {
-        let client = reqwest::Client::builder()
-            .build()
-            .map_err(|error| LlmError::new(LlmErrorKind::Network, error.to_string()))?;
-        Self::with_client(config, client)
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(config.connect_timeout)
+            .read_timeout(config.read_timeout);
+        if config.local_only {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().map_err(|_| {
+            LlmError::new(
+                LlmErrorKind::Network,
+                "could not build the provider HTTP client",
+            )
+        })?;
+        Self::build(config, client)
     }
 
+    /// Inject a preconfigured HTTP client for a non-local provider.
+    ///
+    /// The caller owns the transport policy. The supplied client must not
+    /// follow redirects; the adapter rejects redirect responses but cannot
+    /// undo a redirect that a custom client already followed. Local-only
+    /// configs are rejected here because the adapter cannot prove that an
+    /// injected client bypasses proxies; use [`OpenAiCompatModel::new`].
     pub fn with_client(
         config: OpenAiCompatConfig,
         client: reqwest::Client,
     ) -> Result<Self, LlmError> {
+        if config.local_only {
+            return Err(LlmError::new(
+                LlmErrorKind::InvalidRequest,
+                "local-only mode requires the adapter-built HTTP client",
+            ));
+        }
+        Self::build(config, client)
+    }
+
+    fn build(config: OpenAiCompatConfig, client: reqwest::Client) -> Result<Self, LlmError> {
         if config.model.trim().is_empty() {
             return Err(LlmError::new(
                 LlmErrorKind::InvalidRequest,
                 "a model id is required",
             ));
         }
+        let endpoint = config.validated_endpoint()?;
         let info = config.model_info();
         Ok(Self {
             client,
+            endpoint,
             config,
             info,
         })
@@ -59,7 +106,7 @@ impl OpenAiCompatModel {
         let body = build_body(&self.config, &request);
         let mut builder = self
             .client
-            .post(self.config.chat_endpoint())
+            .post(self.endpoint.clone())
             .header("content-type", "application/json")
             .json(&body);
         if let Some(key) = &self.config.api_key
@@ -71,16 +118,17 @@ impl OpenAiCompatModel {
             builder = builder.header(name, value);
         }
         let response = builder.send().await.map_err(map_reqwest_error)?;
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let text = response
-                .text()
-                .await
-                .unwrap_or_default()
-                .chars()
-                .take(2_000)
-                .collect::<String>();
-            return Err(map_status(status, &text));
+        let status = response.status();
+        if status.is_redirection() {
+            return Err(
+                LlmError::new(LlmErrorKind::Other, "provider redirects are not followed")
+                    .status(status.as_u16()),
+            );
+        }
+        if !status.is_success() {
+            // Never read or surface the provider body: it can contain the
+            // prompt, the completion, account data or the request id.
+            return Err(map_status(status.as_u16()));
         }
         Ok(response)
     }
@@ -97,7 +145,22 @@ impl ChatModel for OpenAiCompatModel {
         request: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, Result<ModelEvent, LlmError>>, LlmError> {
-        let response = self.send(request).await?;
+        if cancel.is_cancelled() {
+            return Err(LlmError::new(
+                LlmErrorKind::Cancelled,
+                "the request was cancelled",
+            ));
+        }
+        // Waiting for response headers must not ignore cancellation.
+        let response = tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(LlmError::new(
+                    LlmErrorKind::Cancelled,
+                    "the request was cancelled",
+                ));
+            }
+            response = self.send(request) => response?,
+        };
         let stream = async_stream::stream! {
             let mut buffer = String::new();
             let chunks = response.bytes_stream();
@@ -168,20 +231,22 @@ impl ChatModel for OpenAiCompatModel {
                         }
                         let value: Value = match serde_json::from_str(data) {
                             Ok(value) => value,
-                            Err(error) => {
+                            Err(_) => {
                                 yield Err(LlmError::new(
                                     LlmErrorKind::Provider,
-                                    format!("invalid SSE payload: {error}"),
+                                    "provider returned a malformed stream",
                                 ));
                                 return;
                             }
                         };
-                        if let Some(error) = value.get("error") {
-                            let message = error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("the provider returned an error");
-                            yield Err(LlmError::new(LlmErrorKind::Provider, message));
+                        if value.get("error").is_some() {
+                            // The provider's error object is untrusted response
+                            // data and may echo the prompt, so keep only a safe
+                            // typed message.
+                            yield Err(LlmError::new(
+                                LlmErrorKind::Provider,
+                                "the provider reported an error",
+                            ));
                             return;
                         }
                         if !sent_usage
@@ -489,26 +554,42 @@ fn map_finish(reason: &str) -> FinishReason {
 }
 
 fn map_reqwest_error(error: reqwest::Error) -> LlmError {
+    // `reqwest::Error` can include the request URL. The URL is validated and
+    // carries no key, but a transport message is not useful to the caller, so
+    // keep a stable message for the UI and logs.
     if error.is_timeout() {
-        return LlmError::new(LlmErrorKind::Timeout, error.to_string()).retryable();
+        return LlmError::new(LlmErrorKind::Timeout, "the provider request timed out").retryable();
     }
     if error.is_connect() {
-        return LlmError::new(LlmErrorKind::Network, error.to_string()).retryable();
+        return LlmError::new(LlmErrorKind::Network, "could not connect to the provider")
+            .retryable();
     }
-    LlmError::new(LlmErrorKind::Network, error.to_string())
+    LlmError::new(LlmErrorKind::Network, "the provider request failed")
 }
 
-fn map_status(status: u16, body: &str) -> LlmError {
-    let kind = match status {
-        401 | 403 => LlmErrorKind::Authentication,
-        408 | 504 => LlmErrorKind::Timeout,
-        429 => LlmErrorKind::RateLimited,
-        500..=599 => LlmErrorKind::Provider,
-        400..=499 => LlmErrorKind::InvalidRequest,
-        _ => LlmErrorKind::Other,
+fn map_status(status: u16) -> LlmError {
+    let (kind, message) = match status {
+        300..=399 => (LlmErrorKind::Other, "provider redirects are not followed"),
+        401 | 403 => (
+            LlmErrorKind::Authentication,
+            "provider authentication failed",
+        ),
+        408 | 504 => (LlmErrorKind::Timeout, "the provider request timed out"),
+        429 => (
+            LlmErrorKind::RateLimited,
+            "the provider rate limit was reached",
+        ),
+        500..=599 => (LlmErrorKind::Provider, "the provider request failed"),
+        400..=499 => (
+            LlmErrorKind::InvalidRequest,
+            "the provider rejected the request",
+        ),
+        _ => (
+            LlmErrorKind::Other,
+            "the provider returned an unexpected status",
+        ),
     };
-    let mut error =
-        LlmError::new(kind, format!("provider returned HTTP {status}: {body}")).status(status);
+    let mut error = LlmError::new(kind, message).status(status);
     if matches!(
         kind,
         LlmErrorKind::Timeout | LlmErrorKind::RateLimited | LlmErrorKind::Provider

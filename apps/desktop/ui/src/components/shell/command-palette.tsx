@@ -84,7 +84,7 @@ export function CommandPalette() {
         label: conversation.subject,
         group: t('Messages'),
         hint: conversation.participants[0]?.name,
-        run: () => { setCommandOpen(false); navigate(`/mail/${conversation.folderId}/${conversation.id}`); },
+        run: () => { setCommandOpen(false); navigate(`/mail/${encodeURIComponent(conversation.folderId)}/${encodeURIComponent(conversation.id)}`); },
       });
     }
     const groups = ['Actions', 'Go to', 'People', 'Messages'];

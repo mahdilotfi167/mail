@@ -3,7 +3,16 @@ use rusqlite::{Connection, params};
 use crate::{StoreResult, now_millis};
 
 /// Ordered migrations. Never edit a released migration; add a new entry.
-const MIGRATIONS: &[(i64, &str)] = &[(1, V1)];
+const MIGRATIONS: &[(i64, &str)] = &[(1, V1), (2, V2), (3, V3)];
+
+/// Items synced before conversation ids were requested have no
+/// `conversation_id`. Clearing the sync cursors makes the next sync re-read
+/// every folder, which upserts each item with its conversation id.
+const V2: &str = "DELETE FROM sync_state;";
+
+/// Items synced before `DateTimeReceived` was requested have no received time,
+/// so the inbox could not be sorted by date. Re-read every folder once.
+const V3: &str = "DELETE FROM sync_state;";
 
 const V1: &str = r#"
 CREATE TABLE folders (
@@ -156,4 +165,48 @@ pub(crate) fn migrate(connection: &mut Connection) -> StoreResult<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v3_clears_cursors_of_a_store_last_opened_at_v2() {
+        let mut connection = Connection::open_in_memory().expect("memory db");
+        connection.execute_batch(V1).expect("v1 schema");
+        connection
+            .execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, 0), (2, 0);
+                 INSERT INTO sync_state VALUES ('folder', 'inbox', 'state-1', 0);",
+            )
+            .expect("v2 store");
+
+        migrate(&mut connection).expect("migrate");
+
+        let cursors: i64 = connection
+            .query_row("SELECT COUNT(*) FROM sync_state", [], |row| row.get(0))
+            .unwrap();
+        let version: i64 = connection
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(cursors, 0, "one full resync must be forced");
+        assert_eq!(version, 3);
+
+        connection
+            .execute(
+                "INSERT INTO sync_state VALUES ('folder', 'inbox', 'state-2', 0)",
+                [],
+            )
+            .unwrap();
+        migrate(&mut connection).expect("second run");
+        let cursors: i64 = connection
+            .query_row("SELECT COUNT(*) FROM sync_state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cursors, 1, "a migrated store must keep its cursors");
+    }
 }

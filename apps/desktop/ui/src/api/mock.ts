@@ -569,15 +569,68 @@ class MockRuntime {
         return {
           ok: true,
           server: `https://mail.${email.split('@')[1]}/EWS/Exchange.asmx`,
-          signInMethod: 'negotiate',
+          endpoint: `https://mail.${email.split('@')[1]}/EWS/Exchange.asmx`,
+          signInMethod: 'ntlm',
+          username: email,
+          mailbox: email,
+          domain: null,
+          suggested: true,
+          autodiscover: false,
         };
       }
 
-      case 'sign_in': {
-        const account = { ...accounts[0]!, email: request.email, server: request.server, signInMethod: request.method };
+      case 'connect_exchange': {
+        let endpoint: URL;
+        try {
+          endpoint = new URL(request.endpoint.trim());
+        } catch {
+          throw new Error('Enter a complete EWS server URL.');
+        }
+        if (endpoint.protocol !== 'https:') {
+          throw new Error('Use an https:// EWS endpoint for production sign-in.');
+        }
+        if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+          throw new Error('The Exchange URL must not contain credentials, a query or a fragment.');
+        }
+        if (endpoint.pathname !== '/EWS/Exchange.asmx') {
+          throw new Error('The Exchange URL must end with /EWS/Exchange.asmx.');
+        }
+        const username = request.username.trim();
+        if (!username) throw new Error('Enter the Exchange username.');
+        const domain = request.domain?.trim();
+        const usernameDomain = username.includes('\\') ? username.split('\\')[0] : undefined;
+        if (domain && usernameDomain && domain.toLowerCase() !== usernameDomain.toLowerCase()) {
+          throw new Error('The domain does not match the username.');
+        }
+        const mailbox = request.mailbox?.trim() || (!username.includes('\\') && username.includes('@') ? username : '');
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(mailbox)) {
+          throw new Error('Enter the mailbox address.');
+        }
+        if (/fail|invalid/i.test(username) || /fail|invalid/i.test(mailbox)) {
+          throw new Error('Exchange rejected the username or password.');
+        }
+        const authUser = domain && !username.includes('\\') ? `${domain}\\${username}` : username;
+        const displayName = authUser.replace(/^.*\\/, '').split('@')[0] || mailbox.split('@')[0] || mailbox;
+        const account = {
+          ...accounts[0]!,
+          email: mailbox,
+          displayName,
+          server: request.endpoint.trim(),
+          signInMethod: 'ntlm' as const,
+          status: 'ok' as const,
+        };
+        const syncFailed = /sync-error/i.test(mailbox) || /sync-error/i.test(username);
+        this.sync = syncFailed
+          ? { status: 'error', message: 'Could not synchronize the mailbox' }
+          : { status: 'idle', message: 'Mailbox synchronized' };
         return {
+          status: 'ok' as const,
+          accountId: account.id,
+          inboxId: 'f-inbox',
+          encrypted: true,
+          serverVersion: 'Exchange2016',
           account,
-          sync: { status: 'syncing', message: 'Getting your folders…', progress: { done: 0, total: 3200 } },
+          sync: this.sync,
         };
       }
 

@@ -27,7 +27,7 @@ import { cn } from '@/lib/utils';
 import { openMessageWindow } from '@/api/windows';
 import { isTauri } from '@/api/native';
 import { mailCommand } from '@/api/client';
-import { useMessageActions } from '@/data/hooks';
+import { useBootstrap, useMessageActions } from '@/data/hooks';
 import { useQueryClient } from '@tanstack/react-query';
 
 function useMediaQuery(query: string): boolean {
@@ -161,7 +161,14 @@ function MailWorkspace({ narrow, medium }: { narrow: boolean; medium: boolean })
   } = useApp();
 
   const conversationId = route.name === 'mail' ? route.conversationId : undefined;
-  const folderId = route.name === 'mail' ? route.folderId : 'f-inbox';
+  const bootstrap = useBootstrap();
+  const routeFolderId = route.name === 'mail' ? route.folderId : 'f-inbox';
+  // The router's `f-inbox` alias is a mock id. In native mode, resolve it to the
+  // real Exchange inbox (the folder whose kind is 'inbox') from the backend list.
+  const folderId =
+    routeFolderId === 'f-inbox' && isTauri()
+      ? (bootstrap.data?.folders.find((folder) => folder.kind === 'inbox')?.id ?? routeFolderId)
+      : routeFolderId;
   const readingOff = settings.readingPane === 'off' && Boolean(conversationId);
   const sidebarFlyout = narrow && !sidebarCollapsed;
 
@@ -210,7 +217,7 @@ function MailWorkspace({ narrow, medium }: { narrow: boolean; medium: boolean })
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               {readingOff && conversationId ? (
                 <div className="flex h-10 shrink-0 items-center border-b border-border-default-secondary px-2">
-                  <button type="button" onClick={() => window.location.hash = `/mail/${folderId}`} className="text-sm text-content-brand-primary">← {import.meta.env.DEV ? 'Back' : ''}</button>
+                  <button type="button" onClick={() => window.location.hash = `/mail/${encodeURIComponent(folderId)}`} className="text-sm text-content-brand-primary">← {import.meta.env.DEV ? 'Back' : ''}</button>
                 </div>
               ) : null}
               <Reader conversationId={conversationId} folderId={folderId} />
@@ -283,7 +290,7 @@ function MailCommands({ accountId, openComposer }: { accountId: string; openComp
       await actions.archive.mutateAsync({ accountId, ids: [route.conversationId] });
       toast('Archived', { actionLabel: 'Undo' });
       await client.invalidateQueries({ queryKey: ['conversations'] });
-      window.location.hash = `/mail/${route.folderId}`;
+      window.location.hash = `/mail/${encodeURIComponent(route.folderId)}`;
     };
     const openWindow = (event: Event) => {
       const messageId = (event as CustomEvent<string>).detail;

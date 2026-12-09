@@ -833,3 +833,37 @@ mod tests {
         assert!(xml.contains("<t:Content>aGVsbG8=</t:Content>"));
     }
 }
+
+#[cfg(test)]
+mod conversation_shape_tests {
+    use super::*;
+    use crate::types::ItemShape;
+
+    #[test]
+    fn default_item_shape_requests_conversation_id() {
+        let xml = item_shape(&ItemShape::default());
+        assert!(
+            xml.contains(r#"<t:FieldURI FieldURI="item:ConversationId"/>"#),
+            "sync and fetch must ask Exchange for ConversationId: {xml}"
+        );
+    }
+
+    #[test]
+    fn default_item_shape_requests_received_time() {
+        let xml = item_shape(&ItemShape::default());
+        assert!(
+            xml.contains(r#"<t:FieldURI FieldURI="item:DateTimeReceived"/>"#),
+            "sync must ask Exchange for DateTimeReceived: {xml}"
+        );
+    }
+
+    #[test]
+    fn sync_items_request_includes_conversation_id() {
+        let xml = sync_folder_items(
+            FolderRef::distinguished("inbox"),
+            None,
+            &ItemShape::default(),
+        );
+        assert!(xml.contains("item:ConversationId"));
+    }
+}

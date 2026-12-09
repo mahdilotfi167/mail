@@ -26,7 +26,11 @@ pub fn run() {
                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
             let runtime = runtime::RuntimeState::open(data_dir)
                 .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            let restore = runtime.clone();
             app.manage(runtime);
+            tauri::async_runtime::spawn(async move {
+                restore.restore_session().await;
+            });
             #[cfg(desktop)]
             tray::create(app.handle())?;
             Ok(())

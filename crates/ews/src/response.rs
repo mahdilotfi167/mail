@@ -270,21 +270,19 @@ pub fn parse_get_attachment(root: &XmlNode) -> Result<Vec<Attachment>, MailError
 
 pub fn parse_sync_items(root: &XmlNode) -> Result<SyncItemsResult, MailError> {
     let message = crate::xml::first_message(root)?;
-    let root_folder = message
-        .child("RootFolder")
-        .ok_or(MailError::Missing("RootFolder"))?;
-    let sync_state = root_folder
+    let sync_state = message
         .child_text("SyncState")
         .ok_or(MailError::Missing("SyncState"))?;
-    let includes_last = root_folder
-        .attr("IncludesLastItemInRange")
+    let includes_last = message
+        .child_text("IncludesLastItemInRange")
+        .as_deref()
         .and_then(parse_bool)
         .unwrap_or(true);
 
     let mut items = Vec::new();
     let mut deleted_ids = Vec::new();
     let mut read_flag_changes = Vec::new();
-    for changes in root_folder.children_named("Changes") {
+    for changes in message.children_named("Changes") {
         for change in &changes.children {
             match change.name.as_str() {
                 "Create" | "Update" => {
@@ -331,19 +329,17 @@ pub fn parse_sync_items(root: &XmlNode) -> Result<SyncItemsResult, MailError> {
 
 pub fn parse_sync_hierarchy(root: &XmlNode) -> Result<SyncHierarchyResult, MailError> {
     let message = crate::xml::first_message(root)?;
-    let root_folder = message
-        .child("RootFolder")
-        .ok_or(MailError::Missing("RootFolder"))?;
-    let sync_state = root_folder
+    let sync_state = message
         .child_text("SyncState")
         .ok_or(MailError::Missing("SyncState"))?;
-    let includes_last = root_folder
-        .attr("IncludesLastItemInRange")
+    let includes_last = message
+        .child_text("IncludesLastFolderInRange")
+        .as_deref()
         .and_then(parse_bool)
         .unwrap_or(true);
 
     let mut changes = Vec::new();
-    for container in root_folder.children_named("Changes") {
+    for container in message.children_named("Changes") {
         for change in &container.children {
             let kind = match change.name.as_str() {
                 "Create" => FolderChangeKind::Create,
@@ -544,5 +540,41 @@ fn parse_bool(value: &str) -> Option<bool> {
         "true" | "1" => Some(true),
         "false" | "0" => Some(false),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    fn envelope(message: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><m:Response xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages" xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ResponseMessages>{message}</m:ResponseMessages></m:Response></s:Body></s:Envelope>"#
+        )
+    }
+
+    #[test]
+    fn sync_hierarchy_reads_documented_message_shape_without_root_folder() {
+        let body = envelope(
+            r#"<m:SyncFolderHierarchyResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>H4sIAAA==</m:SyncState><m:IncludesLastFolderInRange>true</m:IncludesLastFolderInRange><m:Changes><t:Create><t:Folder><t:FolderId Id="AQApAHR=" ChangeKey="AQAAABY"/><t:DisplayName>NewFolder</t:DisplayName></t:Folder></t:Create></m:Changes></m:SyncFolderHierarchyResponseMessage>"#,
+        );
+        let parsed = crate::xml::parse_response(body.as_bytes(), crate::xml::MAX_RESPONSE_BYTES)
+            .expect("parse");
+        let result = parse_sync_hierarchy(&parsed.root).expect("hierarchy");
+        assert_eq!(result.sync_state, "H4sIAAA==");
+        assert!(result.includes_last_item_in_range);
+        assert_eq!(result.changes.len(), 1);
+    }
+
+    #[test]
+    fn sync_items_reads_documented_message_shape_without_root_folder() {
+        let body = envelope(
+            r#"<m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>H4sIAAA==</m:SyncState><m:IncludesLastItemInRange>false</m:IncludesLastItemInRange><m:Changes></m:Changes></m:SyncFolderItemsResponseMessage>"#,
+        );
+        let parsed = crate::xml::parse_response(body.as_bytes(), crate::xml::MAX_RESPONSE_BYTES)
+            .expect("parse");
+        let result = parse_sync_items(&parsed.root).expect("items");
+        assert_eq!(result.sync_state, "H4sIAAA==");
+        assert!(!result.includes_last_item_in_range);
     }
 }

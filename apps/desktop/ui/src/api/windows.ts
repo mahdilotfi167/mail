@@ -40,7 +40,7 @@ export async function openComposerWindow(options: OpenComposerOptions = {}): Pro
 export async function openMessageWindow(accountId: string, messageId: string): Promise<boolean> {
   if (typeof window === 'undefined') return false;
   const url = new URL('index.html', window.location.href);
-  url.hash = `/mail/inbox/${messageId}`;
+  url.hash = `/mail/inbox/${encodeURIComponent(messageId)}`;
   url.searchParams.set('window', 'message');
   if (useBrowserMock()) {
     return Boolean(window.open(url.toString(), `mailagent-message-${messageId}`, 'popup,width=980,height=760'));

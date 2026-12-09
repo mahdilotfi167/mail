@@ -25,13 +25,15 @@ export type CategoryColor =
   | 'gray'
   | 'brown';
 
+export type ExchangeSignInMethod = 'negotiate' | 'ntlm' | 'basic';
+
 export interface Account {
   id: Id;
   displayName: string;
   email: string;
   color: CategoryColor | string;
   server: string;
-  signInMethod: 'negotiate' | 'ntlm' | 'basic' | 'oauth';
+  signInMethod: ExchangeSignInMethod | 'oauth';
   status: 'ok' | 'signed-out' | 'error';
   unread: number;
 }
@@ -409,12 +411,14 @@ export type MailRequest =
   | { op: 'discover_account'; email: string }
   | { op: 'connect_mock'; endpoint: string }
   | {
-      op: 'sign_in';
-      email: string;
-      server: string;
-      method: Account['signInMethod'];
-      username?: string;
-      password?: string;
+      op: 'connect_exchange';
+      endpoint: string;
+      /** Non-secret identity only: `DOMAIN\user`, `user@domain` or a bare name. */
+      username: string;
+      /** Optional NetBIOS domain when the username omits it. */
+      domain?: string;
+      /** SMTP mailbox; optional only when `username` is already a UPN. */
+      mailbox?: string;
     }
   | { op: 'onboarding_complete'; aiMode?: Settings['aiMode']; provider?: Id }
   | { op: 'simulate'; state: { offline?: boolean; banners?: Banner[]; sync?: SyncState } };
@@ -497,10 +501,22 @@ export interface SyncResponse {
 export interface DiscoverAccountResponse {
   ok: boolean;
   server?: string;
+  endpoint?: string;
   signInMethod?: Account['signInMethod'];
+  username?: string;
+  mailbox?: string;
+  domain?: string | null;
+  suggested?: boolean;
+  autodiscover?: boolean;
+  note?: string;
   error?: string;
 }
-export interface SignInResponse {
+export interface ConnectExchangeResponse {
+  status: 'ok';
+  accountId: Id;
+  inboxId: string;
+  encrypted: boolean;
+  serverVersion: string | null;
   account: Account;
   sync: SyncState;
 }
@@ -553,7 +569,7 @@ export interface MailResponseMap {
   sync_action: SyncResponse;
   discover_account: DiscoverAccountResponse;
   connect_mock: ConnectMockResponse;
-  sign_in: SignInResponse;
+  connect_exchange: ConnectExchangeResponse;
   onboarding_complete: OnboardingCompleteResponse;
   simulate: { sync: SyncState; banners: Banner[] };
 }

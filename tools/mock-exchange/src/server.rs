@@ -155,6 +155,27 @@ impl MockExchange {
         self.inner.mailbox.lock().expect("mock mailbox").clone()
     }
 
+    /// Deliver a new unread message to `folder`, as if it arrived from outside.
+    /// Returns the new item id. Use it to test that a resync picks up mail that
+    /// reached the server after the client connected.
+    pub fn deliver_message(&self, folder: &str, subject: &str, received_at: &str) -> String {
+        let mut mailbox = self.inner.mailbox.lock().expect("mock mailbox");
+        let item = mailbox.new_item_record(
+            "Message",
+            folder,
+            subject,
+            "<p>Delivered after connect.</p>",
+            "HTML",
+            Some("Late Sender".to_owned()),
+            "late@example.test",
+            false,
+            received_at,
+        );
+        let id = item.id.clone();
+        mailbox.add_item(item);
+        id
+    }
+
     pub fn item_count(&self, folder: &str) -> usize {
         self.inner
             .mailbox
@@ -334,10 +355,16 @@ fn authenticate(inner: &Inner, peer: SocketAddr, headers: &HeaderMap) -> Option<
                 return Some(ntlm_unauthorized(None, inner));
             };
             match kind {
-                ntlm::Kind::Negotiate => match connection.challenge(&token) {
-                    Ok(challenge) => Some(ntlm_unauthorized(Some(&challenge), inner)),
-                    Err(_) => Some(ntlm_unauthorized(None, inner)),
-                },
+                ntlm::Kind::Negotiate => {
+                    // Match IIS: even an empty negotiation POST must be framed.
+                    if !headers.contains_key(header::CONTENT_LENGTH) {
+                        return Some(StatusCode::LENGTH_REQUIRED.into_response());
+                    }
+                    match connection.challenge(&token) {
+                        Ok(challenge) => Some(ntlm_unauthorized(Some(&challenge), inner)),
+                        Err(_) => Some(ntlm_unauthorized(None, inner)),
+                    }
+                }
                 ntlm::Kind::Authenticate => {
                     if connection.authenticate(&token, user, password).is_ok() {
                         None
@@ -677,7 +704,7 @@ fn sync_folder_items(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String,
     }
     let next = mailbox.sync_state(&folder, mailbox.item_journal.len());
     Ok(format!(
-        r#"<m:RootFolder IncludesLastItemInRange="true"><m:SyncState>{}</m:SyncState><m:Changes>{}</m:Changes></m:RootFolder>"#,
+        r#"<m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>true</m:IncludesLastItemInRange><m:Changes>{}</m:Changes>"#,
         soap::escape(&next),
         changes.join("")
     ))
@@ -714,7 +741,7 @@ fn sync_folder_hierarchy(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<Str
     }
     let next = mailbox.hierarchy_state(mailbox.folder_journal.len());
     Ok(format!(
-        r#"<m:RootFolder IncludesLastItemInRange="true"><m:SyncState>{}</m:SyncState><m:Changes>{}</m:Changes></m:RootFolder>"#,
+        r#"<m:SyncState>{}</m:SyncState><m:IncludesLastFolderInRange>true</m:IncludesLastFolderInRange><m:Changes>{}</m:Changes>"#,
         soap::escape(&next),
         changes.join("")
     ))

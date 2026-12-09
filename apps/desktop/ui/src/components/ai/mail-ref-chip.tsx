@@ -14,7 +14,7 @@ export function MailRefChip({ mail }: { mail: Pick<ConversationSummary, 'id' | '
       <HoverCardTrigger asChild>
         <button
           type="button"
-          onClick={() => navigate(`/mail/${mail.folderId}/${mail.id}`)}
+          onClick={() => navigate(`/mail/${encodeURIComponent(mail.folderId)}/${encodeURIComponent(mail.id)}`)}
           className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-full border border-border-default-secondary bg-surface-default-primary px-2 text-xs hover:bg-surface-hover"
         >
           <Mail className="size-3.5 shrink-0 text-content-default-secondary" />

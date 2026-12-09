@@ -14,6 +14,7 @@ use agent_service::{
 use mail_agent::{MemoryAudit, SqliteConversationStore};
 use mail_agent_engine_native::NativeEngine;
 use mail_agent_ews::EwsClient;
+use mail_agent_llm::{OpenAiCompatConfig, OpenAiCompatModel};
 use mail_agent_secrets::{KeyringStore, SecretStore};
 use mail_agent_store::{MessageBody, SearchQuery, Store};
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,12 @@ enum Request {
         #[serde(default)]
         remove: Vec<String>,
     },
+    ToggleFlag {
+        account_id: String,
+        ids: Vec<String>,
+        #[serde(default)]
+        value: Option<bool>,
+    },
     ArchiveMessages {
         account_id: String,
         ids: Vec<String>,
@@ -116,6 +123,18 @@ enum Request {
     },
     ConnectMock {
         endpoint: String,
+    },
+    #[serde(rename = "discover_account", alias = "discover_exchange")]
+    DiscoverExchange {
+        email: String,
+    },
+    ConnectExchange {
+        endpoint: String,
+        username: String,
+        #[serde(default)]
+        domain: Option<String>,
+        #[serde(default)]
+        mailbox: Option<String>,
     },
     AgentThreads {},
     AgentThread {
@@ -168,8 +187,40 @@ pub struct Runtime {
     core: mail_agent_core::Runtime<()>,
     mailbox: Arc<Mutex<Option<Mailbox>>>,
     agent: Mutex<Option<AgentRuntime>>,
+    /// Serializes account replacement so a connect cannot race another connect.
+    connect: Mutex<()>,
+    /// Set once the saved session has been attempted. Bootstrap waits for it so
+    /// the first answer already reflects a restored account.
+    restored: tokio::sync::watch::Sender<bool>,
     secrets: Arc<dyn SecretStore>,
     preferences: Mutex<Value>,
+}
+
+/// The non-secret details needed to reconnect the last production account at
+/// launch. The password is never stored here; it stays in the OS keychain.
+#[derive(Serialize, Deserialize, Clone)]
+struct SavedSession {
+    endpoint: String,
+    username: String,
+    domain: Option<String>,
+    mailbox: Option<String>,
+}
+
+impl SavedSession {
+    fn path(data_dir: &std::path::Path) -> PathBuf {
+        data_dir.join("session.json")
+    }
+
+    fn load(data_dir: &std::path::Path) -> Option<Self> {
+        let raw = std::fs::read(Self::path(data_dir)).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    fn save(&self, data_dir: &std::path::Path) -> Result<(), String> {
+        let raw = serde_json::to_vec(self).map_err(|_| "Could not save the session".to_owned())?;
+        std::fs::write(Self::path(data_dir), raw)
+            .map_err(|_| "Could not save the session".to_owned())
+    }
 }
 
 struct AgentRuntime {
@@ -180,19 +231,25 @@ struct AgentRuntime {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AgentKind {
     MockExchangeSafeFixture,
+    LocalModel,
 }
 
 impl AgentKind {
     fn label(self) -> &'static str {
         match self {
             Self::MockExchangeSafeFixture => "mock-exchange-safe-fixture",
+            Self::LocalModel => "local-model",
         }
     }
 }
 
 struct Mailbox {
     id: String,
+    inbox_id: String,
     endpoint: String,
+    email: String,
+    display_name: String,
+    sign_in_method: &'static str,
     client: EwsClient,
     store: Arc<Store>,
 }
@@ -263,8 +320,28 @@ fn build_mock_agent(
     store: Arc<Store>,
     agent_store: Arc<SqliteConversationStore>,
 ) -> Result<AgentRuntime, String> {
+    build_agent(
+        account_id,
+        account_email,
+        mailbox,
+        store,
+        agent_store,
+        AgentService::fixture_model(),
+        AgentKind::MockExchangeSafeFixture,
+    )
+}
+
+fn build_agent(
+    account_id: &str,
+    account_email: &str,
+    mailbox: Arc<Mutex<Option<Mailbox>>>,
+    store: Arc<Store>,
+    agent_store: Arc<SqliteConversationStore>,
+    model: Arc<dyn ChatModel>,
+    kind: AgentKind,
+) -> Result<AgentRuntime, String> {
     let account = AccountId::parse(account_id)
-        .ok_or_else(|| "Invalid Mock Exchange account identifier".to_owned())?;
+        .ok_or_else(|| "Invalid assistant account identifier".to_owned())?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let audit: Arc<dyn AuditSink> = Arc::new(MemoryAudit::new(clock.clone()));
     let conversations: Arc<dyn ConversationStore> = agent_store.clone();
@@ -278,7 +355,6 @@ fn build_mock_agent(
     let draft_sink: Arc<dyn agent_bridge::DraftSink> = Arc::new(MailboxDraftSink(mailbox));
     let threads: Arc<dyn ThreadDirectory> = Arc::new(MemoryThreadDirectory::new());
     let engine: Arc<dyn AgentEngine> = Arc::new(NativeEngine::new());
-    let model: Arc<dyn ChatModel> = AgentService::fixture_model();
 
     let mut config = AgentServiceConfig::new(
         engine,
@@ -297,14 +373,31 @@ fn build_mock_agent(
 
     Ok(AgentRuntime {
         service: AgentService::new(config),
-        kind: AgentKind::MockExchangeSafeFixture,
+        kind,
     })
 }
 
 fn agent_unavailable() -> String {
-    "The assistant is available only for the Mock Exchange safe fixture. Connect Mock Exchange \
-     first."
-        .to_owned()
+    "The assistant is not configured for this mailbox. Start the app with a local model or connect Mock Exchange.".to_owned()
+}
+
+fn local_model_config(
+    model: Option<&str>,
+    base_url: Option<&str>,
+) -> Result<Option<OpenAiCompatModel>, String> {
+    let Some(model) = model else {
+        return Ok(None);
+    };
+    let model = model.trim();
+    if model.is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
+        return Err("The local assistant model ID is invalid".into());
+    }
+    let mut config =
+        OpenAiCompatConfig::local(base_url.unwrap_or("http://127.0.0.1:11434/v1"), model);
+    config.include_usage = false;
+    OpenAiCompatModel::new(config)
+        .map(Some)
+        .map_err(|_| "Use a valid loopback URL for the local assistant model".into())
 }
 
 fn json_response<T: Serialize>(value: T) -> Result<Value, String> {
@@ -334,10 +427,13 @@ impl Runtime {
                 error.kind()
             )
         })?;
+        let has_saved_session = SavedSession::path(&path).exists();
         Ok(Self {
             core: mail_agent_core::Runtime::new(path),
             mailbox: Arc::new(Mutex::new(None)),
             agent: Mutex::new(None),
+            connect: Mutex::new(()),
+            restored: tokio::sync::watch::channel(!has_saved_session).0,
             secrets,
             preferences: Mutex::new(settings::defaults()),
         })
@@ -347,7 +443,70 @@ impl Runtime {
         self.core.data_dir()
     }
 
+    /// Reconnect the last production account, if one was saved.
+    ///
+    /// Returns `Ok(false)` when there is no saved session or the keychain no
+    /// longer has its password. Any failure leaves the app on onboarding.
+    async fn wait_for_restore(&self) {
+        let mut ready = self.restored.subscribe();
+        // Only waits while a restore is pending; returns at once when none was
+        // requested because the sender then never flips the value.
+        let _ = ready.wait_for(|done| *done).await;
+    }
+
+    pub async fn restore_session(&self) -> Result<bool, String> {
+        let outcome = self.restore_saved_session().await;
+        self.restored.send_replace(true);
+        outcome
+    }
+
+    async fn restore_saved_session(&self) -> Result<bool, String> {
+        let Some(saved) = SavedSession::load(self.data_dir()) else {
+            return Ok(false);
+        };
+        match self
+            .connect_exchange(
+                &saved.endpoint,
+                &saved.username,
+                saved.domain.as_deref(),
+                saved.mailbox.as_deref(),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn local_agent_for(
+        &self,
+        account_id: &str,
+        email: &str,
+        store: Arc<Store>,
+        agent_store: Arc<SqliteConversationStore>,
+    ) -> Result<Option<AgentRuntime>, String> {
+        let model = std::env::var("MAIL_AGENT_LOCAL_MODEL").ok();
+        let url = std::env::var("MAIL_AGENT_LOCAL_MODEL_URL").ok();
+        let Some(model) = local_model_config(model.as_deref(), url.as_deref())? else {
+            return Ok(None);
+        };
+        build_agent(
+            account_id,
+            email,
+            self.mailbox.clone(),
+            store,
+            agent_store,
+            Arc::new(model),
+            AgentKind::LocalModel,
+        )
+        .map(Some)
+    }
+
     pub async fn dispatch(&self, request: Value) -> Result<Value, String> {
+        self.dispatch_inner(request).await
+    }
+
+    async fn dispatch_inner(&self, request: Value) -> Result<Value, String> {
         if matches!(
             request.get("op").and_then(Value::as_str),
             Some(
@@ -500,7 +659,7 @@ impl Runtime {
                         body.as_ref(),
                         &attachments,
                         &state.id,
-                        Some("demo@example.test"),
+                        Some(state.email.as_str()),
                     ));
                 }
                 Ok(json!({"summary": summary, "messages": messages}))
@@ -533,6 +692,9 @@ impl Runtime {
                 self.mutate(account_id, ids, Mutation::Categories { add, remove })
                     .await
             }
+            // The EWS client does not model item:Flag yet (writes::ITEM_FLAG_SUPPORTED),
+            // so say so instead of reporting an invalid command.
+            Request::ToggleFlag { .. } => Err("Flagging messages is not supported yet".into()),
             Request::ArchiveMessages { account_id, ids } => {
                 self.mutate(account_id, ids, Mutation::Archive).await
             }
@@ -570,7 +732,7 @@ impl Runtime {
                     .list_attachments(&message_id)
                     .map_err(|_| "Could not read attachments")?;
                 Ok(
-                    json!({"message": presentation::message_from_store(&item, body.as_ref(), &attachments, &state.id, Some("demo@example.test"))}),
+                    json!({"message": presentation::message_from_store(&item, body.as_ref(), &attachments, &state.id, Some(state.email.as_str()))}),
                 )
             }
             Request::SyncAction { action } if action == "now" || action == "resume" => {
@@ -707,6 +869,7 @@ impl Runtime {
                 json_response(response)
             }
             Request::Bootstrap { account_id } => {
+                self.wait_for_restore().await;
                 let mut agent_threads = Vec::new();
                 let mut agent_approval = Value::Null;
                 let mut agent_mode: Option<&'static str> = None;
@@ -741,7 +904,16 @@ impl Runtime {
                     let mut calendars = Vec::new();
                     let connected = state.is_some();
                     if let Some(state) = state {
-                        accounts.push(json!({"id": state.id, "displayName": "Mock Exchange", "email": "demo@example.test", "color": "blue", "server": state.endpoint, "signInMethod": "basic", "status": "ok", "unread": 0}));
+                        accounts.push(json!({
+                            "id": state.id,
+                            "displayName": state.display_name,
+                            "email": state.email,
+                            "color": "blue",
+                            "server": state.endpoint,
+                            "signInMethod": state.sign_in_method,
+                            "status": "ok",
+                            "unread": 0
+                        }));
                         for folder in state
                             .store
                             .list_folders()
@@ -755,9 +927,15 @@ impl Runtime {
                                 continue;
                             }
                             let label = folder.display_name.to_ascii_lowercase().replace(' ', "");
-                            let kind = presentation::FolderKind::from_distinguished_id(&folder.id)
-                                .or_else(|| presentation::FolderKind::from_distinguished_id(&label))
-                                .unwrap_or(presentation::FolderKind::Custom);
+                            let kind = if folder.id == state.inbox_id {
+                                presentation::FolderKind::Inbox
+                            } else {
+                                presentation::FolderKind::from_distinguished_id(&folder.id)
+                                    .or_else(|| {
+                                        presentation::FolderKind::from_distinguished_id(&label)
+                                    })
+                                    .unwrap_or(presentation::FolderKind::Custom)
+                            };
                             folders.push(presentation::folder_from_store(&folder, &state.id, kind));
                         }
                     }
@@ -765,11 +943,17 @@ impl Runtime {
                 };
                 let preferences = self.preferences.lock().await.clone();
                 let mut banners = Vec::new();
-                if let Some(mode) = agent_mode {
+                if agent_mode == Some(AgentKind::MockExchangeSafeFixture.label()) {
                     banners.push(json!({
                         "id": "agent-fixture",
                         "kind": "provider",
-                        "message": format!("The assistant is using the safe Mock Exchange fixture ({mode}); it does not use a real model.")
+                        "message": "The assistant is using the safe Mock Exchange fixture; it does not use a real model."
+                    }));
+                } else if agent_mode == Some(AgentKind::LocalModel.label()) {
+                    banners.push(json!({
+                        "id": "agent-local",
+                        "kind": "provider",
+                        "message": "The assistant is using an explicitly configured model on this computer. Only enable this for a model server you trust."
                     }));
                 }
                 Ok(json!({
@@ -791,43 +975,69 @@ impl Runtime {
                 }))
             }
             Request::ConnectMock { endpoint } => {
-                let (response, agent) = {
-                    let mut mailbox = self.mailbox.lock().await;
-                    let (mut client, account_id) = account::open_mock_client(&endpoint)?;
-                    let inbox = client
-                        .get_folder(mail_agent_ews::FolderRef::distinguished("inbox"))
-                        .await
-                        .map_err(|_| "Could not read the Mock Exchange inbox")?;
-                    let db_path = self.data_dir().join(format!("{account_id}.sqlite"));
-                    let (store, key) =
-                        account::open_stores(&db_path, self.secrets.as_ref(), &account_id)?;
-                    let store = Arc::new(store);
-                    let agent_store = Arc::new(
-                        SqliteConversationStore::open(&db_path, &key)
-                            .map_err(|_| "Could not open the assistant store".to_owned())?,
-                    );
-                    let mut state = Mailbox {
-                        id: account_id.clone(),
-                        endpoint,
-                        client,
-                        store: store.clone(),
-                    };
-                    refresh(&mut state).await?;
-                    let encrypted = state.store.cipher_version().ok().flatten().is_some();
-                    let version = state.client.server_version();
-                    let response = json!({"status": "ok", "inboxId": inbox.id.as_str(), "encrypted": encrypted, "serverVersion": version});
-                    let agent = build_mock_agent(
-                        &account_id,
-                        "demo@example.test",
-                        self.mailbox.clone(),
-                        store,
-                        agent_store,
-                    )?;
-                    *mailbox = Some(state);
-                    (response, agent)
+                let _connect = self.connect.lock().await;
+                let (mut client, account_id) = account::open_mock_client(&endpoint)?;
+                let inbox = client
+                    .get_folder(mail_agent_ews::FolderRef::distinguished("inbox"))
+                    .await
+                    .map_err(|_| "Could not read the Mock Exchange inbox")?;
+                let db_path = self.data_dir().join(format!("{account_id}.sqlite"));
+                let (store, key) =
+                    account::open_stores(&db_path, self.secrets.as_ref(), &account_id)?;
+                let store = Arc::new(store);
+                let agent_store = Arc::new(
+                    SqliteConversationStore::open(&db_path, &key)
+                        .map_err(|_| "Could not open the assistant store".to_owned())?,
+                );
+                let mut state = Mailbox {
+                    id: account_id.clone(),
+                    inbox_id: inbox.id.as_str().to_owned(),
+                    endpoint,
+                    email: "demo@example.test".to_owned(),
+                    display_name: "Mock Exchange".to_owned(),
+                    sign_in_method: "basic",
+                    client,
+                    store: store.clone(),
                 };
-                *self.agent.lock().await = Some(agent);
+                refresh(&mut state).await?;
+                let encrypted = state.store.cipher_version().ok().flatten().is_some();
+                let version = state.client.server_version();
+                let response = json!({"status": "ok", "inboxId": inbox.id.as_str(), "encrypted": encrypted, "serverVersion": version});
+                let agent = build_mock_agent(
+                    &account_id,
+                    "demo@example.test",
+                    self.mailbox.clone(),
+                    store,
+                    agent_store,
+                )?;
+                let mut agent_slot = self.agent.lock().await;
+                *self.mailbox.lock().await = Some(state);
+                *agent_slot = Some(agent);
                 Ok(response)
+            }
+            Request::DiscoverExchange { email } => match account::discover_exchange(&email) {
+                Ok(suggestion) => Ok(json!({
+                    "ok": true,
+                    "server": &suggestion.endpoint,
+                    "endpoint": &suggestion.endpoint,
+                    "signInMethod": "ntlm",
+                    "username": &suggestion.username,
+                    "mailbox": &suggestion.mailbox,
+                    "domain": Value::Null,
+                    "suggested": true,
+                    "autodiscover": false,
+                    "note": "Suggested standard EWS URL; confirm or edit it before signing in."
+                })),
+                Err(message) => Ok(json!({"ok": false, "error": message})),
+            },
+            Request::ConnectExchange {
+                endpoint,
+                username,
+                domain,
+                mailbox,
+            } => {
+                self.connect_exchange(&endpoint, &username, domain.as_deref(), mailbox.as_deref())
+                    .await
             }
         }
     }
@@ -936,16 +1146,37 @@ impl Runtime {
         let mut seen = std::collections::HashSet::new();
         let mut targets = Vec::new();
         for id in ids {
-            if seen.insert(id.clone()) {
-                let key = state
+            // The UI addresses a row by its conversation id; a message id is
+            // accepted too. A conversation expands to all of its messages.
+            let item_ids = match state
+                .store
+                .get_item_change_key(&id)
+                .map_err(|_| "Could not read the message revision")?
+            {
+                Some(_) => vec![id],
+                None => state
                     .store
-                    .get_item_change_key(&id)
-                    .map_err(|_| "Could not read the message revision")?
-                    .ok_or("Message revision is missing; sync and try again")?;
-                targets.push(writes::MailItemRef::message(
-                    mail_agent_ews::ItemId::with_change_key(id, key),
-                ));
+                    .list_conversation_items(&id)
+                    .map_err(|_| "Could not read the conversation")?
+                    .into_iter()
+                    .map(|item| item.id)
+                    .collect(),
+            };
+            for item_id in item_ids {
+                if seen.insert(item_id.clone()) {
+                    let key = state
+                        .store
+                        .get_item_change_key(&item_id)
+                        .map_err(|_| "Could not read the message revision")?
+                        .ok_or("Message revision is missing; sync and try again")?;
+                    targets.push(writes::MailItemRef::message(
+                        mail_agent_ews::ItemId::with_change_key(item_id, key),
+                    ));
+                }
             }
+        }
+        if targets.is_empty() {
+            return Err("Message revision is missing; sync and try again".into());
         }
         let destination = if let Mutation::Move(id) = &mutation {
             state
@@ -992,6 +1223,99 @@ impl Runtime {
     }
 }
 
+impl Runtime {
+    /// Connect one production Exchange mailbox with NTLM.
+    ///
+    /// The password comes from the OS keychain scoped to the computed account
+    /// identity; it is never accepted from IPC. A `GetFolder(Inbox)` read must
+    /// succeed before the account is activated.
+    async fn connect_exchange(
+        &self,
+        endpoint: &str,
+        username: &str,
+        domain: Option<&str>,
+        mailbox: Option<&str>,
+    ) -> Result<Value, String> {
+        let identity = account::exchange_identity(endpoint, username, domain, mailbox)?;
+        let _connect = self.connect.lock().await;
+        let password =
+            account::load_exchange_password(self.secrets.as_ref(), &identity.account_id)?;
+        let mut client = account::open_exchange_client(&identity, password.as_str())?;
+        drop(password);
+
+        // Minimal authenticated read before activation. This is the same
+        // GetFolder operation used by the live NTLM probe.
+        let inbox = client
+            .get_folder(mail_agent_ews::FolderRef::distinguished("inbox"))
+            .await
+            .map_err(account::sign_in_error)?;
+
+        let db_path = self
+            .data_dir()
+            .join(format!("{}.sqlite", identity.account_id));
+        let (store, key) =
+            account::open_stores(&db_path, self.secrets.as_ref(), &identity.account_id)?;
+        let store = Arc::new(store);
+        let agent_store = Arc::new(
+            SqliteConversationStore::open(&db_path, &key)
+                .map_err(|_| "Could not open the assistant store".to_owned())?,
+        );
+        let encrypted = store.cipher_version().ok().flatten().is_some();
+        let version = client.server_version().map(str::to_owned);
+        let account_json = json!({
+            "id": &identity.account_id,
+            "displayName": &identity.display_name,
+            "email": &identity.mailbox,
+            "color": "blue",
+            "server": identity.endpoint.as_str(),
+            "signInMethod": "ntlm",
+            "status": "ok",
+            "unread": 0
+        });
+        let account_id = identity.account_id.clone();
+        let email = identity.mailbox.clone();
+        let mut state = Mailbox {
+            id: account_id.clone(),
+            inbox_id: inbox.id.as_str().to_owned(),
+            endpoint: identity.endpoint.to_string(),
+            email: email.clone(),
+            display_name: identity.display_name,
+            sign_in_method: "ntlm",
+            client,
+            store: store.clone(),
+        };
+        let sync = match refresh(&mut state).await {
+            Ok(()) => json!({"status": "idle", "message": "Mailbox synchronized"}),
+            Err(message) => json!({"status": "error", "message": message}),
+        };
+        let agent = self.local_agent_for(&account_id, &email, store, agent_store)?;
+        let response = json!({
+            "status": "ok",
+            "accountId": &account_id,
+            "inboxId": inbox.id.as_str(),
+            "encrypted": encrypted,
+            "serverVersion": version,
+            "account": account_json,
+            "sync": sync
+        });
+
+        SavedSession {
+            endpoint: endpoint.to_owned(),
+            username: username.to_owned(),
+            domain: domain.map(str::to_owned),
+            mailbox: mailbox.map(str::to_owned),
+        }
+        .save(self.data_dir())?;
+
+        // Match AgentSend and the draft sink: claim the agent slot before the
+        // mailbox so a new connection cannot leave an old agent attached.
+        let mut agent_slot = self.agent.lock().await;
+        *self.mailbox.lock().await = Some(state);
+        *agent_slot = agent;
+        Ok(response)
+    }
+}
+
 async fn refresh(state: &mut Mailbox) -> Result<(), String> {
     let report = sync::SyncEngine::new(&mut state.client, &state.store)
         .sync_all()
@@ -1007,24 +1331,76 @@ fn list_items(
     state: &Mailbox,
     query: SearchQuery,
 ) -> Result<(Vec<presentation::ConversationSummary>, u64), String> {
+    list_items_from_store(&state.store, &state.id, query)
+}
+
+fn list_items_from_store(
+    store: &Store,
+    account_id: &str,
+    query: SearchQuery,
+) -> Result<(Vec<presentation::ConversationSummary>, u64), String> {
     if query.text.len() > 1024 {
         return Err("Search query is too long".into());
     }
-    let response = state
-        .store
+    let grouped = query.text.trim().is_empty();
+    let query = SearchQuery {
+        group_by_conversation: grouped,
+        ..query
+    };
+    let response = store
         .search(&query)
         .map_err(|_| "Could not search the local mailbox")?;
-    let items = response
-        .hits
-        .iter()
-        .map(|hit| presentation::conversation_summary_from_store_item(&hit.item, &state.id))
-        .collect();
+    // Rows are keyed by conversation id in the UI, so every id must appear once.
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for hit in &response.hits {
+        let summary = match hit
+            .item
+            .conversation_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .filter(|_| grouped)
+        {
+            Some(conversation) => {
+                let thread: Vec<_> = store
+                    .list_conversation_items(conversation)
+                    .map_err(|_| "Could not read the conversation")?
+                    .into_iter()
+                    .filter(|item| item.folder_id == hit.item.folder_id)
+                    .collect();
+                presentation::conversation_summary_from_store_items(&thread, account_id)
+            }
+            None => None,
+        }
+        .unwrap_or_else(|| {
+            presentation::conversation_summary_from_store_item(&hit.item, account_id)
+        });
+        if seen.insert(summary.id.clone()) {
+            items.push(summary);
+        }
+    }
     Ok((items, response.total))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_assistant_requires_opt_in_and_refuses_remote_urls() {
+        assert!(
+            local_model_config(None, Some("https://example.test/v1"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(local_model_config(Some("  "), None).is_err());
+        assert!(local_model_config(Some("synthetic"), Some("https://example.test/v1")).is_err());
+        assert!(local_model_config(Some("synthetic"), Some("http://localhost:11434/v1")).is_err());
+        let model = local_model_config(Some("synthetic"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(model.info().id, "synthetic");
+    }
 
     #[test]
     fn command_parser_rejects_unknown_operations_and_fields() {
@@ -1036,6 +1412,36 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<Request>(request).is_err());
         }
+    }
+
+    #[test]
+    fn connect_exchange_parser_accepts_metadata_only() {
+        assert!(
+            serde_json::from_value::<Request>(json!({
+                "op": "connect_exchange",
+                "endpoint": "https://mail.example.test/EWS/Exchange.asmx",
+                "username": "CORP\\alice",
+                "mailbox": "alice@example.test"
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<Request>(json!({
+                "op": "connect_exchange",
+                "endpoint": "https://mail.example.test/EWS/Exchange.asmx",
+                "username": "CORP\\alice",
+                "mailbox": "alice@example.test",
+                "password": "secret"
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<Request>(json!({
+                "op": "discover_exchange",
+                "email": "alice@example.test"
+            }))
+            .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1152,6 +1558,163 @@ mod tests {
         assert_eq!(bootstrap["agent"]["mode"], "mock-exchange-safe-fixture");
     }
 
+    #[test]
+    fn list_items_returns_unique_conversation_ids_and_aggregates_threads() {
+        use mail_agent_store::{ItemRecord, Store, StoreKey};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            Store::open(
+                dir.path().join("mail.db"),
+                &StoreKey::from_passphrase("test-key-not-secret"),
+            )
+            .unwrap(),
+        );
+        let message = |id: &str, received: i64, read: bool| ItemRecord {
+            id: id.to_owned(),
+            folder_id: "inbox".to_owned(),
+            conversation_id: Some("thread-a".to_owned()),
+            subject: "Re: plan".to_owned(),
+            received_at: Some(received),
+            is_read: read,
+            ..ItemRecord::default()
+        };
+        store
+            .upsert_items(&[
+                message("m1", 100, true),
+                message("m2", 300, false),
+                message("m3", 200, false),
+                ItemRecord {
+                    id: "m4".to_owned(),
+                    folder_id: "inbox".to_owned(),
+                    conversation_id: Some("thread-b".to_owned()),
+                    received_at: Some(250),
+                    ..ItemRecord::default()
+                },
+            ])
+            .unwrap();
+
+        let (items, total) = list_items_from_store(
+            &store,
+            "acc",
+            SearchQuery {
+                folder_id: Some("inbox".to_owned()),
+                ..SearchQuery::default()
+            },
+        )
+        .unwrap();
+
+        let ids: Vec<_> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["thread-a", "thread-b"],
+            "one row per conversation"
+        );
+        assert_eq!(total, 2);
+        assert_eq!(items[0].message_count, 3);
+        assert_eq!(items[0].unread_count, 2);
+    }
+
+    async fn list_inbox(runtime: &Runtime, account_id: &str, inbox_id: &str) -> Value {
+        runtime
+            .dispatch(json!({
+                "op":"list_conversations","accountId":account_id,"folderId":inbox_id,"limit":100
+            }))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sync_now_picks_up_mail_delivered_after_connect() {
+        use mock_exchange::{AuthMode, MockConfig, MockServer};
+
+        let server = MockServer::start(MockConfig {
+            auth: AuthMode::None,
+            ..MockConfig::default()
+        })
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open_with_secrets(
+            dir.path().into(),
+            Arc::new(mail_agent_secrets::MemoryStore::default()),
+        )
+        .unwrap();
+        let connected = runtime
+            .dispatch(json!({"op":"connect_mock", "endpoint": server.endpoint().as_str()}))
+            .await
+            .unwrap();
+        let inbox_id = connected["inboxId"].as_str().unwrap().to_owned();
+        let bootstrap = runtime.dispatch(json!({"op":"bootstrap"})).await.unwrap();
+        let account_id = bootstrap["accounts"][0]["id"].as_str().unwrap().to_owned();
+        let before = list_inbox(&runtime, &account_id, &inbox_id).await;
+        let before_total = before["total"].as_u64().unwrap();
+
+        server
+            .exchange()
+            .deliver_message("inbox", "Arrived after connect", "2026-12-09T10:00:00Z");
+
+        // Nothing changes until a sync is requested.
+        assert_eq!(
+            list_inbox(&runtime, &account_id, &inbox_id).await["total"],
+            before_total
+        );
+
+        let synced = runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
+        assert_eq!(synced["sync"]["status"], "idle");
+
+        let after = list_inbox(&runtime, &account_id, &inbox_id).await;
+        assert_eq!(after["total"], before_total + 1);
+        assert_eq!(
+            after["items"][0]["subject"], "Arrived after connect",
+            "the new message is the newest row"
+        );
+        assert_eq!(after["items"][0]["unreadCount"], 1);
+
+        // A second sync with nothing new keeps the list unchanged.
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            list_inbox(&runtime, &account_id, &inbox_id).await["total"],
+            before_total + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn flagging_reports_that_it_is_unsupported_instead_of_an_invalid_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open_with_secrets(
+            dir.path().into(),
+            Arc::new(mail_agent_secrets::MemoryStore::default()),
+        )
+        .unwrap();
+        let error = runtime
+            .dispatch(json!({"op":"toggle_flag","accountId":"a","ids":["i"]}))
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Flagging messages is not supported yet");
+    }
+
+    #[tokio::test]
+    async fn sync_now_fails_cleanly_when_not_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open_with_secrets(
+            dir.path().into(),
+            Arc::new(mail_agent_secrets::MemoryStore::default()),
+        )
+        .unwrap();
+        let error = runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap_err();
+        assert_eq!(error, "Mailbox is not connected");
+    }
+
     #[tokio::test]
     async fn connects_to_mock_and_opens_encrypted_store() {
         use mock_exchange::{AuthMode, MockConfig, MockServer};
@@ -1178,6 +1741,13 @@ mod tests {
         let bootstrap = runtime.dispatch(json!({"op":"bootstrap"})).await.unwrap();
         let account_id = bootstrap["accounts"][0]["id"].as_str().unwrap();
         let inbox_id = result["inboxId"].as_str().unwrap();
+        let inbox_folder = bootstrap["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|folder| folder["id"] == inbox_id)
+            .expect("inbox folder");
+        assert_eq!(inbox_folder["kind"], "inbox");
         let page = runtime
             .dispatch(json!({"op":"list_conversations","accountId":account_id,"folderId":inbox_id}))
             .await
@@ -1203,6 +1773,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after["message"]["unread"], true);
+        // List rows are addressed by conversation id; actions must accept it.
+        let by_conversation = runtime
+            .dispatch(json!({"op":"mark_read","accountId":account_id,"ids":[conversation_id]}))
+            .await
+            .unwrap();
+        assert!(by_conversation["updated"].as_u64().unwrap() >= 1);
         let draft = json!({
             "accountId": account_id,
             "to": [{"email": "recipient@example.test", "name": "Test Recipient"}],

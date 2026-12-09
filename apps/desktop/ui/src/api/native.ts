@@ -21,7 +21,13 @@ export function isTauri(): boolean {
 export async function nativeMailCommand<K extends MailRequest['op']>(
   request: Extract<MailRequest, { op: K }>,
 ): Promise<MailResponseMap[K]> {
-  return invoke<MailResponseMap[K]>('mail_command', { request });
+  try {
+    return await invoke<MailResponseMap[K]>('mail_command', { request });
+  } catch (error) {
+    // Tauri rejects with the native message as a plain string, not an Error.
+    if (typeof error === 'string' && error) throw new Error(error);
+    throw error;
+  }
 }
 
 /** Export for the shell/window plumbing; commands live behind their own capability. */

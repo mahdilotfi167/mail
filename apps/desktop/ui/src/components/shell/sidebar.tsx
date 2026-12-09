@@ -88,7 +88,7 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
 
   const openFolder = (folderId: string) => {
     clearSelection();
-    navigate(`/mail/${folderId}`);
+    navigate(`/mail/${encodeURIComponent(folderId)}`);
     onClose?.();
   };
 

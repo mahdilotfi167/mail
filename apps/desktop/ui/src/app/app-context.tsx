@@ -157,13 +157,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [showOnboarding, setShowOnboardingState] = useState(() => {
-    try {
-      return localStorage.getItem('mailagent:onboarding:v1') === 'pending';
-    } catch {
-      return false;
-    }
-  });
+  // Onboarding is decided by the backend (bootstrap.onboarding.complete), not by
+  // a stored flag. Starting false avoids flashing the wizard before bootstrap.
+  const [showOnboarding, setShowOnboardingState] = useState(false);
   const [pendingApproval, setPendingApproval] = useState<Approval | undefined>(undefined);
   const [currentThreadId, setCurrentThreadId] = useState<string | undefined>(undefined);
 
@@ -173,10 +169,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
       replaceSettings(bootstrap.data.settings);
       setPendingApproval(bootstrap.data.agent.approval);
     }
+    // The backend is the source of truth for sign-in. A saved session restores
+    // at launch, so a connected account must leave onboarding even when an older
+    // browser flag still says it is pending.
     if (bootstrap.data && !bootstrap.data.onboarding.complete) {
       setShowOnboardingState(true);
+    } else if (bootstrap.data?.onboarding.complete) {
+      setShowOnboardingState(false);
+      try {
+        localStorage.setItem('mailagent:onboarding:v1', 'complete');
+      } catch {
+        /* ignore */
+      }
     }
-  }, [bootstrap.data, replaceSettings]);
+    // The initial active account is a mock id. Adopt the first real account once
+    // the backend reports one, so list requests target the signed-in mailbox.
+    const first = bootstrap.data?.accounts[0];
+    if (first && !bootstrap.data?.accounts.some((account) => account.id === activeAccountId)) {
+      setActiveAccountIdState(first.id);
+    }
+  }, [bootstrap.data, replaceSettings, activeAccountId]);
 
   const toast = useCallback((message: string, options?: Omit<Toast, 'id' | 'message'>) => {
     const id = Math.random().toString(36).slice(2);
