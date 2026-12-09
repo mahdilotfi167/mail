@@ -3,7 +3,7 @@ use rusqlite::{Connection, params};
 use crate::{StoreResult, now_millis};
 
 /// Ordered migrations. Never edit a released migration; add a new entry.
-const MIGRATIONS: &[(i64, &str)] = &[(1, V1), (2, V2), (3, V3)];
+const MIGRATIONS: &[(i64, &str)] = &[(1, V1), (2, V2), (3, V3), (4, V4)];
 
 /// Items synced before conversation ids were requested have no
 /// `conversation_id`. Clearing the sync cursors makes the next sync re-read
@@ -13,6 +13,20 @@ const V2: &str = "DELETE FROM sync_state;";
 /// Items synced before `DateTimeReceived` was requested have no received time,
 /// so the inbox could not be sorted by date. Re-read every folder once.
 const V3: &str = "DELETE FROM sync_state;";
+
+/// The reader now stores Exchange recipients, the unique body, quoted parts and
+/// attachment metadata next to the full body. Bodies are fetched on demand, so
+/// clearing them only forces a re-fetch that repopulates the new columns.
+const V4: &str = r#"
+ALTER TABLE items ADD COLUMN reply_to_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE bodies ADD COLUMN unique_html TEXT;
+ALTER TABLE bodies ADD COLUMN unique_text TEXT;
+ALTER TABLE bodies ADD COLUMN parts_json TEXT;
+ALTER TABLE bodies ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+DELETE FROM bodies;
+-- Stale body text must not keep matching in search until the re-fetch.
+UPDATE item_fts SET body_text = '';
+"#;
 
 const V1: &str = r#"
 CREATE TABLE folders (
@@ -172,7 +186,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v3_clears_cursors_of_a_store_last_opened_at_v2() {
+    fn v4_clears_bodies_and_keeps_items() {
         let mut connection = Connection::open_in_memory().expect("memory db");
         connection.execute_batch(V1).expect("v1 schema");
         connection
@@ -180,7 +194,8 @@ mod tests {
                 "CREATE TABLE schema_migrations (
                     version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
                  INSERT INTO schema_migrations VALUES (1, 0), (2, 0);
-                 INSERT INTO sync_state VALUES ('folder', 'inbox', 'state-1', 0);",
+                 INSERT INTO sync_state VALUES ('folder', 'inbox', 'state-1', 0);
+                 INSERT INTO items (id, folder_id, subject) VALUES ('i1', 'inbox', 'Keep me');",
             )
             .expect("v2 store");
 
@@ -195,7 +210,34 @@ mod tests {
             })
             .unwrap();
         assert_eq!(cursors, 0, "one full resync must be forced");
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
+
+        // Bodies are cleared so the next read repopulates the new columns.
+        let bodies: i64 = connection
+            .query_row("SELECT COUNT(*) FROM bodies", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(bodies, 0);
+        let columns: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('bodies') WHERE name IN \
+                 ('unique_html', 'unique_text', 'parts_json', 'version')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 4);
+        let reply_column: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name = 'reply_to_json'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reply_column, 1);
+        let items: i64 = connection
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(items, 1, "the migration must not touch synced headers");
 
         connection
             .execute(

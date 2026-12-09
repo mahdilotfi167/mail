@@ -227,7 +227,7 @@ export function ApprovalSheet({
 
       <DialogFooter className="shrink-0">
         <div className="flex items-center gap-2">
-          <Button variant="secondary" disabled={busy} onClick={() => void decide('deny')}>
+          <Button variant="secondary" disabled={disabled} onClick={() => void decide('deny')}>
             <X className="size-4" /> {t('Deny')} <span className="text-2xs opacity-70">Esc</span>
           </Button>
           {!isExpired && !stale ? <span className="text-2xs text-content-default-secondary">{t('Expires in {time}', { time: countdown })}</span> : null}

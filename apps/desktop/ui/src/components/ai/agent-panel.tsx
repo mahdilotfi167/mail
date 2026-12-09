@@ -55,6 +55,17 @@ export function AgentPanel({ width, overlay = false, onClose, full = false }: { 
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
   }, [thread?.messages.length]);
 
+  useEffect(() => {
+    const onSelection = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      if (typeof detail === 'string' && detail.trim()) {
+        setText(`Explain this from the message:\n\n“${detail.trim().slice(0, 2000)}”`);
+      }
+    };
+    document.addEventListener('mailagent:ask-selection', onSelection);
+    return () => document.removeEventListener('mailagent:ask-selection', onSelection);
+  }, []);
+
   const messageOpen = route.name === 'mail' && Boolean(route.conversationId);
   const provider = settings.providers.find((item) => item.configured);
   const model = settings.defaultModel ?? provider?.model;

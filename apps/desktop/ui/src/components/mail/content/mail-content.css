@@ -1,0 +1,226 @@
+/*
+ * Styles inside the mail shadow root. The document's @font-face and custom
+ * properties are global, so the bundled Inter/Vazirmatn and the theme tokens
+ * are already available here.
+ */
+:host {
+  display: block;
+  min-width: 0;
+  contain: content;
+  position: relative;
+  overflow: clip;
+  color: var(--content-default-primary);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+.mail-root {
+  font-family: var(--font-content);
+  font-size: 1em;
+  line-height: 1.6;
+  color: var(--content-default-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.mail-root[dir='rtl'] {
+  text-align: start;
+}
+
+.mail-root p,
+.mail-root div,
+.mail-root ul,
+.mail-root ol,
+.mail-root blockquote,
+.mail-root table,
+.mail-root pre,
+.mail-root h1,
+.mail-root h2,
+.mail-root h3,
+.mail-root h4,
+.mail-root h5,
+.mail-root h6 {
+  margin: 0 0 12px;
+}
+
+.mail-root p:last-child,
+.mail-root div:last-child {
+  margin-bottom: 0;
+}
+
+.mail-root h1 {
+  font-size: 1.45em;
+  line-height: 1.3;
+  font-weight: 700;
+}
+
+.mail-root h2 {
+  font-size: 1.25em;
+  line-height: 1.3;
+  font-weight: 700;
+}
+
+.mail-root h3,
+.mail-root h4,
+.mail-root h5,
+.mail-root h6 {
+  font-size: 1.1em;
+  line-height: 1.35;
+  font-weight: 600;
+}
+
+.mail-root ul,
+.mail-root ol {
+  padding-inline-start: 1.5em;
+}
+
+.mail-root li {
+  margin-bottom: 4px;
+}
+
+.mail-root a {
+  color: var(--content-brand-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+
+.mail-root a:hover {
+  text-decoration-thickness: 2px;
+}
+
+.mail-root a[data-mail-link='external'] {
+  cursor: pointer;
+}
+
+.mail-root blockquote {
+  margin-inline: 0;
+  padding: 8px 12px;
+  border-inline-start: 3px solid var(--border-default-secondary);
+  background: var(--surface-default-secondary);
+  border-radius: 6px;
+  color: var(--content-default-secondary);
+}
+
+.mail-root hr {
+  border: 0;
+  border-top: 1px solid var(--border-default-secondary);
+  margin: 16px 0;
+}
+
+.mail-root pre,
+.mail-root code,
+.mail-root tt,
+.mail-root kbd,
+.mail-root samp {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+
+.mail-root pre {
+  white-space: pre-wrap;
+  background: var(--surface-default-secondary);
+  border-radius: 6px;
+  padding: 10px 12px;
+  overflow-x: auto;
+}
+
+.mail-root .mail-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  margin-bottom: 12px;
+}
+
+.mail-root table {
+  border-collapse: collapse;
+  max-width: 100%;
+}
+
+.mail-root th,
+.mail-root td {
+  border: 1px solid var(--border-default-secondary);
+  padding: 6px 8px;
+  text-align: start;
+  vertical-align: top;
+}
+
+.mail-root th {
+  background: var(--surface-default-secondary);
+  font-weight: 600;
+}
+
+.mail-root img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+}
+
+.mail-root img[data-mail-image] {
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.mail-root img[data-mail-image='remote']:not([src]) {
+  min-width: 120px;
+  min-height: 72px;
+  border: 1px dashed var(--border-default-primary);
+  background: var(--surface-default-secondary);
+  color: var(--content-default-secondary);
+  font-family: var(--font-ui);
+  font-size: 11px;
+}
+
+.mail-root img[data-mail-image='remote']:not([src])::after {
+  content: '▧';
+  display: inline-flex;
+  width: 100%;
+  height: 100%;
+  min-height: 72px;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.55;
+}
+
+.mail-root img[data-mail-image='cid']:not([src]) {
+  min-width: 40px;
+  min-height: 20px;
+  background: var(--surface-default-secondary);
+  border-radius: 4px;
+}
+
+.mail-root [data-mail-design='fragile'],
+.mail-root[data-mail-design='fragile'] {
+  background: var(--surface-reader-paper);
+  color: var(--content-reader-paper);
+  padding: 24px;
+  border: 1px solid var(--border-default-secondary);
+  border-radius: 12px;
+}
+
+.mail-root[data-mail-design='dark'] {
+  padding: 16px;
+  border: 1px solid var(--border-default-secondary);
+  border-radius: 12px;
+}
+
+.mail-root[data-mail-paper='true'] {
+  background: var(--surface-reader-paper);
+  color: var(--content-reader-paper);
+  padding: 24px;
+  border: 1px solid var(--border-default-secondary);
+  border-radius: 12px;
+}
+
+.mail-root [dir='rtl'] {
+  text-align: start;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mail-root * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

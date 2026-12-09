@@ -65,7 +65,7 @@ export function ApprovalApp() {
             // The sheet re-renders with the next pending approval.
             setDecided(null);
           } else {
-            window.setTimeout(() => window.close(), 900);
+            window.setTimeout(() => window.close(), 2500);
           }
         }}
       />

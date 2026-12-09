@@ -14,6 +14,7 @@ import type {
   Contact,
   ConversationSummary,
   Folder,
+  MailContent,
   MailMessage,
   Settings,
   SyncState,
@@ -217,15 +218,15 @@ Sara
 > On Monday, Mina wrote:
 > The attached sheet has the latest forecast. Nothing is final until Sara signs off.`;
 
-const richHtml = `<div class="paper">
-  <h2>Q4 budget review — final draft</h2>
+const richHtml = `<div class="paper" style="background-color:rgb(255, 255, 255);color:rgb(37, 48, 53);padding:16px">
+  <h2 style="color:rgb(11, 79, 156)">Q4 budget review — final draft</h2>
   <p>Mina, here is the revision we discussed. The table below reflects the numbers from Tuesday's call.</p>
-  <table><thead><tr><th>Line</th><th>Q4</th><th>Change</th></tr></thead>
-  <tbody><tr><td>Travel</td><td>42,000</td><td>+4,200</td></tr>
-  <tr><td>Contractors</td><td>96,000</td><td>-8,000</td></tr>
+  <table><thead><tr><th style="background-color:rgb(238, 244, 251)">Line</th><th style="background-color:rgb(238, 244, 251)">Q4</th><th style="background-color:rgb(238, 244, 251)">Change</th></tr></thead>
+  <tbody><tr><td>Travel</td><td>42,000</td><td style="color:rgb(0, 119, 91)">+4,200</td></tr>
+  <tr><td>Contractors</td><td>96,000</td><td style="color:rgb(180, 35, 24)">-8,000</td></tr>
   <tr><td><strong>Total</strong></td><td><strong>138,000</strong></td><td><strong>-3,800</strong></td></tr></tbody></table>
   <p>Please review the highlighted rows. I can send the signed version once finance confirms the exchange rate.</p>
-  <p class="muted">Sent from Outlook</p>
+  <p class="muted" style="color:rgb(88, 115, 129)">Sent from Outlook</p>
 </div>`;
 
 const faText = `سلام مینا،
@@ -248,7 +249,37 @@ function attachment(name: string, size: number, mime = 'application/octet-stream
     size,
     mime,
     kind,
+    inline: false,
+    contentId: /image\//.test(mime) && name.startsWith('logo') ? name : undefined,
     dangerous: /\.(exe|js|scr|bat|msi|ps1|vbs|lnk)$/i.test(name),
+  };
+}
+
+/** Build the reader content from a fixture that only declares a body. */
+export function contentFromBody(body: MailMessage['body']): MailContent {
+  if (body.text) {
+    const splitAt = body.text.search(/\n{2,}>\s?/);
+    if (splitAt > 0) {
+      const unique = body.text.slice(0, splitAt).trim();
+      const quotedText = body.text
+        .slice(splitAt)
+        .replace(/^\n{2,}>\s?/, '')
+        .replace(/\n>\s?/g, '\n');
+      return {
+        text: unique,
+        split: 'heuristic',
+        quoted: [{
+          headers: { to: [], cc: [] },
+          text: quotedText,
+        }],
+      };
+    }
+  }
+  return {
+    html: body.html,
+    text: body.text,
+    split: 'none',
+    quoted: [],
   };
 }
 
@@ -258,6 +289,7 @@ export const attachments = {
   invite: attachment('invite.ics', 2_048, 'text/calendar', 'calendar'),
   image: attachment('mockup.png', 384_000, 'image/png', 'image'),
   script: attachment('update.ps1', 4_096, 'text/plain', 'file'),
+  logo: { ...attachment('logo.png', 6_048, 'image/png', 'image'), inline: true, contentId: 'logo@1x' },
 };
 
 interface Seed {
@@ -277,13 +309,17 @@ const base = {
 };
 
 function message(input: Partial<MailMessage> & Pick<MailMessage, 'id' | 'conversationId' | 'from' | 'subject' | 'receivedAt'>): MailMessage {
+  const body = input.body ?? { mode: 'text', text: bodyText };
   return {
     ...base,
     to: [contacts.mina],
     cc: [],
     bcc: [],
+    replyTo: [],
+    isMe: input.from.email === 'mina@bluteam.ir',
     preview: '',
-    body: { mode: 'text', text: bodyText },
+    body,
+    content: input.content ?? contentFromBody(body),
     attachments: [],
     ...input,
   };
@@ -347,7 +383,24 @@ const faMessages: MailMessage[] = [
     preview: 'تصاویر را دوباره بررسی کردم.',
     receivedAt: ago(2 * HOUR),
     unread: true,
-    body: { mode: 'text', text: 'سلام،\n\nتصاویر را دوباره بررسی کردم. دو مورد در حالت تاریک کنتراست کافی ندارد.\n\nرضا' },
+    attachments: [attachments.logo],
+    body: {
+      mode: 'paper',
+      html: `<div dir="rtl"><p>سلام مینا،</p><p>تصاویر را دوباره بررسی کردم. دو مورد در حالت تاریک کنتراست کافی ندارد.</p><p>لوگوی جدید را هم پیوست کردم.</p><p><img src="cid:logo@1x" alt="لوگو"></p><p>رضا</p></div>`,
+    },
+    content: {
+      split: 'heuristic',
+      html: `<div dir="rtl"><p>سلام مینا،</p><p>تصاویر را دوباره بررسی کردم. دو مورد در حالت تاریک کنتراست کافی ندارد.</p><p>لوگوی جدید را هم پیوست کردم.</p><p><img src="cid:logo@1x" alt="لوگو"></p><p>رضا</p></div>`,
+      text: 'سلام مینا، تصاویر را دوباره بررسی کردم. دو مورد در حالت تاریک کنتراست کافی ندارد. لوگوی جدید را هم پیوست کردم. رضا',
+      quoted: [
+        {
+          headers: { from: contacts.roya, sent: 'سه‌شنبه، ۱۷ آذر ۱۴۰۵، ۱۰:۴۰', to: [contacts.mina], cc: [], subject: 'به‌روزرسانی اطلس — نسخهٔ فارسی' },
+          text: 'گزارش این هفته آماده است. سه نکته باقی مانده…',
+          html: '<div dir="rtl"><p>گزارش این هفته آماده است. سه نکته باقی مانده.</p></div>',
+        },
+      ],
+    },
+    isMe: false,
   }),
 ];
 

@@ -7,6 +7,8 @@ use tauri::Manager;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             commands::mail::mail_command,
             commands::approval::approval_list,
@@ -18,8 +20,16 @@ pub fn run() {
             commands::windows::focus_approval_window,
             commands::windows::open_main_window,
             commands::windows::emit_shell_intent,
+            commands::attachments::get_attachment_bytes,
+            commands::attachments::save_attachment,
+            commands::attachments::save_attachments,
+            commands::attachments::open_attachment,
+            commands::attachments::open_external_url,
+            commands::attachments::load_remote_images,
+            commands::attachments::set_trusted_image_sender,
         ])
         .setup(|app| {
+            commands::attachments::cleanup_open_dir();
             let data_dir = app
                 .path()
                 .app_data_dir()

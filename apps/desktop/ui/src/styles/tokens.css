@@ -71,6 +71,7 @@
   --surface-hover: #f7f9fa;
   --surface-selected: #edf4fc;
   --surface-reader-paper: #ffffff;
+  --content-reader-paper: #253035;
   --surface-ai-secondary: #f2f1f9;
   --content-ai-primary: #5b3db5;
   --border-ai: #c9bff0;
@@ -188,6 +189,7 @@
   --surface-hover: #222831;
   --surface-selected: #1e2f45;
   --surface-reader-paper: #ffffff;
+  --content-reader-paper: #253035;
   --surface-ai-secondary: #2e2b40;
   --content-ai-primary: #cbbaf7;
   --border-ai: #4a3f7a;
@@ -230,6 +232,7 @@
   --content-negative-primary: #d6002a;
   --content-positive-primary: #00775b;
   --border-default-primary: #718e9c;
+  --content-reader-paper: #253035;
   --border-default-secondary: #e4eaec;
   color-scheme: light;
 }

@@ -15,6 +15,7 @@ evidence for the architecture gates (R1–R7) is tracked in
 | [0005](0005-sqlite-sqlcipher.md) | SQLite with FTS5 and SQLCipher at rest | Accepted, conditional on R3 |
 | [0006](0006-agent-build-vs-buy.md) | Buy the provider layer, build the agent loop and persistence | Accepted |
 | [0007](0007-swappable-agent-engine.md) | Engine-neutral `agent-api` and a conformance adoption gate | Accepted |
+| [0008](0008-in-app-mail-rendering.md) | In-app mail rendering in a Shadow DOM | Accepted |
 
 ## Rules
 

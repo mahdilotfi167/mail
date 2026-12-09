@@ -26,9 +26,9 @@ const FOLDER_COLUMNS: &str = "id, parent_id, display_name, folder_class, change_
 const ITEM_COLUMNS: &str = "i.id, i.folder_id, i.conversation_id, i.subject, i.sender_name, \
     i.sender_address, i.to_json, i.cc_json, i.bcc_json, i.received_at, i.sent_at, i.is_read, \
     i.is_draft, i.has_attachments, i.importance, i.categories_json, i.change_key, i.preview, \
-    i.size_bytes";
+    i.size_bytes, i.reply_to_json";
 
-const ITEM_COLUMN_COUNT: usize = 19;
+const ITEM_COLUMN_COUNT: usize = 20;
 
 const ATTACHMENT_COLUMNS: &str = "id, item_id, name, content_type, size_bytes, is_inline, \
     content_id, content_hash, cache_path";
@@ -334,11 +334,37 @@ impl Store {
         Ok(())
     }
 
+    /// Atomically persist a fetched message: merged header fields, the body and
+    /// its attachment metadata.
+    ///
+    /// `fetch_details` gets these from one Exchange `GetItem`, so they must
+    /// become visible together. Header fields the fetch did not return (or
+    /// returned empty) keep the sync-owned value.
+    pub fn put_details(
+        &self,
+        item: &ItemRecord,
+        body: &MessageBody,
+        attachments: &[AttachmentRecord],
+    ) -> StoreResult<()> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let merged = match get_item_tx(&transaction, &item.id)? {
+            Some(existing) => merge_fetched_item(existing, item, !attachments.is_empty()),
+            None => item.clone(),
+        };
+        upsert_item_tx(&transaction, &merged)?;
+        put_body_tx(&transaction, body)?;
+        replace_attachments_tx(&transaction, &item.id, attachments)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn get_body(&self, item_id: &str) -> StoreResult<Option<MessageBody>> {
         let connection = self.lock()?;
         Ok(connection
             .query_row(
-                "SELECT item_id, html, text, fetched_at FROM bodies WHERE item_id = ?1",
+                "SELECT item_id, html, text, unique_html, unique_text, parts_json, version, \
+                 fetched_at FROM bodies WHERE item_id = ?1",
                 [item_id],
                 row_to_body,
             )
@@ -1158,6 +1184,66 @@ fn upsert_folder_tx(transaction: &Transaction<'_>, folder: &FolderRecord) -> Sto
     Ok(())
 }
 
+fn get_item_tx(transaction: &Transaction<'_>, id: &str) -> StoreResult<Option<ItemRecord>> {
+    let sql = format!("SELECT {ITEM_COLUMNS} FROM items i WHERE i.id = ?1");
+    Ok(transaction
+        .query_row(&sql, [id], |row| row_to_item(row, 0))
+        .optional()?)
+}
+
+/// Keeps sync-owned header fields when a detail fetch returns empty values.
+fn merge_fetched_item(
+    existing: ItemRecord,
+    fetched: &ItemRecord,
+    has_attachments: bool,
+) -> ItemRecord {
+    ItemRecord {
+        id: fetched.id.clone(),
+        folder_id: if fetched.folder_id.trim().is_empty() {
+            existing.folder_id
+        } else {
+            fetched.folder_id.clone()
+        },
+        conversation_id: fetched.conversation_id.clone().or(existing.conversation_id),
+        subject: if fetched.subject.trim().is_empty() {
+            existing.subject
+        } else {
+            fetched.subject.clone()
+        },
+        sender: fetched.sender.clone().or(existing.sender),
+        to: if fetched.to.is_empty() {
+            existing.to
+        } else {
+            fetched.to.clone()
+        },
+        cc: if fetched.cc.is_empty() {
+            existing.cc
+        } else {
+            fetched.cc.clone()
+        },
+        bcc: if fetched.bcc.is_empty() {
+            existing.bcc
+        } else {
+            fetched.bcc.clone()
+        },
+        reply_to: fetched.reply_to.clone(),
+        received_at: fetched.received_at.or(existing.received_at),
+        sent_at: fetched.sent_at.or(existing.sent_at),
+        is_read: fetched.is_read,
+        is_draft: existing.is_draft || fetched.is_draft,
+        has_attachments: has_attachments || existing.has_attachments,
+        importance: fetched.importance.clone().or(existing.importance),
+        categories: if fetched.categories.is_empty() {
+            existing.categories
+        } else {
+            fetched.categories.clone()
+        },
+        change_key: fetched.change_key.clone().or(existing.change_key),
+        preview: fetched.preview.clone().or(existing.preview),
+        size_bytes: fetched.size_bytes.or(existing.size_bytes),
+    }
+}
+
 fn upsert_item_tx(transaction: &Transaction<'_>, item: &ItemRecord) -> StoreResult<()> {
     let (sender_name, sender_address) = match &item.sender {
         Some(participant) => (participant.name.clone(), Some(participant.address.clone())),
@@ -1167,9 +1253,10 @@ fn upsert_item_tx(transaction: &Transaction<'_>, item: &ItemRecord) -> StoreResu
         "INSERT INTO items \
          (id, folder_id, conversation_id, subject, sender_name, sender_address, to_json, \
           cc_json, bcc_json, received_at, sent_at, is_read, is_draft, has_attachments, \
-          importance, categories_json, change_key, preview, size_bytes, is_deleted) \
+          importance, categories_json, change_key, preview, size_bytes, reply_to_json, \
+          is_deleted) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-          ?17, ?18, ?19, 0) \
+          ?17, ?18, ?19, ?20, 0) \
          ON CONFLICT(id) DO UPDATE SET folder_id = excluded.folder_id, \
           conversation_id = excluded.conversation_id, subject = excluded.subject, \
           sender_name = excluded.sender_name, sender_address = excluded.sender_address, \
@@ -1178,7 +1265,8 @@ fn upsert_item_tx(transaction: &Transaction<'_>, item: &ItemRecord) -> StoreResu
           is_read = excluded.is_read, is_draft = excluded.is_draft, \
           has_attachments = excluded.has_attachments, importance = excluded.importance, \
           categories_json = excluded.categories_json, change_key = excluded.change_key, \
-          preview = excluded.preview, size_bytes = excluded.size_bytes, is_deleted = 0",
+          preview = excluded.preview, size_bytes = excluded.size_bytes, \
+          reply_to_json = excluded.reply_to_json, is_deleted = 0",
         params![
             item.id,
             item.folder_id,
@@ -1198,7 +1286,8 @@ fn upsert_item_tx(transaction: &Transaction<'_>, item: &ItemRecord) -> StoreResu
             serde_json::to_string(&item.categories)?,
             item.change_key,
             item.preview,
-            item.size_bytes
+            item.size_bytes,
+            serde_json::to_string(&item.reply_to)?,
         ],
     )?;
     rebuild_fts_tx(transaction, &item.id)?;
@@ -1304,10 +1393,22 @@ fn append_participant(output: &mut String, name: Option<&str>, address: Option<&
 
 fn put_body_tx(transaction: &Transaction<'_>, body: &MessageBody) -> StoreResult<()> {
     transaction.execute(
-        "INSERT INTO bodies (item_id, html, text, fetched_at) VALUES (?1, ?2, ?3, ?4) \
+        "INSERT INTO bodies (item_id, html, text, unique_html, unique_text, parts_json, \
+          version, fetched_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
          ON CONFLICT(item_id) DO UPDATE SET html = excluded.html, text = excluded.text, \
-         fetched_at = excluded.fetched_at",
-        params![body.item_id, body.html, body.text, body.fetched_at],
+          unique_html = excluded.unique_html, unique_text = excluded.unique_text, \
+          parts_json = excluded.parts_json, version = excluded.version, \
+          fetched_at = excluded.fetched_at",
+        params![
+            body.item_id,
+            body.html,
+            body.text,
+            body.unique_html,
+            body.unique_text,
+            body.parts_json,
+            body.version,
+            body.fetched_at
+        ],
     )?;
     rebuild_fts_tx(transaction, &body.item_id)?;
     Ok(())
@@ -1414,6 +1515,7 @@ fn row_to_item(row: &Row<'_>, base: usize) -> rusqlite::Result<ItemRecord> {
         change_key: row.get(base + 16)?,
         preview: row.get(base + 17)?,
         size_bytes: row.get(base + 18)?,
+        reply_to: json_column(row, base + 19)?,
     })
 }
 
@@ -1422,7 +1524,11 @@ fn row_to_body(row: &Row<'_>) -> rusqlite::Result<MessageBody> {
         item_id: row.get(0)?,
         html: row.get(1)?,
         text: row.get(2)?,
-        fetched_at: row.get(3)?,
+        unique_html: row.get(3)?,
+        unique_text: row.get(4)?,
+        parts_json: row.get(5)?,
+        version: row.get(6)?,
+        fetched_at: row.get(7)?,
     })
 }
 

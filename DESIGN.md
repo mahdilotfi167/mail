@@ -275,7 +275,10 @@ Button, IconButton, Input, Textarea, Select, Combobox, Checkbox, Switch, RadioGr
 |---|---|---|
 | `MessageRow` | `mail/message-row.tsx` | §7.3.2 |
 | `ConversationView` | `mail/conversation-view.tsx` | §7.4 |
-| `MailBodyFrame` | `mail/mail-body-frame.tsx` | §7.4.3 |
+| `MailContent` | `mail/content/mail-content.tsx` | Shadow-DOM sanitized body, unique content + quoted cards (§7.4.3, ADR-0008) |
+| `MessageCard` | `mail/message-card.tsx` | One message in the thread: header, details, body, quoted history and its own attachments (§7.4.2) |
+| `QuotedHistory` | `mail/quoted-history.tsx` | "N earlier messages" pill and compact quoted cards |
+| `MailBodyFrame` | `mail/mail-body-frame.tsx` | Sandboxed "View original" escape hatch only |
 | `RecipientChip` | `mail/recipient-chip.tsx` | Avatar (20 px), display name in `<bdi>`, and on hover a card with the address, the "External" badge (§6.4) and actions (Copy, New message, Show messages) |
 | `RecipientField` | `mail/recipient-field.tsx` | A tokenizing input: typing gives suggestions from local contacts and `ResolveNames`. Enter, comma, Tab or semicolon commits a chip. Pasting a list makes several chips. Invalid addresses become chips with a `negative` border and an error tooltip |
 | `AttachmentTile` | `mail/attachment-tile.tsx` | 220 × 56: file-type icon, name (middle-truncated, keeping the extension), size, and on hover Open / Save / Ask AI. Dangerous types (`.exe`, `.js`, `.scr`, `.bat`, `.msi`, `.ps1`, `.vbs`, `.lnk`) show a warning icon and need a confirmation to open |
@@ -413,30 +416,31 @@ Done: "You're all set." with three suggestion chips that open the agent panel wi
 
 Reply, Reply all, Forward | Archive, Delete, Move to, Flag, Categorize, Mark unread | More (Print, View source, Open in new window, Report junk, Block sender) | on the inline-end: "Ask AI" (`Sparkles`, opens the agent panel with this message attached as context) and previous/next arrows (`k`/`j`).
 
-#### 7.4.2 Header
+#### 7.4.2 Header and message cards
 
-- **Subject:** `text-xl` weight 500, with its own `dir`. Category chips and the flag follow on the same line if they fit.
-- **Sender block:** avatar 40, display name (weight 500), address in `content-default-secondary` (in `<bdi>`, mono only when hovered), the External badge when it applies, and the date and time on the inline-end ("Tue, Dec 8, 10:42" through `Intl`).
-- **Recipients:** "to me, Sara, +3" collapsed. Clicking expands To, Cc and Bcc as `RecipientChip`s.
+- **Thread header:** subject (`text-xl`, weight 500, its own `dir`), category chips, flag, a participant facepile, the message count and an attachment chip that scrolls to the first attachment row. It sticks and condenses after scrolling past it.
+- **One message card per message**, including the latest:
+  - *Collapsed:* avatar 32, sender (bold when unread), "to … · cc …", a preview from the unique text, a paperclip when files are attached, and the time.
+  - *Expanded:* sender, address in `<bdi>` (mono on hover), the External badge, and a recipients line with a details disclosure (From, Reply-To, To, Cc, Bcc, Date, Subject when it differs, Importance). People are `RecipientChip`s with a hover card.
+  - *Actions per card:* Reply, Reply all and Forward target that message; More has View original, Original colors, Copy text, Print this message and Collapse.
+  - *Body, quoted history and attachments belong to that card.* A single-message thread renders flat, with no border.
 - **Warnings**, each a full-width banner (40 px, tinted, with an icon, text and action):
   - Remote content blocked (§7.4.3).
   - "This message is from outside your organization" with the External badge, when the setting is on.
   - Display name / address mismatch: "The sender's name looks like {name}, but the address is {address}." (negative tint). Show it when a display name contains an email address different from the sending address.
-- **AI summary block** (§8.2), between the header and the body.
-- **Attachments:** a wrapping row of `AttachmentTile`s, with "Save all" and "Ask AI about attachments" on the inline-end.
+- **AI summary block** (§8.2): shown only when a real summary exists. Fixture text is never shown on a real thread.
+- **Attachments:** image attachments form a 96 px thumbnail strip with a lightbox; files use redesigned `AttachmentTile`s with Save all and Ask AI on the inline-end.
 
-#### 7.4.3 Body (`MailBodyFrame`)
+#### 7.4.3 Body (`MailContent`)
 
-- The body is loaded in an `<iframe sandbox>` **without** `allow-scripts`, `allow-same-origin`, `allow-forms` or `allow-popups`, with `src="mail://<account>/<item>/body"` (the custom scheme from PLAN-platform §5.3). The iframe auto-sizes to its content height (the host measures it through a size message from the protocol handler; no scripts in the frame).
+- Sanitized mail renders in a **Shadow DOM** inside the reader (ADR-0008), not in an iframe. The app's `@font-face` and custom properties inherit into the shadow tree, so mail uses Inter/Vazirmatn and the theme tokens. The shadow boundary keeps mail CSS out of the app and Tailwind out of mail.
+- **Defense in depth:** native allowlist (`crates/sanitize`), webview re-sanitization with DOMPurify, `script-src 'self'`, a CSS property/value allowlist, `contain: content; overflow: clip` on the host, and a navigation guard. A sandboxed iframe remains only for "View original".
 - **Plain-text mail:** rendered with `--font-content`, `text-content`, preserving line breaks, with per-paragraph direction. Quoted lines (`>` prefixes) become a collapsible quote block.
-- **HTML mail, two modes:**
-  - **Adaptive** (plain or simple HTML with no background colors or images): restyled to theme colors, so it follows dark mode.
-  - **Paper** (rich HTML): rendered on `surface-reader-paper` (always white) inside a 12 px-radius card with a hairline border and 24 px padding, in both themes. Never invert colors.
-  - The setting "Show rich mail in dark mode" (Off by default) applies a conservative restyle instead of paper mode. It is labeled experimental.
-- **Remote content** (images, fonts, CSS from the internet) is blocked by default. The banner says "Pictures in this message are hidden to protect your privacy." with actions **Show pictures** (this message only) and **Always show from {sender}**. Allowed images load through the `mail://proxy/` route (PLAN-platform §5.3).
-- **Links:** hovering a link shows its real URL in a status bubble at the bottom inline-start of the window (like a browser's status bar), with the domain in weight 700. Clicking a link opens a confirmation popover if the visible text looks like a URL that differs from the real target: "This link goes to {real-domain}, not {shown-domain}." with Open anyway / Cancel. All links open in the system browser.
-- **Quoted history** in replies collapses into a "··· Show quoted text" button.
-- **Zoom:** ⌘+ / ⌘− / ⌘0 zoom the body only, 50–200%.
+- **HTML mail:** the unique part is shown by default. A deterministic splitter keeps the unique content and moves quoted history into compact cards; quotes that duplicate another message card are hidden. **Mail appearance** (Settings) and the per-message "Original colors" action choose between matching the app theme and the sender's original palette. The adaptive transform classifies the mail's own design, flips light canvases in dark mode, snaps neutrals to tokens, and enforces WCAG contrast. Images are never recolored.
+- **Remote content** (images, fonts, CSS from the internet) is blocked by default. The banner says "Pictures in this message are hidden to protect your privacy." with actions **Show pictures** (this message only) and **Always show from {sender}**. Allowed images load through the native proxy; no cookies, no referrer, image-only, size-capped. Inline `cid:` images come from attachment bytes as `blob:` URLs.
+- **Links:** hovering a link shows its real URL in a status bubble at the bottom inline-start of the window (like a browser's status bar), with the domain in weight 700. Clicking a link opens a confirmation popover if the visible text looks like a URL that differs from the real target: "This link goes to {real-domain}, not {shown-domain}." with Open anyway / Cancel. All links open in the system browser after native re-validation; `mailto:` opens the composer.
+- **Quoted history** in replies collapses into a "··· N earlier messages" pill. Expanding shows compact quoted cards with avatar, time and To/Cc chips, never raw "From: … Sent: …" text.
+- **Zoom:** ⌘+ / ⌘− / ⌘0 scale the content's font size (not CSS zoom), 50–200%.
 - Text selection inside the body offers a small floating "Ask AI" button (§8.3).
 
 #### 7.4.4 Meeting invitation card

@@ -83,9 +83,17 @@ pub fn item_xml(mailbox: &Mailbox, item: &ItemRecord, base_shape: &str, body_typ
         ));
     }
 
+    if let Some(unique) = &item.unique_body {
+        xml.push_str(&format!(
+            "<t:UniqueBody BodyType=\"{}\">{}</t:UniqueBody>",
+            escape(&item.body_type),
+            escape(unique)
+        ));
+    }
     if let Some((name, address)) = &item.from {
         xml.push_str(&mailbox_wrapper("From", name.as_deref(), address));
     }
+    xml.push_str(&mailboxes_xml("ReplyTo", &item.reply_to));
     xml.push_str(&mailboxes_xml("ToRecipients", &item.to));
     xml.push_str(&mailboxes_xml("CcRecipients", &item.cc));
     xml.push_str(&mailboxes_xml("BccRecipients", &item.bcc));

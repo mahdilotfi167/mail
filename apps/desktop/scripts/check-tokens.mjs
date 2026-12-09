@@ -24,6 +24,9 @@ function lineOf(source, index) {
 function check(path) {
   const rel = relative(root, path);
   if (rel === 'styles/tokens.css' || rel.endsWith('tokens.css')) return;
+  // The CSS allowlist has to name physical properties because sender mail uses
+  // them; those strings are policy data, not component styling.
+  const policyFile = rel.endsWith('mail/content/sanitize.ts');
   const source = readFileSync(path, 'utf8');
 
   for (const [label, pattern] of [
@@ -38,6 +41,7 @@ function check(path) {
     while ((match = pattern.exec(source))) {
       // Allow hex inside CSS variables in the mail frame fallbacks only.
       if (rel.includes('mail-body-frame') && label === 'raw hex colour') continue;
+      if (policyFile && label.startsWith('physical')) continue;
       failures.push(`${rel}:${lineOf(source, match.index)} ${label}: ${match[0]}`);
     }
   }

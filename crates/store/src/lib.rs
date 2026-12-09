@@ -45,6 +45,10 @@ pub use outbox::{
 };
 pub use search::{SearchHit, SearchQuery, SearchResult};
 pub use store::{MAX_CONVERSATION_ITEMS, Store};
+
+/// Current on-disk body schema. A cached body with a lower version is fetched
+/// again instead of being shown with missing reader fields.
+pub const CURRENT_BODY_VERSION: i64 = 2;
 pub use sync::{SyncBatch, SyncChange, SyncCursor, SyncOutcome, SyncScope};
 
 use std::time::{SystemTime, UNIX_EPOCH};

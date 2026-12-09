@@ -1,8 +1,31 @@
 # Plan: email detail view that feels native
 
-Status: proposal, not started. Scope: the reader (`apps/desktop/ui/src/components/mail/reader.tsx`,
+Status: implemented (phases 0–5). Scope: the reader (`apps/desktop/ui/src/components/mail/reader.tsx`,
 `mail-body-frame.tsx`, `attachment-tile.tsx`) and the native data behind it
 (`crates/sanitize`, `crates/app-runtime/src/{sync,presentation,lib}.rs`, `crates/ews`, `crates/store`).
+
+Implementation notes (differences from the proposal):
+
+- `cid:` sources are rewritten to `data-cid` rather than `data-attachment-id`;
+  the UI matches them to attachment `contentId`. Remote sources become
+  `data-remote-src` with no `src`.
+- Exchange `UniqueBody` is used only when the deterministic splitter also finds
+  a boundary and the server text looks like a prefix of the full body. This is
+  stricter than "use the server value whenever it is non-empty" so a bad server
+  value can never hide quoted history.
+- The remote-image proxy rejects loopback, private, link-local and multicast
+  addresses (SSRF guard), refuses redirects, and caps each image at 5 MB.
+- The Tauri commands are implemented in `apps/desktop/src-tauri/src/commands/attachments.rs`.
+  This environment has no WebKitGTK development package, so the Tauri shell
+  itself was not compiled here; `cargo test --workspace` (which excludes it)
+  and the UI gates were run.
+- The Tauri `on_navigation` guard is documented in ADR-0008 as the end state
+  for a programmatically created window. The current config-created main window
+  relies on interception plus native command validation and the unchanged
+  `script-src 'self'`, because changing window creation could not be compiled
+  or verified in this environment.
+- The read-only live Exchange check for `item:UniqueBody` is still pending the
+  user's go-ahead; the mock and unit tests cover the request and parsing.
 
 Goal: a message should read like part of the app. It should use the app's fonts, direction rules,
 theme and components, and the user should not feel they are looking at a foreign web page in a box.

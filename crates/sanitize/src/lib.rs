@@ -31,6 +31,7 @@
 mod dom;
 mod format;
 mod html;
+mod quote;
 mod text;
 
 use std::borrow::Cow;
@@ -39,6 +40,9 @@ pub use format::{
     is_arabic_presentation_form, is_unsafe_format_char, normalize_arabic_presentation_forms,
     strip_unsafe_format_chars,
 };
+pub use quote::{HeuristicSplit, QuotedHeaders, QuotedPart, SplitKind, split_quoted_html};
+
+use html::sanitize_body;
 
 /// A sanitized mail body in both display and model-friendly forms.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -84,6 +88,163 @@ impl Sanitizer {
     pub fn to_text(&self, input: &str) -> String {
         html::sanitize_body(input).text
     }
+}
+
+/// A quoted history block after sanitization.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SanitizedQuotedPart {
+    /// Allowlisted HTML for the quoted message.
+    pub html: String,
+    /// Plain text of [`Self::html`].
+    pub text: String,
+    /// Headers parsed from the quoted block, when it had a labelled header.
+    pub headers: QuotedHeaders,
+}
+
+/// The sanitized unique content plus the sanitized quoted history below it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MailContentParts {
+    /// The full sanitized body, before any split.
+    pub full_html: String,
+    /// Plain text of the full body, before any split.
+    pub full_text: String,
+    /// The reader-facing unique HTML.
+    pub unique_html: String,
+    /// Plain text of the unique part.
+    pub unique_text: String,
+    /// Quoted history, newest first.
+    pub quoted: Vec<SanitizedQuotedPart>,
+    /// Where the unique part came from.
+    pub split: SplitKind,
+}
+
+/// Splits and sanitizes one message body.
+///
+/// `server_unique` is Exchange's `item:UniqueBody` HTML when the server
+/// returned it. The server value is used only when the deterministic splitter
+/// also found a quote boundary and the server text looks like a prefix of the
+/// full body; otherwise the heuristic split or the full body wins. That keeps a
+/// mis-split from hiding the only real content.
+pub fn sanitize_mail(raw_html: &str, server_unique: Option<&str>) -> MailContentParts {
+    let full = sanitize_body(raw_html);
+    let heuristic = split_quoted_html(raw_html);
+    let server = server_unique
+        .map(sanitize_body)
+        .filter(|body| server_unique_is_usable(&body.text, &full.text));
+
+    let (unique, quoted_raw, split) = match (server, heuristic) {
+        (Some(server), Some(heuristic)) => (server, heuristic.quoted, SplitKind::Server),
+        (Some(server), None) => {
+            // Exchange found a boundary but the HTML has no marker we know.
+            // Keep the rest as text-only history so it is never lost.
+            let quoted = remainder_after(&server.text, &full.text)
+                .map(|rest| {
+                    vec![QuotedPart {
+                        html: text_to_paragraphs(&rest),
+                        headers: quote::parse_headers_from_remainder(&rest),
+                    }]
+                })
+                .unwrap_or_default();
+            (server, quoted, SplitKind::Server)
+        }
+        (None, Some(heuristic)) => (
+            sanitize_body(&heuristic.unique_html),
+            heuristic.quoted,
+            SplitKind::Heuristic,
+        ),
+        (None, None) => (full.clone(), Vec::new(), SplitKind::None),
+    };
+
+    let quoted: Vec<SanitizedQuotedPart> = quoted_raw
+        .into_iter()
+        .filter_map(|part| {
+            let body = sanitize_body(&part.html);
+            if body.text.trim().is_empty() {
+                return None;
+            }
+            Some(SanitizedQuotedPart {
+                html: body.html,
+                text: body.text,
+                headers: part.headers,
+            })
+        })
+        .collect();
+
+    // Never hide the only real content. If the unique part lost its letters
+    // and is a sliver of the full body, keep the full body instead.
+    let unique_lacks_letters = !unique.text.chars().any(char::is_alphabetic);
+    let unique_is_sliver = unique.text.len().saturating_mul(100) < full.text.len();
+    let full_has_letters = full.text.chars().any(char::is_alphabetic);
+    if split != SplitKind::None && unique_lacks_letters && unique_is_sliver && full_has_letters {
+        return MailContentParts {
+            full_html: full.html.clone(),
+            full_text: full.text.clone(),
+            unique_html: full.html,
+            unique_text: full.text,
+            quoted,
+            split: SplitKind::None,
+        };
+    }
+
+    MailContentParts {
+        full_html: full.html,
+        full_text: full.text,
+        unique_html: unique.html,
+        unique_text: unique.text,
+        quoted,
+        split,
+    }
+}
+
+/// Whether Exchange's unique body can be trusted for this message.
+///
+/// It must be non-empty, start the same way as the full body, be shorter than
+/// it, and not contain a header block itself. Exchange sometimes gives up and
+/// returns the whole thread; showing that would print the headers as content.
+fn server_unique_is_usable(server_text: &str, full_text: &str) -> bool {
+    let server = normalized_text(server_text);
+    let full = normalized_text(full_text);
+    if server.is_empty() || server.chars().count() >= full.chars().count() {
+        return false;
+    }
+    if quote::contains_header_block(server_text) {
+        return false;
+    }
+    let probe: String = server.chars().take(120).collect();
+    full.contains(&probe)
+}
+
+/// The part of the full text that follows the server's unique text, starting
+/// at the next header block. `None` when no such block exists.
+fn remainder_after(server_text: &str, full_text: &str) -> Option<String> {
+    let server_len = normalized_text(server_text).chars().count();
+    let lines: Vec<&str> = full_text.lines().collect();
+    let mut seen = 0usize;
+    for (index, line) in lines.iter().enumerate() {
+        if seen + 1 >= server_len && quote::starts_with_header_block(&lines[index..].join("\n")) {
+            let rest = lines[index..].join("\n");
+            return (!rest.trim().is_empty()).then_some(rest);
+        }
+        seen += line.split_whitespace().collect::<Vec<_>>().join(" ").chars().count() + 1;
+    }
+    None
+}
+
+fn text_to_paragraphs(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let escaped = line
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            format!("<p>{escaped}</p>")
+        })
+        .collect()
+}
+
+fn normalized_text(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Sanitizes an HTML fragment with the default policy.
@@ -175,22 +336,27 @@ mod tests {
     }
 
     #[test]
-    fn removes_images_and_event_handlers() {
+    fn keeps_images_but_removes_event_handlers_and_remote_sources() {
         let html = sanitize_html(
             r#"<img src="https://tracker/pixel.gif" onerror="alert(1)">
                <p onmouseover="steal()">text</p>"#,
         );
-        assert!(!html.contains("img"));
+        assert!(html.contains("<img"));
+        assert!(html.contains(r#"data-remote-src="https://tracker/pixel.gif""#));
+        assert!(!html.contains(r#"<img src="https://tracker"#));
         assert!(!html.contains("onerror"));
         assert!(!html.contains("onmouseover"));
-        assert!(!html.contains("tracker"));
         assert!(html.contains("<p>text</p>"));
     }
 
     #[test]
-    fn strips_style_class_and_id() {
+    fn keeps_bounded_styles_and_strips_class_and_id() {
         assert_eq!(
             sanitize_html(r#"<p style="color:red" class="x" id="y">text</p>"#),
+            r#"<p style="color:red">text</p>"#
+        );
+        assert_eq!(
+            sanitize_html(r#"<p style="position:fixed">text</p>"#),
             "<p>text</p>"
         );
     }
@@ -350,7 +516,7 @@ mod tests {
             assert!(!combined.contains("onerror"), "{payload}");
             assert!(!combined.contains("<script"), "{payload}");
             assert!(!combined.contains("javascript:"), "{payload}");
-            assert!(!combined.contains("<img"), "{payload}");
+            assert!(!combined.contains("<img src"), "{payload}");
             assert!(!combined.contains("<iframe"), "{payload}");
         }
     }
@@ -379,6 +545,55 @@ mod tests {
     }
 
     #[test]
+    fn splits_and_sanitizes_a_reply_chain() {
+        let raw = r#"
+            <p>Thanks, I will check the travel line.</p>
+            <div id="divRplyFwdMsg">
+              <p>From: Sara &lt;sara@example.test&gt;<br>
+              Sent: Tuesday<br>
+              To: Mina &lt;mina@example.test&gt;<br>
+              Subject: Budget</p>
+              <p style="color:red" onclick="steal()">Previous message.</p>
+            </div>"#;
+        let parts = sanitize_mail(raw, None);
+        assert_eq!(parts.split, SplitKind::Heuristic);
+        assert!(parts.unique_text.contains("travel line"));
+        assert!(!parts.unique_html.contains("Previous message"));
+        assert!(!parts.unique_html.contains("onclick"));
+        assert!(!parts.quoted[0].html.contains("onclick"));
+        assert!(parts.quoted[0].html.contains("color:red"));
+        assert_eq!(
+            parts.quoted[0].headers.from.as_deref(),
+            Some("Sara <sara@example.test>")
+        );
+    }
+
+    #[test]
+    fn uses_server_unique_only_when_it_agrees_with_the_split() {
+        let raw = r#"<p>My reply.</p>
+            <div id="divRplyFwdMsg"><p>From: A<br>Sent: B<br>To: C<br>Subject: D</p>
+            <p>History.</p></div>"#;
+        let parts = sanitize_mail(raw, Some("<p>My reply.</p>"));
+        assert_eq!(parts.split, SplitKind::Server);
+        assert_eq!(parts.unique_text, "My reply.");
+
+        // A server value that is not in the full body is ignored.
+        let parts = sanitize_mail(raw, Some("<p>Something else.</p>"));
+        assert_eq!(parts.split, SplitKind::Heuristic);
+    }
+
+    #[test]
+    fn keeps_the_full_body_when_no_boundary_is_found() {
+        let parts = sanitize_mail(
+            "<p>Only one paragraph.</p>",
+            Some("<p>Only one paragraph.</p>"),
+        );
+        assert_eq!(parts.split, SplitKind::None);
+        assert_eq!(parts.quoted.len(), 0);
+        assert!(parts.unique_html.contains("Only one paragraph"));
+    }
+
+    #[test]
     fn sanitize_text_only_removes_formatting_characters() {
         assert_eq!(sanitize_text("hello\u{202E}"), "hello");
         assert_eq!(sanitize_text("سلام\u{200C}دنیا"), "سلام\u{200C}دنیا");
@@ -402,5 +617,87 @@ mod tests {
 
         // The model copy still removes invisible formatting.
         assert_eq!(sanitize_text_for_model("x\u{202E}y"), "xy");
+    }
+
+    // Shapes below are anonymised copies of structures seen on a live Exchange
+    // mailbox: OWA wraps the whole chain in a reference container, and
+    // Exchange sometimes returns the whole thread as the "unique" body.
+    const OWA_WRAPPED: &str = r#"<html><body>
+<div id="mail-editor-reference-message-container"><div id="mail-editor-reference-message-body">
+<div id="divRplyFwdMsg" dir="rtl"><span><b><br></b></span></div>
+<div id="divRplyFwdMsg" dir="rtl"><span><br></span><div>درود</div><div>لطفا بررسی شود.</div><div>سپاس</div></div>
+<div id="divRplyFwdMsg" dir="ltr"><span><b>From:</b> Mehdi Lotfi<br>
+<b>Sent:</b> Sunday, November 8, 2026 8:35:57 PM<br>
+<b>To:</b> Reza Akbari<br>
+<b>Cc:</b> Morteza T<br>
+<b>Subject:</b> \u{200C}صورت جلسه</span><div>x</div></div>
+<div id="divtagdefaultwrapper" dir="ltr"><p>با سلام و احترام</p><p>پیرو جلسه روز شنبه نیازمندی ها به شرح زیر است.</p></div>
+</div></div></body></html>"#;
+
+    #[test]
+    fn splits_owa_chain_whose_first_block_is_a_header() {
+        let parts = sanitize_mail(OWA_WRAPPED, None);
+        assert_eq!(parts.split, SplitKind::Heuristic);
+        assert!(parts.unique_text.contains("لطفا بررسی شود"));
+        assert!(!parts.unique_text.contains("From:"));
+        assert!(!parts.unique_text.contains("پیرو جلسه"));
+        assert_eq!(parts.quoted.len(), 1);
+        assert_eq!(parts.quoted[0].headers.from.as_deref(), Some("Mehdi Lotfi"));
+        assert!(parts.quoted[0].text.contains("پیرو جلسه"));
+    }
+
+    #[test]
+    fn server_unique_wins_even_when_no_marker_is_found() {
+        let full = "<html><body><p>Thanks, done.</p><p>From: Sara<br>Sent: Today<br>To: Mina<br>Subject: Budget</p><p>Older text here.</p></body></html>";
+        let unique = "<html><body><p>Thanks, done.</p></body></html>";
+        let parts = sanitize_mail(full, Some(unique));
+        assert_eq!(parts.split, SplitKind::Server);
+        assert_eq!(parts.unique_text.trim(), "Thanks, done.");
+        assert!(!parts.unique_text.contains("From:"));
+    }
+
+    #[test]
+    fn rejects_a_server_unique_that_is_the_whole_thread() {
+        let thread = "<html><body><p>My reply.</p><div id=\"divRplyFwdMsg\"><p>From: Sara<br>Sent: Today<br>To: Mina<br>Subject: Budget</p></div><p>Old text.</p></body></html>";
+        // Same length as the full body, and still containing the headers.
+        let parts = sanitize_mail(thread, Some(thread));
+        assert_eq!(parts.split, SplitKind::Heuristic);
+        assert!(!parts.unique_text.contains("From:"));
+        assert!(parts.unique_text.contains("My reply"));
+        assert!(parts.quoted[0].text.contains("Old text"));
+    }
+
+    #[test]
+    fn rejects_a_longer_server_unique_with_headers() {
+        let full = "<html><body><p>Reply.</p><p>From: A<br>Sent: S<br>To: B<br>Subject: X</p><p>Old.</p></body></html>";
+        let unique = "<html><body><p>Reply.</p><p>From: A<br>Sent: S<br>To: B<br>Subject: X</p><p>Old.</p><p>Extra padding so it is longer than the body.</p></body></html>";
+        let parts = sanitize_mail(full, Some(unique));
+        assert_ne!(parts.split, SplitKind::Server);
+        assert!(!parts.unique_text.contains("From:"));
+    }
+
+    #[test]
+    fn splits_a_chain_into_one_part_per_message() {
+        let html = r#"<html><body><p>درود، مرسی.</p>
+<div style="border-top:solid 1pt"><p><b>From:</b> Reza A<br><b>Sent:</b> Monday<br><b>To:</b> Mehdi<br><b>Subject:</b> Re: Plan</p></div>
+<p>پاسخ رضا به پیام اول.</p>
+<div style="border-top:solid 1pt"><p><b>From:</b> Mehdi L<br><b>Sent:</b> Sunday<br><b>To:</b> Reza<br><b>Subject:</b> Plan</p></div>
+<p>پیام اول مهدی.</p></body></html>"#;
+        let parts = sanitize_mail(html, None);
+        assert_eq!(parts.unique_text.trim(), "درود، مرسی.");
+        assert_eq!(parts.quoted.len(), 2);
+        assert_eq!(parts.quoted[0].headers.from.as_deref(), Some("Reza A"));
+        assert!(parts.quoted[0].text.contains("پاسخ رضا"));
+        assert!(!parts.quoted[0].text.contains("پیام اول مهدی"));
+        assert_eq!(parts.quoted[1].headers.from.as_deref(), Some("Mehdi L"));
+        assert!(parts.quoted[1].text.contains("پیام اول مهدی"));
+    }
+
+    #[test]
+    fn a_forward_with_leading_headers_is_not_hidden() {
+        let html = "<html><body><div id=\"divRplyFwdMsg\"><p>From: A<br>Sent: S<br>To: B<br>Subject: X</p></div><p>The forwarded body text.</p></body></html>";
+        let parts = sanitize_mail(html, None);
+        assert_eq!(parts.split, SplitKind::None);
+        assert!(parts.unique_text.contains("The forwarded body text"));
     }
 }

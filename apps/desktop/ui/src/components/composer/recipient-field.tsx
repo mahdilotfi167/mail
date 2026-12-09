@@ -136,9 +136,9 @@ export function RecipientField({
       </div>
       {open && query.trim().length > 0 && suggestions.length > 0 ? (
         <div className="absolute inset-x-12 top-full z-30 mt-1 max-h-64 overflow-y-auto rounded-xl border border-border-default-secondary bg-surface-default-primary p-1 shadow-popover">
-          {suggestions.map((person) => (
+          {suggestions.map((person, index) => (
             <button
-              key={person.email}
+              key={`${person.email}-${index}`}
               type="button"
               onMouseDown={(event) => {
                 event.preventDefault();

@@ -81,7 +81,34 @@ export interface Attachment {
   size: number;
   mime: string;
   kind: 'file' | 'image' | 'calendar' | 'document' | 'archive';
+  /** Inline `cid:` image that is rendered in the body, not listed as a file. */
+  inline: boolean;
+  contentId?: string;
   dangerous?: boolean;
+}
+
+export interface MailContent {
+  /** Sanitized HTML of the unique part only. */
+  html?: string;
+  /** Plain text of the unique part. */
+  text?: string;
+  split: 'server' | 'heuristic' | 'none';
+  /** Quoted history below the unique part, newest first. */
+  quoted: QuotedMessage[];
+}
+
+export interface QuotedMessage {
+  headers: {
+    from?: Contact;
+    sent?: string;
+    to: Contact[];
+    cc: Contact[];
+    subject?: string;
+  };
+  html?: string;
+  text?: string;
+  /** Set when this quote duplicates a message already shown in the thread. */
+  inThreadMessageId?: Id;
 }
 
 export type TriageLabel =
@@ -139,14 +166,19 @@ export interface MailMessage {
   to: Contact[];
   cc: Contact[];
   bcc: Contact[];
+  replyTo: Contact[];
   subject: string;
   preview: string;
   receivedAt: Iso;
+  sentAt?: Iso;
   unread: boolean;
   flagged: boolean;
   categories: CategoryColor[];
   importance: 'normal' | 'high' | 'low';
   body: MailBody;
+  content: MailContent;
+  /** True when the sender address is the connected account. */
+  isMe: boolean;
   attachments: Attachment[];
   externalSender: boolean;
   remoteContent: boolean;

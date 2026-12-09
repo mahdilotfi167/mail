@@ -142,7 +142,13 @@ export function SettingsView() {
                 <Select value={settings.readingPane} onChange={(value) => update({ readingPane: value as Settings['readingPane'] })} options={[{ value: 'right', label: t('Right') }, { value: 'bottom', label: t('Bottom') }, { value: 'off', label: t('Off') }]} />
               </Field>
               <Toggle label={t('Conversation view')} checked={settings.conversationView} onChange={(value) => update({ conversationView: value })} />
-              <Toggle label={t('Show rich mail in dark mode')} description={t('Experimental')} checked={settings.richMailInDark} onChange={(value) => update({ richMailInDark: value })} />
+              <Field label={t('Mail appearance')}>
+                <Segmented
+                  value={settings.richMailInDark ? 'original' : 'theme'}
+                  onChange={(value) => update({ richMailInDark: value === 'original' })}
+                  options={[{ value: 'theme', label: t('Match app theme (recommended)') }, { value: 'original', label: t('Original') }]}
+                />
+              </Field>
             </div>
           ) : null}
 

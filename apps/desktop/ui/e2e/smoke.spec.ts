@@ -11,8 +11,9 @@ test('browser mock: read a message, open the composer and the approval window', 
   await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
   await page.locator('[data-message-id="c-budget"]').click();
   await expect(page.getByRole('article', { name: 'Message' })).toContainText('Q4 budget review');
-  await page.getByRole('button', { name: 'Summarize this thread' }).click();
-  await expect(page.getByText('AI summary')).toBeVisible();
+  await page.getByRole('button', { name: 'Summarize' }).click();
+  // The reader never shows fixture summary text on a real thread.
+  await expect(page.getByText('Sara asks two questions about the Q4 budget and needs a reply before Thursday.')).toHaveCount(0);
 
   await page.keyboard.press('c');
   await expect(page.getByPlaceholder('Write your message…')).toBeVisible();

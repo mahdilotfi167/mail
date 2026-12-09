@@ -24,22 +24,24 @@
 //! with [`SyncSummary::restarted_from_invalid_state`]. The restart is a full
 //! enumeration and is idempotent because item/folder rows are upserted by id.
 //!
-//! Item bodies are deliberately **not** part of synchronization. Headers stay
-//! small; [`SyncEngine::fetch_body`] and [`SyncEngine::ensure_body`] fetch one
-//! body on demand, sanitize it, and store it separately.
+//! Item details are deliberately **not** part of synchronization. Headers stay
+//! small; [`SyncEngine::fetch_details`] and [`SyncEngine::ensure_body`] fetch one
+//! message's body, recipients and attachments on demand.
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 
 use mail_agent_ews::{
-    BodyType, EwsClient, Folder, FolderChange, FolderChangeKind, FolderId, FolderRef, Item,
-    ItemBody, ItemId, ItemShape, MailError, Mailbox, SyncItemsResult, Traversal,
+    BodyType, EwsClient, Folder, FolderChange, FolderChangeKind, FolderId, FolderRef, Item, ItemId,
+    ItemShape, MailError, Mailbox, SyncItemsResult, Traversal,
 };
 use mail_agent_store::{
-    FolderRecord, ItemRecord, MessageBody, Participant, Store, StoreError, SyncBatch, SyncChange,
-    SyncOutcome, SyncScope, now_millis,
+    AttachmentRecord, CURRENT_BODY_VERSION, FolderRecord, ItemRecord, MessageBody, Participant,
+    Store, StoreError, SyncBatch, SyncChange, SyncOutcome, SyncScope, now_millis,
 };
+
+use crate::presentation;
 use serde::{Deserialize, Serialize};
 
 /// The EWS response code that invalidates a persisted sync cursor.
@@ -293,36 +295,55 @@ impl<'a> SyncEngine<'a> {
     // Bodies on demand
     // -----------------------------------------------------------------
 
-    /// Fetch and sanitize one body, always going to Exchange.
+    /// Fetch one message's details and persist them, always going to Exchange.
     ///
-    /// Returns `Ok(None)` when the item no longer exists or has no body. The
-    /// body is stored in `bodies`, separate from the synced header row.
-    pub async fn fetch_body(&mut self, item_id: &str) -> Result<Option<MessageBody>, SyncError> {
+    /// One `GetItem` returns the full body, the unique body, recipients,
+    /// `Reply-To` and attachment metadata. They are written in one transaction
+    /// with the body so the reader never sees half a message.
+    pub async fn fetch_details(&mut self, item_id: &str) -> Result<Option<MessageBody>, SyncError> {
         let item = self
             .client
-            .get_item(
-                &ItemId::new(item_id),
-                ItemShape::all_properties().html_body(),
-            )
+            .get_item(&ItemId::new(item_id), ItemShape::message_detail())
             .await?;
         let Some(item) = item else {
             return Ok(None);
         };
-        let Some(body) = item.body else {
+        let Some(body) = details_body(item_id, &item) else {
             return Ok(None);
         };
 
-        let body = sanitized_body(item_id, body);
-        self.store.put_body(&body)?;
+        let existing = self.store.get_item(item_id)?;
+        let mut header = item_record(
+            &item,
+            existing
+                .as_ref()
+                .map(|row| row.folder_id.as_str())
+                .unwrap_or_default(),
+            existing.as_ref().is_some_and(|row| row.is_draft),
+        );
+        // The list preview must come from the unique part, not from a quoted
+        // "From: … Sent: …" block or an old server preview.
+        if let Some(unique) = body
+            .unique_text
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
+            header.preview = Some(presentation::preview_from_text(unique, 180));
+        }
+        let attachments: Vec<AttachmentRecord> =
+            item.attachments.iter().map(attachment_record).collect();
+        self.store.put_details(&header, &body, &attachments)?;
         Ok(Some(body))
     }
 
-    /// Return the cached body, or fetch it once when missing.
+    /// Return the cached details, or fetch them once when missing or stale.
     pub async fn ensure_body(&mut self, item_id: &str) -> Result<Option<MessageBody>, SyncError> {
-        if let Some(body) = self.store.get_body(item_id)? {
+        if let Some(body) = self.store.get_body(item_id)?
+            && body.version >= CURRENT_BODY_VERSION
+        {
             return Ok(Some(body));
         }
-        self.fetch_body(item_id).await
+        self.fetch_details(item_id).await
     }
 
     // -----------------------------------------------------------------
@@ -629,6 +650,7 @@ fn item_record(item: &Item, folder_id: &str, is_drafts: bool) -> ItemRecord {
         change_key: item.id.change_key.as_ref().map(|key| key.0.clone()),
         preview: item.body_preview.clone(),
         size_bytes: None,
+        reply_to: participants(&item.reply_to),
     }
 }
 
@@ -643,26 +665,114 @@ fn participant(mailbox: &Mailbox) -> Participant {
     }
 }
 
-/// Fetch one body, sanitize it, and keep HTML and plain text separate.
-fn sanitized_body(item_id: &str, body: ItemBody) -> MessageBody {
-    let (html, text) = match body.kind {
+/// Build the reader's body from one `GetItem` result.
+///
+/// HTML bodies are split into the unique part and quoted history. Text bodies
+/// get a synthetic unique part and no quotes.
+fn details_body(item_id: &str, item: &Item) -> Option<MessageBody> {
+    let body = item.body.as_ref()?;
+    let fetched_at = now_millis();
+
+    match body.kind {
         BodyType::Html => {
-            let sanitized = mail_agent_sanitize::sanitize(&body.value);
-            (
-                (!sanitized.html.is_empty()).then_some(sanitized.html),
-                (!sanitized.text.is_empty()).then_some(sanitized.text),
-            )
+            let server_unique = item
+                .unique_body
+                .as_ref()
+                .filter(|unique| unique.kind == BodyType::Html)
+                .map(|unique| unique.value.as_str());
+            let parts = mail_agent_sanitize::sanitize_mail(&body.value, server_unique);
+            Some(MessageBody {
+                item_id: item_id.to_owned(),
+                html: non_empty_owned(parts.full_html.clone()),
+                text: non_empty_owned(parts.full_text.clone()),
+                unique_html: non_empty_owned(parts.unique_html.clone()),
+                unique_text: non_empty_owned(parts.unique_text.clone()),
+                parts_json: Some(presentation::stored_parts_json(&parts)),
+                version: CURRENT_BODY_VERSION,
+                fetched_at,
+            })
         }
         BodyType::Text => {
             let text = mail_agent_sanitize::sanitize_text(&body.value);
-            (None, (!text.is_empty()).then_some(text))
+            let (unique_text, quoted_text) = split_plain_quote(&text);
+            let parts = if quoted_text.is_empty() {
+                presentation::StoredMailParts {
+                    split: "none".to_owned(),
+                    quoted: Vec::new(),
+                }
+            } else {
+                presentation::StoredMailParts {
+                    split: "heuristic".to_owned(),
+                    quoted: vec![presentation::StoredQuotedPart {
+                        html: String::new(),
+                        text: quoted_text,
+                        headers: presentation::StoredQuotedHeaders::default(),
+                    }],
+                }
+            };
+            Some(MessageBody {
+                item_id: item_id.to_owned(),
+                html: None,
+                text: non_empty_owned(text),
+                unique_html: None,
+                unique_text: non_empty_owned(unique_text),
+                parts_json: Some(serde_json::to_string(&parts).ok()?),
+                version: CURRENT_BODY_VERSION,
+                fetched_at,
+            })
         }
+    }
+}
+
+/// Splits plain text at the first line that starts with `>`.
+///
+/// The unique part keeps everything before the quote. A message whose only
+/// quoted line is at the start is left whole so a forward is never hidden.
+fn split_plain_quote(text: &str) -> (String, String) {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let Some(index) = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with('>'))
+    else {
+        return (normalized, String::new());
     };
-    MessageBody {
-        item_id: item_id.to_owned(),
-        html,
-        text,
-        fetched_at: now_millis(),
+    // Interleaved answers (a `>` block followed by more original text) are
+    // not a bottom quote. Keep the whole body so no answer is hidden.
+    if lines[index..].iter().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('>')
+    }) {
+        return (normalized, String::new());
+    }
+    let unique = lines[..index].join("\n").trim().to_owned();
+    let quoted = lines[index..]
+        .iter()
+        .map(|line| line.trim_start().trim_start_matches('>').trim_start())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if unique.is_empty() || !quoted.chars().any(char::is_alphabetic) {
+        return (normalized, String::new());
+    }
+    (unique, quoted)
+}
+
+fn non_empty_owned(value: String) -> Option<String> {
+    (!value.trim().is_empty()).then_some(value)
+}
+
+fn attachment_record(attachment: &mail_agent_ews::Attachment) -> AttachmentRecord {
+    AttachmentRecord {
+        id: attachment.id.as_str().to_owned(),
+        item_id: String::new(),
+        name: attachment.name.clone().unwrap_or_default(),
+        content_type: attachment.content_type.clone(),
+        size_bytes: attachment.size.and_then(|size| i64::try_from(size).ok()),
+        is_inline: attachment.is_inline,
+        content_id: attachment.content_id.clone(),
+        content_hash: None,
+        cache_path: None,
     }
 }
 
@@ -837,11 +947,43 @@ mod tests {
 
         let body = {
             let mut sync = SyncEngine::new(&mut client, &store);
-            sync.fetch_body(&item.id).await.expect("fetch body")
+            sync.fetch_details(&item.id).await.expect("fetch details")
         }
         .expect("body");
         assert!(body.html.as_deref().expect("html").contains("جلسه"));
         assert!(body.text.as_deref().expect("text").contains("جلسه"));
+        assert!(
+            body.unique_text
+                .as_deref()
+                .is_some_and(|text| text.contains("جلسه"))
+        );
+        assert!(
+            body.parts_json
+                .as_deref()
+                .is_some_and(|json| json.contains("quoted"))
+        );
+        assert!(
+            body.html
+                .as_deref()
+                .is_some_and(|html| html.contains("data-cid"))
+        );
+
+        let details = store.get_item(&item.id).expect("item").expect("row");
+        assert_eq!(
+            details.to.first().map(|person| person.address.as_str()),
+            Some("me@example.test")
+        );
+        assert_eq!(
+            details
+                .reply_to
+                .first()
+                .map(|person| person.address.as_str()),
+            Some("team@example.test")
+        );
+        let attachments = store.list_attachments(&item.id).expect("attachments");
+        assert_eq!(attachments.len(), 1);
+        assert!(attachments[0].is_inline);
+        assert_eq!(attachments[0].content_id.as_deref(), Some("logo@1x"));
         assert_eq!(
             store
                 .get_sync_cursor(&scope)
@@ -1125,6 +1267,22 @@ mod tests {
             changes.is_empty(),
             "source-folder delete must not delete the moved copy"
         );
+    }
+
+    #[test]
+    fn splits_plain_text_quotes_without_hiding_answers() {
+        let (unique, quoted) = split_plain_quote("My answer\n\n> Old question\n> More old text");
+        assert_eq!(unique, "My answer");
+        assert!(quoted.contains("Old question"));
+        assert!(quoted.contains("More old text"));
+
+        let (unique, quoted) = split_plain_quote("> Only a quote");
+        assert_eq!(unique, "> Only a quote");
+        assert!(quoted.is_empty());
+
+        let (unique, quoted) = split_plain_quote("Answer one\n> Question\nAnswer two");
+        assert!(unique.contains("Answer two"));
+        assert!(quoted.is_empty());
     }
 
     #[test]

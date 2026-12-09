@@ -5,6 +5,10 @@
   "windows": ["main", "composer", "message-*"],
   "permissions": [
     "core:default",
-    "window-state:default"
+    "window-state:default",
+    "opener:allow-open-url",
+    "opener:allow-open-path",
+    "dialog:allow-save",
+    "dialog:allow-open"
   ]
 }

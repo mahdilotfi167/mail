@@ -1376,7 +1376,7 @@ mod tests {
                 item_id: "m1".to_owned(),
                 html: None,
                 text: None,
-                fetched_at: 0,
+                ..MessageBody::default()
             })
             .unwrap();
         // Remove the row by writing an empty body is not enough; use a fresh item.

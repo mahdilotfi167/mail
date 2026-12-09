@@ -1,12 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
   ArrowLeft,
   ArrowRight,
-  ChevronDown,
-  ChevronUp,
-  Download,
   Flag,
   FolderInput,
   Mail,
@@ -20,18 +17,18 @@ import {
   Sparkles,
   Tag,
   Trash2,
-  X,
 } from 'lucide-react';
-import type { MailMessage } from '@/api/types';
+import type { Contact, MailMessage } from '@/api/types';
 import { useApp } from '@/app/app-context';
 import { useSettings } from '@/app/settings-context';
 import { useI18n } from '@/i18n/i18n';
 import { detectDirection } from '@/i18n/direction';
 import { navigate } from '@/router';
 import { useConversation, useMessageActions } from '@/data/hooks';
+import { isTrustedImageSender, setTrustedImageSender } from '@/api/attachments';
 import { cn } from '@/lib/utils';
 import { Avatar } from '@/components/ui/avatar';
-import { Badge, CategoryChip } from '@/components/ui/badge';
+import { CategoryChip } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
 import { Skeleton } from '@/components/ui/misc';
@@ -39,37 +36,38 @@ import { Tooltip } from '@/components/ui/tooltip';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Dialog, DialogContent, DialogHeader } from '@/components/ui/dialog';
 import { EmptyState } from '@/components/states/empty-state';
-import { AiBlock } from '@/components/ai/ai-block';
-import { MailRefChip } from '@/components/ai/mail-ref-chip';
-import { PrivacyBadge } from '@/components/ai/privacy-badge';
-import { AttachmentTile } from './attachment-tile';
 import { MailBodyFrame } from './mail-body-frame';
-import { MeetingCard } from './meeting-card';
-import { RecipientChip } from './recipient-chip';
+import { MessageCard } from './message-card';
 
 const categoryNames: Record<string, string> = { red: 'Finance', blue: 'Project', teal: 'Travel', purple: 'HR', gray: 'Newsletter', green: 'Personal', orange: 'Travel', yellow: 'FYI', pink: 'Family', brown: 'Work' };
 
+function originalColorsKey(email: string): string {
+  return `mailagent:original-colors:${email.toLowerCase()}`;
+}
+
 export function Reader({ conversationId, folderId }: { conversationId?: string; folderId: string }) {
-  const { t, bdi, date, time, number, list, listTime } = useI18n();
-  const { settings } = useSettings();
+  const { t, bdi, number } = useI18n();
+  const { settings, dark } = useSettings();
   const {
     activeAccountId,
     accounts,
     folders,
+    categories,
     openComposer,
     setAgentOpen,
     toast,
-    selectedIds,
-    reviewApproval,
   } = useApp();
   const query = useConversation(activeAccountId, conversationId ?? null);
   const actions = useMessageActions();
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [recipientsOpen, setRecipientsOpen] = useState(false);
-  const [summaryOpen, setSummaryOpen] = useState(false);
   const [allowedRemote, setAllowedRemote] = useState<Set<string>>(new Set());
+  const [originalColors, setOriginalColors] = useState<Set<string>>(new Set());
   const [zoom, setZoom] = useState(1);
   const [sourceOpen, setSourceOpen] = useState(false);
+  const [originalMessage, setOriginalMessage] = useState<MailMessage | null>(null);
+  const [scrolled, setScrolled] = useState(false);
+  const [focusIndex, setFocusIndex] = useState(0);
+  const scrollRef = useRef<HTMLDivElement>(null);
 
   const summary = query.data?.summary;
   const messages = useMemo(
@@ -78,32 +76,80 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
   );
   const latest = messages.at(-1);
   const folder = folders.find((item) => item.id === folderId);
+  const accountEmail = accounts.find((account) => account.id === activeAccountId)?.email ?? '';
+  const theme = dark ? 'dark' : 'light';
 
   useEffect(() => {
-    setRecipientsOpen(false);
-    setSummaryOpen(messages.length > 4);
-    setAllowedRemote(new Set());
+    const initial = new Set<string>();
+    const trusted = new Set<string>();
+    const original = new Set<string>();
+    for (const message of messages) {
+      if (message.unread || message.id === messages.at(-1)?.id) initial.add(message.id);
+      if (isTrustedImageSender(message.from.email)) trusted.add(message.id);
+      try {
+        const stored = localStorage.getItem(originalColorsKey(message.from.email));
+        if (stored === '1' || (stored === null && settings.richMailInDark)) original.add(message.id);
+      } catch {
+        /* ignore */
+      }
+    }
+    setExpanded(initial);
+    setAllowedRemote(trusted);
+    setOriginalColors(original);
     setZoom(1);
-    setExpanded(new Set());
-  }, [conversationId, messages.length]);
+    setFocusIndex(0);
+    setScrolled(false);
+  }, [conversationId, messages, settings.richMailInDark]);
+
+  const participants = useMemo(() => {
+    const seen = new Map<string, Contact>();
+    for (const message of messages) {
+      for (const person of [message.from, ...message.to, ...message.cc]) {
+        if (person.email.toLowerCase() === accountEmail.toLowerCase()) continue;
+        const key = person.email.toLowerCase();
+        if (!seen.has(key)) seen.set(key, person);
+      }
+    }
+    return [...seen.values()];
+  }, [messages, accountEmail]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey)) return;
-      if (event.key === '+' || event.key === '=') {
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable || /^(input|textarea|select)$/i.test(target.tagName))) return;
+      if (event.metaKey || event.ctrlKey) {
+        if (event.key === '+' || event.key === '=') {
+          event.preventDefault();
+          setZoom((current) => Math.min(2, current + 0.1));
+        } else if (event.key === '-') {
+          event.preventDefault();
+          setZoom((current) => Math.max(0.5, current - 0.1));
+        } else if (event.key === '0') {
+          event.preventDefault();
+          setZoom(1);
+        }
+        return;
+      }
+      if (!messages.length) return;
+      if (event.key === 'n' || event.key === 'p') {
         event.preventDefault();
-        setZoom((current) => Math.min(2, current + 0.1));
-      } else if (event.key === '-') {
-        event.preventDefault();
-        setZoom((current) => Math.max(0.5, current - 0.1));
-      } else if (event.key === '0') {
-        event.preventDefault();
-        setZoom(1);
+        setFocusIndex((current) => {
+          const next = Math.max(0, Math.min(messages.length - 1, current + (event.key === 'n' ? 1 : -1)));
+          const card = scrollRef.current?.querySelector(`[data-message-id="${CSS.escape(messages[next]!.id)}"]`);
+          card?.scrollIntoView({ block: 'nearest' });
+          return next;
+        });
+      } else if (event.key === 'Enter') {
+        const message = messages[focusIndex];
+        if (message) {
+          event.preventDefault();
+          toggleMessage(message.id);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [messages, focusIndex]);
 
   if (!conversationId) {
     return (
@@ -131,7 +177,6 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
     );
   }
 
-  const isExpanded = (message: MailMessage) => message.unread || message.id === latest.id || expanded.has(message.id);
   const toggleMessage = (id: string) => {
     setExpanded((current) => {
       const next = new Set(current);
@@ -143,82 +188,159 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
   const expandAll = () => setExpanded(new Set(messages.map((message) => message.id)));
   const collapseAll = () => setExpanded(new Set());
 
-  const replyDraft = (kind: 'reply' | 'reply-all' | 'forward') => {
-    const subject = kind === 'forward' ? `${t('Forward')}: ${latest.subject}` : latest.subject.startsWith('Re:') ? latest.subject : `Re: ${latest.subject}`;
-    const recipients = kind === 'forward' ? [] : [latest.from];
-    const cc = kind === 'reply-all' ? [...latest.to, ...latest.cc].filter((person) => person.email !== activeAccountId && person.email !== latest.from.email) : [];
-    const quote = latest.body.text ?? (latest.body.html ? latest.body.html.replace(/<[^>]+>/g, ' ').slice(0, 4000) : '');
+  const replyDraft = (kind: 'reply' | 'reply-all' | 'forward', message: MailMessage) => {
+    const subject = kind === 'forward'
+      ? `${t('Forward')}: ${message.subject}`
+      : message.subject.startsWith('Re:') ? message.subject : `Re: ${message.subject}`;
+    const replyTargets = message.replyTo.length ? message.replyTo : [message.from];
+    const recipients = kind === 'forward' ? [] : replyTargets;
+    const cc = kind === 'reply-all'
+      ? [...message.to, ...message.cc]
+        .filter((person) => person.email !== accountEmail && person.email !== message.from.email)
+        .filter((person, index, list) => list.findIndex((other) => other.email === person.email) === index)
+      : [];
+    const quote = message.content.text ?? message.body.text ?? (message.body.html ? message.body.html.replace(/<[^>]+>/g, ' ').slice(0, 4000) : '');
     openComposer({
       inline: true,
-      sourceMessageId: latest.id,
+      sourceMessageId: message.id,
       draft: {
         accountId: activeAccountId,
         to: recipients,
         cc,
         bcc: [],
         subject,
-        body: kind === 'forward' ? `\n\n---------- Forwarded message ----------\n${quote}` : `\n\n> ${quote.replace(/\n/g, '\n> ')}`,
-        attachments: kind === 'forward' ? latest.attachments : [],
-        replyTo: latest.id,
+        body: kind === 'forward'
+          ? `\n\n---------- Forwarded message ----------\n${quote}`
+          : `\n\n> ${quote.replace(/\n/g, '\n> ')}`,
+        attachments: kind === 'forward' ? message.attachments.filter((attachment) => !attachment.inline) : [],
+        replyTo: message.id,
         kind,
       },
     });
   };
 
+  const openMailto = (href: string) => {
+    try {
+      const url = new URL(href);
+      const addresses = decodeURIComponent(url.pathname)
+        .split(',')
+        .map((address) => address.trim())
+        .filter(Boolean);
+      const to: Contact[] = addresses.map((email) => ({ name: email, email }));
+      openComposer({
+        inline: true,
+        draft: {
+          accountId: activeAccountId,
+          to,
+          cc: [],
+          bcc: [],
+          subject: url.searchParams.get('subject') ?? '',
+          body: url.searchParams.get('body') ?? '',
+          attachments: [],
+          kind: 'new',
+        },
+      });
+    } catch {
+      toast(t('Something went wrong.'));
+    }
+  };
+
   const markRead = (read: boolean) => {
-    if (!summary) return;
     void actions.markRead.mutateAsync({ accountId: activeAccountId, ids: [summary.id], read });
     toast(read ? t('Mark read') : t('Mark unread'));
     if (!read) navigate(`/mail/${encodeURIComponent(folderId)}`);
   };
 
   const archive = () => {
-    if (!summary) return;
     void actions.archive.mutateAsync({ accountId: activeAccountId, ids: [summary.id] });
     toast(t('Archived'), { actionLabel: t('Undo') });
     navigate(`/mail/${encodeURIComponent(folderId)}`);
   };
 
   const remove = () => {
-    if (!summary) return;
     void actions.remove.mutateAsync({ accountId: activeAccountId, ids: [summary.id] });
     toast(t('Deleted'), { actionLabel: t('Undo') });
     navigate(`/mail/${encodeURIComponent(folderId)}`);
   };
 
   const flag = () => {
-    if (!summary) return;
     void actions.toggleFlag.mutateAsync({ accountId: activeAccountId, ids: [summary.id] });
     toast(t('Flag'));
   };
 
-  const recipients = latest.to;
-  const others = recipients.filter((person) => person.email !== (accounts.find((item) => item.id === activeAccountId)?.email ?? ''));
-  const recipientsSummary = others.length > 0
-    ? t('to me, {names}', { names: others.slice(0, 2).map((person) => person.name).join(', ') })
-    : t('to me');
+  const moveTo = (target: string) => {
+    void actions.move.mutateAsync({ accountId: activeAccountId, ids: [summary.id], folderId: target });
+    toast(t('Moved'));
+  };
 
-  const displayNameMismatch = (() => {
-    const display = latest.from.name;
-    const match = display.match(/[^\s<>]+@[^\s<>]+\.[^\s<>]+/);
-    return match && match[0].toLowerCase() !== latest.from.email.toLowerCase() ? match[0] : null;
-  })();
+  const categorize = (color: string) => {
+    void actions.categorize.mutateAsync({ accountId: activeAccountId, ids: [summary.id], add: [color] });
+    toast(t('Categorized'));
+  };
+
+  const attachmentCount = messages.reduce((count, message) => count + message.attachments.filter((attachment) => !attachment.inline).length, 0);
+
+  const allowRemote = (message: MailMessage) => {
+    setAllowedRemote((current) => new Set(current).add(message.id));
+  };
+  const trustSender = (message: MailMessage) => {
+    allowRemote(message);
+    void setTrustedImageSender(message.from.email, true);
+    toast(t('Always show from {sender}', { sender: message.from.name }));
+  };
+  const toggleOriginal = (message: MailMessage) => {
+    setOriginalColors((current) => {
+      const next = new Set(current);
+      const enabled = !next.has(message.id);
+      // The choice is remembered per sender, so apply it to that sender's
+      // messages in this thread immediately.
+      for (const item of messages) {
+        if (item.from.email.toLowerCase() !== message.from.email.toLowerCase()) continue;
+        if (enabled) next.add(item.id);
+        else next.delete(item.id);
+      }
+      try {
+        localStorage.setItem(originalColorsKey(message.from.email), enabled ? '1' : '0');
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  };
+
+  const openAgent = (message?: MailMessage) => {
+    setAgentOpen(true);
+    document.dispatchEvent(new CustomEvent('mailagent:agent-context', { detail: message?.id ?? latest.id }));
+  };
 
   return (
-    <article aria-label={t('Message')} className="flex h-full min-w-0 flex-1 flex-col bg-surface-default-primary">
+    <article aria-label={t('Message')} className="flex h-full min-w-0 flex-1 flex-col bg-surface-default-primary" dir="auto">
       <div className="flex h-[var(--toolbar-h)] shrink-0 items-center gap-0.5 border-b border-border-default-secondary px-2">
-        <Tooltip content={t('Reply')}><IconButton label={t('Reply')} onClick={() => replyDraft('reply')}><Reply data-mirror-rtl /></IconButton></Tooltip>
-        <Tooltip content={t('Reply all')}><IconButton label={t('Reply all')} onClick={() => replyDraft('reply-all')}><ReplyAll data-mirror-rtl /></IconButton></Tooltip>
-        <Tooltip content={t('Forward')}><IconButton label={t('Forward')} onClick={() => replyDraft('forward')}><Forward data-mirror-rtl /></IconButton></Tooltip>
+        <Tooltip content={t('Reply')}><IconButton label={t('Reply')} onClick={() => replyDraft('reply', latest)}><Reply data-mirror-rtl /></IconButton></Tooltip>
+        <Tooltip content={t('Reply all')}><IconButton label={t('Reply all')} onClick={() => replyDraft('reply-all', latest)}><ReplyAll data-mirror-rtl /></IconButton></Tooltip>
+        <Tooltip content={t('Forward')}><IconButton label={t('Forward')} onClick={() => replyDraft('forward', latest)}><Forward data-mirror-rtl /></IconButton></Tooltip>
         <span className="mx-1 h-5 w-px bg-border-default-secondary" />
         <Tooltip content={t('Archive')}><IconButton label={t('Archive')} onClick={archive}><Archive /></IconButton></Tooltip>
         <Tooltip content={t('Delete')}><IconButton label={t('Delete')} onClick={remove}><Trash2 /></IconButton></Tooltip>
         <DropdownMenu>
           <DropdownMenuTrigger asChild><IconButton label={t('Move to…')}><FolderInput /></IconButton></DropdownMenuTrigger>
-          <DropdownMenuContent><DropdownMenuItem onSelect={() => toast(t('Moved'))}>{t('Archive')}</DropdownMenuItem><DropdownMenuItem onSelect={() => toast(t('Moved'))}>{t('Projects')}</DropdownMenuItem><DropdownMenuItem onSelect={() => toast(t('Moved'))}>{t('Finance')}</DropdownMenuItem></DropdownMenuContent>
+          <DropdownMenuContent className="max-h-72 overflow-auto">
+            <DropdownMenuLabel>{t('Move to…')}</DropdownMenuLabel>
+            {folders.filter((item) => item.id !== folderId && item.accountId === activeAccountId).map((item) => (
+              <DropdownMenuItem key={item.id} onSelect={() => moveTo(item.id)}>{item.name}</DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
         </DropdownMenu>
         <Tooltip content={t('Flag')}><IconButton label={t('Flag')} onClick={flag} tone={latest.flagged ? 'negative' : 'default'}><Flag className={cn(latest.flagged && 'fill-content-negative-primary')} /></IconButton></Tooltip>
-        <Tooltip content={t('Categorize')}><IconButton label={t('Categorize')} onClick={() => toast(t('Categorized'))}><Tag /></IconButton></Tooltip>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild><IconButton label={t('Categorize')}><Tag /></IconButton></DropdownMenuTrigger>
+          <DropdownMenuContent>
+            <DropdownMenuLabel>{t('Categorize')}</DropdownMenuLabel>
+            {categories.map((category) => (
+              <DropdownMenuItem key={category.id} onSelect={() => categorize(category.color)}>{category.name}</DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
         <Tooltip content={t('Mark unread')}><IconButton label={t('Mark unread')} onClick={() => markRead(false)}><MailOpen /></IconButton></Tooltip>
         <DropdownMenu>
           <DropdownMenuTrigger asChild><IconButton label={t('More')}><MoreHorizontal /></IconButton></DropdownMenuTrigger>
@@ -239,7 +361,7 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
           </DropdownMenuContent>
         </DropdownMenu>
         <div className="ms-auto flex items-center gap-1">
-          <Button variant="soft" size="sm" onClick={() => { setAgentOpen(true); document.dispatchEvent(new CustomEvent('mailagent:agent-context', { detail: latest.id })); }}>
+          <Button variant="soft" size="sm" onClick={() => openAgent(latest)}>
             <Sparkles className="size-4" /> {t('Ask AI')}
           </Button>
           <IconButton label={t('Previous')} size="sm" onClick={() => document.dispatchEvent(new CustomEvent('mailagent:prev-message'))}><ArrowLeft data-mirror-rtl /></IconButton>
@@ -247,168 +369,102 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <header className="border-b border-border-default-secondary px-6 pb-4 pt-5">
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto" onScroll={(event) => setScrolled(event.currentTarget.scrollTop > 48)}>
+        <header className={cn('sticky top-0 z-10 border-b border-border-default-secondary bg-surface-default-primary/95 px-6 backdrop-blur transition-[padding]', scrolled ? 'py-2' : 'pb-4 pt-5')}>
           <div className="flex flex-wrap items-start gap-2">
-            <h1 className="min-w-0 flex-1 text-xl font-medium leading-7" dir={detectDirection(summary.subject)}>{bdi(summary.subject)}</h1>
+            <h1 className={cn('min-w-0 flex-1 font-medium leading-7', scrolled ? 'text-lg' : 'text-xl')} dir={detectDirection(summary.subject)}>{bdi(summary.subject)}</h1>
             <div className="flex shrink-0 items-center gap-1">
               {summary.flagged ? <Flag className="size-4 fill-content-negative-primary text-content-negative-primary" aria-label={t('Flagged')} /> : null}
             </div>
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-1.5">
-            {latest.categories.map((color) => <CategoryChip key={color} name={t(categoryNames[color] ?? 'Category')} color={color} />)}
-          </div>
-          <div className="mt-4 flex items-start gap-3">
-            <Avatar name={latest.from.name} email={latest.from.email} size={40} />
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-base font-medium text-content-default-primary" dir={detectDirection(latest.from.name)}>{bdi(latest.from.name)}</span>
-                {latest.externalSender ? <Badge tone="warning">{t('External')}</Badge> : null}
-                <span className="text-xs text-content-default-secondary" dir="ltr">{bdi(`<${latest.from.email}>`)}</span>
-              </div>
-              <button type="button" onClick={() => setRecipientsOpen((current) => !current)} className="mt-0.5 text-xs text-content-default-secondary hover:text-content-default-primary">
-                {recipientsSummary} <ChevronDown className="inline size-3" />
-              </button>
-              {recipientsOpen ? (
-                <div className="mt-1.5 flex flex-wrap gap-1">
-                  {[latest.from, ...latest.to, ...latest.cc].map((contact) => (
-                    <RecipientChip key={`${contact.email}-${contact.name}`} contact={contact} external={contact.external} compact />
-                  ))}
-                </div>
-              ) : null}
-            </div>
-            <div className="shrink-0 text-end text-xs text-content-default-secondary">
-              <div>{date(latest.receivedAt, { weekday: 'short', month: 'short', day: 'numeric' })}</div>
-              <div>{time(latest.receivedAt)}</div>
-            </div>
-          </div>
-
-          {displayNameMismatch ? (
-            <WarningBanner tone="negative" icon={<AlertTriangle />}>
-              {t("The sender's name looks like {name}, but the address is {address}.", { name: displayNameMismatch, address: latest.from.email })}
-            </WarningBanner>
-          ) : latest.externalSender && settings.warnExternal ? (
-            <WarningBanner tone="warning" icon={<AlertTriangle />}>
-              {t('This message is from outside your organization.')} <Badge tone="warning">{t('External')}</Badge>
-            </WarningBanner>
-          ) : null}
-
-          {latest.remoteContent && latest.body.html && !allowedRemote.has(latest.id) ? (
-            <WarningBanner tone="warning" icon={<AlertTriangle />} action={
-              <span className="flex gap-1">
-                <Button variant="ghost" size="sm" className="h-7 text-current" onClick={() => setAllowedRemote((current) => new Set(current).add(latest.id))}>{t('Show pictures')}</Button>
-                <Button variant="ghost" size="sm" className="h-7 text-current" onClick={() => { setAllowedRemote((current) => new Set(current).add(latest.id)); toast(t('Always show from {sender}', { sender: latest.from.email })); }}>{t('Always show from {sender}', { sender: latest.from.name })}</Button>
+            {summary.categories.map((color) => <CategoryChip key={color} name={t(categoryNames[color] ?? 'Category')} color={color} />)}
+            <span className="text-2xs text-content-default-secondary">{number(messages.length)} {t('messages')}</span>
+            {participants.length ? (
+              <span className="flex items-center gap-1">
+                <span className="flex -space-x-1.5 rtl:space-x-reverse">
+                  {participants.slice(0, 3).map((person) => <Avatar key={person.email} name={person.name} email={person.email} size={18} />)}
+                </span>
+                <span className="text-2xs text-content-default-secondary">
+                  {participants.slice(0, 3).map((person) => person.name || person.email).join(', ')}
+                  {participants.length > 3 ? ` +${participants.length - 3}` : ''}
+                </span>
               </span>
-            }>
-              {t('Pictures in this message are hidden to protect your privacy.')}
-            </WarningBanner>
-          ) : null}
+            ) : null}
+            {attachmentCount ? (
+              <button
+                type="button"
+                onClick={() => scrollRef.current?.querySelector('[data-mail-attachments]')?.scrollIntoView({ block: 'nearest' })}
+                className="inline-flex items-center gap-1 rounded-full border border-border-default-secondary px-2 py-0.5 text-2xs text-content-default-secondary hover:text-content-default-primary"
+              >
+                <Paperclip className="size-3" /> {number(attachmentCount)} {t('attachments')}
+              </button>
+            ) : null}
+            <Button variant="ghost" size="sm" className="h-6 px-1.5 text-2xs" onClick={() => openAgent(latest)}>
+              <Sparkles className="size-3" /> {t('Summarize')}
+            </Button>
+            {folder ? <span className="ms-auto text-2xs text-content-default-secondary">{folder.name}</span> : null}
+          </div>
         </header>
 
-        <div className="mx-auto w-full max-w-[980px] px-6 pb-10 pt-4">
-          <div className="mb-3 flex items-center justify-between">
-            <Button variant="soft" size="sm" onClick={() => setSummaryOpen((current) => !current)}>
-              <Sparkles className="size-4" /> {summaryOpen ? t('Hide details') : t('Summarize this thread')}
-            </Button>
-            <PrivacyBadge provider={settings.providers.find((provider) => provider.configured)?.name} compact />
+        <div className="mx-auto w-full max-w-[980px] px-6 pb-10 pt-3">
+          <div className="space-y-2">
+            {messages.map((message) => (
+              <MessageCard
+                key={message.id}
+                message={message}
+                threadSubject={summary.subject}
+                accountEmail={accountEmail}
+                accountId={activeAccountId}
+                expanded={expanded.has(message.id)}
+                flat={messages.length === 1}
+                theme={theme}
+                zoom={zoom}
+                allowRemoteImages={allowedRemote.has(message.id) || isTrustedImageSender(message.from.email)}
+                originalColors={originalColors.has(message.id)}
+                onToggle={() => toggleMessage(message.id)}
+                onShowRemote={() => allowRemote(message)}
+                onTrustSender={() => trustSender(message)}
+                onToggleOriginal={() => toggleOriginal(message)}
+                onReply={(kind) => replyDraft(kind, message)}
+                onAskAi={() => openAgent(message)}
+                onViewOriginal={() => setOriginalMessage(message)}
+                onToast={toast}
+                onMailto={openMailto}
+                onSelectionAsk={(text) => {
+                  setAgentOpen(true);
+                  document.dispatchEvent(new CustomEvent('mailagent:ask-selection', { detail: text }));
+                }}
+                warnExternal={settings.warnExternal}
+              />
+            ))}
           </div>
-          {summaryOpen ? (
-            <AiBlock label="AI summary" model={settings.defaultModel} className="mb-4" onCopy={() => toast(t('Copied'))} onRegenerate={() => toast(t('Regenerate'))}>
-              <ul className="list-disc space-y-1 ps-4">
-                <li>{t('Sara asks two questions about the Q4 budget and needs a reply before Thursday.')}</li>
-                <li>{t('The travel line already includes the Tehran offsite; the contractor budget can move to Q1.')}</li>
-                <li>{t('The Atlas launch review is Thursday at 12:00 and conflicts with the weekly sync.')}</li>
-              </ul>
-              <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                <span className="text-2xs text-content-default-secondary">{t('Sources')}:</span>
-                {messages.slice(-3).map((message) => (
-                  <MailRefChip key={message.id} mail={{ id: message.id, subject: message.subject, receivedAt: message.receivedAt, participants: [message.from], unreadCount: message.unread ? 1 : 0, folderId }} />
-                ))}
-              </div>
-            </AiBlock>
-          ) : null}
-
-          {latest.meeting ? <div className="mb-4"><MeetingCard meeting={latest.meeting} message={latest} onResponded={() => toast(t('Send response now'))} /></div> : null}
-
-          {latest.attachments.length > 0 ? (
-            <section className="mb-4" aria-label={t('Attachments')}>
-              <div className="mb-1.5 flex items-center gap-2">
-                <h2 className="text-sm font-medium">{t('Attachments')} <span className="text-content-default-secondary">({number(latest.attachments.length)})</span></h2>
-                <div className="ms-auto flex items-center gap-1">
-                  <Button variant="ghost" size="sm" onClick={() => toast(t('Saved'))}><Download className="size-3.5" /> {t('Save all')}</Button>
-                  <Button variant="ghost" size="sm" onClick={() => { setAgentOpen(true); document.dispatchEvent(new CustomEvent('mailagent:agent-context', { detail: latest.id })); }}><Sparkles className="size-3.5" /> {t('Ask AI about attachments')}</Button>
-                </div>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {latest.attachments.map((attachment) => (
-                  <AttachmentTile key={attachment.id} attachment={attachment} onOpen={() => toast(attachment.name)} onSave={() => toast(t('Saved'))} onAskAi={() => setAgentOpen(true)} />
-                ))}
-              </div>
-            </section>
-          ) : null}
-
-          {messages.slice(0, -1).map((message) => {
-            const open = isExpanded(message);
-            return (
-              <section key={message.id} className="mb-2 overflow-hidden rounded-xl border border-border-default-secondary">
-                <button type="button" onClick={() => toggleMessage(message.id)} className="flex min-h-12 w-full items-center gap-2 bg-surface-default-primary px-3 text-start hover:bg-surface-hover">
-                  <Avatar name={message.from.name} email={message.from.email} size={24} />
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-baseline gap-1.5">
-                      <span className={cn('truncate text-sm', message.unread ? 'font-bold' : 'font-medium')} dir={detectDirection(message.from.name)}>{bdi(message.from.name)}</span>
-                      <span className="shrink-0 text-2xs text-content-default-secondary">{listTime(message.receivedAt)}</span>
-                    </span>
-                    <span className="block truncate text-xs text-content-default-secondary" dir={detectDirection(message.preview)}>{bdi(message.preview)}</span>
-                  </span>
-                  {message.unread ? <span className="size-2 rounded-full bg-surface-brand-primary" /> : null}
-                  {open ? <ChevronUp className="size-4 text-content-default-secondary" /> : <ChevronDown className="size-4 text-content-default-secondary" />}
-                </button>
-                {open ? (
-                  <div className="border-t border-border-default-secondary px-4 py-3">
-                    <div className="mb-2 flex items-center gap-1.5 text-2xs text-content-default-secondary">
-                      <span>{t('To')}: {message.to.map((person) => person.name).join(', ')}</span>
-                      <span className="ms-auto">{date(message.receivedAt, { month: 'short', day: 'numeric' })} · {time(message.receivedAt)}</span>
-                    </div>
-                    <MailBodyFrame body={message.body} allowRemoteImages={allowedRemote.has(message.id)} zoom={zoom} />
-                  </div>
-                ) : null}
-              </section>
-            );
-          })}
-
-          <div className="mt-2">
-            <MailBodyFrame body={latest.body} allowRemoteImages={allowedRemote.has(latest.id)} zoom={zoom} />
-          </div>
-
-          {latest.body.html && latest.body.mode === 'paper' ? <div className="mt-1 text-2xs text-content-default-secondary">{t('Show rich mail in dark mode')}: {settings.richMailInDark ? t('On') : t('Off')}</div> : null}
         </div>
       </div>
 
       <Dialog open={sourceOpen} onOpenChange={setSourceOpen}>
-        <DialogContent width={640}>
-          <DialogHeader title={t('View source')} description={`${latest.from.name} <${latest.from.email}>`} onClose={() => setSourceOpen(false)} closeLabel={t('Close')} />
-          <pre className="max-h-[420px] overflow-auto bg-surface-default-secondary p-4 font-mono text-xs leading-relaxed" dir="ltr">
-{`Message-ID: <${latest.id}@bluteam.ir>
-From: ${latest.from.name} <${latest.from.email}>
-To: ${latest.to.map((person) => person.email).join(', ')}
-Subject: ${latest.subject}
-Date: ${latest.receivedAt}
-X-Change-Key: ck-${latest.id}
-Content-Type: text/${latest.body.mode === 'text' ? 'plain' : 'html'}; charset=utf-8`}
+        <DialogContent width={720}>
+          <DialogHeader title={t('View source')} description={t('Sanitized message source')} onClose={() => setSourceOpen(false)} closeLabel={t('Close')} />
+          <pre className="max-h-[460px] overflow-auto whitespace-pre-wrap break-all bg-surface-default-secondary p-4 font-mono text-xs leading-relaxed" dir="ltr">
+            {latest.body.html ?? latest.body.text ?? ''}
           </pre>
         </DialogContent>
       </Dialog>
-    </article>
-  );
-}
 
-function WarningBanner({ tone, icon, action, children }: { tone: 'warning' | 'negative'; icon: React.ReactNode; action?: React.ReactNode; children: React.ReactNode }) {
-  return (
-    <div className={cn('mt-3 flex min-h-10 flex-wrap items-center gap-2 rounded-lg px-3 py-1.5 text-sm', tone === 'warning' ? 'bg-surface-warning-secondary text-content-warning-on-secondary' : 'bg-surface-negative-secondary text-content-negative-on-secondary')}>
-      <span className="flex size-4 items-center justify-center [&_svg]:size-4">{icon}</span>
-      <span className="min-w-0 flex-1">{children}</span>
-      {action}
-    </div>
+      <Dialog open={Boolean(originalMessage)} onOpenChange={(open) => { if (!open) setOriginalMessage(null); }}>
+        <DialogContent width={860}>
+          <DialogHeader
+            title={t('View original')}
+            description={originalMessage ? `${originalMessage.from.name} <${originalMessage.from.email}>` : undefined}
+            onClose={() => setOriginalMessage(null)}
+            closeLabel={t('Close')}
+          />
+          <div className="max-h-[70vh] overflow-auto rounded-lg border border-border-default-secondary p-3">
+            {originalMessage ? <MailBodyFrame body={originalMessage.body} allowRemoteImages={allowedRemote.has(originalMessage.id)} /> : null}
+          </div>
+        </DialogContent>
+      </Dialog>
+    </article>
   );
 }
 

@@ -55,6 +55,64 @@ impl RuntimeState {
         Err("This build was compiled without the app-runtime feature.".into())
     }
 
+    #[cfg(feature = "app-runtime")]
+    pub async fn attachment_bytes(
+        &self,
+        account_id: &str,
+        attachment_id: &str,
+    ) -> Result<Vec<u8>, String> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "The application runtime is not available.".to_string())?;
+        runtime.attachment_bytes(account_id, attachment_id).await
+    }
+
+    #[cfg(not(feature = "app-runtime"))]
+    pub async fn attachment_bytes(
+        &self,
+        _account_id: &str,
+        _attachment_id: &str,
+    ) -> Result<Vec<u8>, String> {
+        Err("This build was compiled without the app-runtime feature.".into())
+    }
+
+    #[cfg(feature = "app-runtime")]
+    pub async fn load_remote_images(&self, urls: Vec<String>) -> Result<Value, String> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "The application runtime is not available.".to_string())?;
+        runtime.load_remote_images(urls).await
+    }
+
+    #[cfg(not(feature = "app-runtime"))]
+    pub async fn load_remote_images(&self, _urls: Vec<String>) -> Result<Value, String> {
+        Err("This build was compiled without the app-runtime feature.".into())
+    }
+
+    #[cfg(feature = "app-runtime")]
+    pub async fn set_trusted_image_sender(
+        &self,
+        email: &str,
+        trusted: bool,
+    ) -> Result<(), String> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| "The application runtime is not available.".to_string())?;
+        runtime.set_trusted_image_sender(email, trusted).await
+    }
+
+    #[cfg(not(feature = "app-runtime"))]
+    pub async fn set_trusted_image_sender(
+        &self,
+        _email: &str,
+        _trusted: bool,
+    ) -> Result<(), String> {
+        Err("This build was compiled without the app-runtime feature.".into())
+    }
+
     /// Dedicated trusted-window approval methods. These intentionally bypass
     /// `dispatch`; the runtime's `mail_command` surface rejects approval ops.
     #[cfg(feature = "app-runtime")]

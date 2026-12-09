@@ -97,7 +97,7 @@ fn sqlcipher_rejects_wrong_and_missing_keys_and_hides_plaintext() {
                 item_id: "i1".to_string(),
                 html: Some(format!("<p>{sentinel}</p>")),
                 text: Some(sentinel.to_string()),
-                fetched_at: 2,
+                ..MessageBody::default()
             })
             .expect("insert body");
     }
@@ -193,6 +193,10 @@ fn folders_items_bodies_and_attachments_round_trip() {
         item_id: "i1".to_string(),
         html: Some("<p>سلام</p>".to_string()),
         text: Some("سلام دنیا".to_string()),
+        unique_html: Some("<p>سلام</p>".to_string()),
+        unique_text: Some("سلام دنیا".to_string()),
+        parts_json: Some("[]".to_string()),
+        version: 1,
         fetched_at: 42,
     };
     store.put_body(&body).expect("body");
@@ -354,7 +358,7 @@ fn persian_search_matches_variants_and_filters() {
             item_id: "b".to_string(),
             html: None,
             text: Some("می\u{200C}خواهم صورت\u{200C}جلسه را ببینم".to_string()),
-            fetched_at: 1,
+            ..MessageBody::default()
         })
         .expect("body b");
     store
@@ -362,7 +366,7 @@ fn persian_search_matches_variants_and_filters() {
             item_id: "d".to_string(),
             html: None,
             text: Some("بودجه پروژه".to_string()),
-            fetched_at: 1,
+            ..MessageBody::default()
         })
         .expect("body d");
     store

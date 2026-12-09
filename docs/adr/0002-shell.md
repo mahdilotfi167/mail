@@ -39,8 +39,10 @@ The shell must enforce the security model from PLAN-platform §8:
 - a strict Content Security Policy and Tauri's isolation pattern;
 - per-window capabilities, with no IPC for the mail-viewer iframe;
 - no remote URL granted IPC; navigation locked to bundled content;
-- mail bodies served through the `mail://` scheme and displayed in a
-  sandboxed iframe without scripts;
+- mail bodies displayed in a Shadow DOM after native and webview
+  sanitization, with link activation routed through native commands
+  ([ADR 0008](0008-in-app-mail-rendering.md)); a sandboxed iframe without
+  scripts is allowed only for "View original";
 - external links opened in the system browser after confirmation;
 - approvals accepted only from the dedicated approval window or sheet.
 

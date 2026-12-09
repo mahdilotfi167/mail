@@ -24,11 +24,13 @@ use tokio::sync::Mutex;
 mod account;
 pub mod agent_bridge;
 pub mod agent_service;
+mod attachments;
 pub mod calendar;
 pub mod composer;
 pub mod mailbox_settings;
 #[allow(dead_code)]
 mod presentation;
+pub use presentation::dangerous_attachment;
 mod settings;
 #[allow(dead_code)]
 mod sync;
@@ -194,6 +196,8 @@ pub struct Runtime {
     restored: tokio::sync::watch::Sender<bool>,
     secrets: Arc<dyn SecretStore>,
     preferences: Mutex<Value>,
+    attachments: attachments::AttachmentCache,
+    trusted_senders: Mutex<Vec<String>>,
 }
 
 /// The non-secret details needed to reconnect the last production account at
@@ -221,6 +225,17 @@ impl SavedSession {
         std::fs::write(Self::path(data_dir), raw)
             .map_err(|_| "Could not save the session".to_owned())
     }
+}
+
+fn trusted_senders_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("trusted-image-senders.json")
+}
+
+fn load_trusted_senders(data_dir: &std::path::Path) -> Vec<String> {
+    std::fs::read(trusted_senders_path(data_dir))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Vec<String>>(&raw).ok())
+        .unwrap_or_default()
 }
 
 struct AgentRuntime {
@@ -428,6 +443,7 @@ impl Runtime {
             )
         })?;
         let has_saved_session = SavedSession::path(&path).exists();
+        let trusted_senders = load_trusted_senders(&path);
         Ok(Self {
             core: mail_agent_core::Runtime::new(path),
             mailbox: Arc::new(Mutex::new(None)),
@@ -436,6 +452,8 @@ impl Runtime {
             restored: tokio::sync::watch::channel(!has_saved_session).0,
             secrets,
             preferences: Mutex::new(settings::defaults()),
+            attachments: attachments::AttachmentCache::new(),
+            trusted_senders: Mutex::new(trusted_senders),
         })
     }
 
@@ -500,6 +518,78 @@ impl Runtime {
             AgentKind::LocalModel,
         )
         .map(Some)
+    }
+
+    /// Raw bytes for one attachment, cached in memory for repeat opens.
+    pub async fn attachment_bytes(
+        &self,
+        account_id: &str,
+        attachment_id: &str,
+    ) -> Result<Vec<u8>, String> {
+        let attachment_id = attachment_id.trim();
+        if attachment_id.is_empty() || attachment_id.len() > 2048 {
+            return Err("Invalid attachment identifier".into());
+        }
+        let key = format!("{account_id}:{attachment_id}");
+        if let Some(bytes) = self.attachments.get(&key) {
+            return Ok(bytes);
+        }
+        let mut mailbox = self.mailbox.lock().await;
+        let state = mailbox
+            .as_mut()
+            .filter(|state| state.id == account_id)
+            .ok_or("Mailbox is not connected")?;
+        let attachment = state
+            .client
+            .get_attachment(&mail_agent_ews::AttachmentId::new(attachment_id))
+            .await
+            .map_err(|_| "The attachment could not be loaded")?;
+        let bytes = attachment.content.ok_or("The attachment has no content")?;
+        self.attachments.put(key, bytes.clone());
+        Ok(bytes)
+    }
+
+    /// Fetches remote images through the native proxy.
+    pub async fn load_remote_images(&self, urls: Vec<String>) -> Result<Value, String> {
+        let images = attachments::fetch_remote_images(&urls).await?;
+        serde_json::to_value(images).map_err(|_| "Could not serialize the images".to_owned())
+    }
+
+    /// Persists "Always show from this sender".
+    pub async fn set_trusted_image_sender(&self, email: &str, trusted: bool) -> Result<(), String> {
+        let email = email.trim().to_ascii_lowercase();
+        if email.is_empty()
+            || email.len() > 320
+            || !email.contains('@')
+            || email.chars().any(char::is_control)
+        {
+            return Err("Invalid sender address".into());
+        }
+        {
+            let mut senders = self.trusted_senders.lock().await;
+            senders.retain(|sender| sender != &email);
+            if trusted {
+                senders.push(email);
+                senders.sort();
+            }
+        }
+        self.save_trusted_senders()
+    }
+
+    /// The current trusted image senders, for bootstrap.
+    pub fn trusted_image_senders(&self) -> Vec<String> {
+        self.trusted_senders
+            .try_lock()
+            .map(|senders| senders.clone())
+            .unwrap_or_default()
+    }
+
+    fn save_trusted_senders(&self) -> Result<(), String> {
+        let senders = self.trusted_image_senders();
+        let raw = serde_json::to_vec(&senders)
+            .map_err(|_| "Could not save trusted senders".to_owned())?;
+        std::fs::write(trusted_senders_path(self.data_dir()), raw)
+            .map_err(|_| "Could not save trusted senders".to_owned())
     }
 
     pub async fn dispatch(&self, request: Value) -> Result<Value, String> {
@@ -641,9 +731,9 @@ impl Runtime {
                     .store
                     .list_conversation_items(&conversation_id)
                     .map_err(|_| "Could not read the conversation")?;
-                let summary =
-                    presentation::conversation_summary_from_store_items(&items, &state.id)
-                        .ok_or("Conversation not found")?;
+                if items.is_empty() {
+                    return Err("Conversation not found".to_owned());
+                }
                 let mut messages = Vec::new();
                 for item in items {
                     let body = sync::SyncEngine::new(&mut state.client, &state.store)
@@ -662,6 +752,17 @@ impl Runtime {
                         Some(state.email.as_str()),
                     ));
                 }
+                // Read the rows again so the summary sees the recipients,
+                // attachment flags and unique previews the fetch just wrote.
+                let updated = state
+                    .store
+                    .list_conversation_items(&conversation_id)
+                    .map_err(|_| "Could not read the conversation")?;
+                let summary =
+                    presentation::conversation_summary_from_store_items(&updated, &state.id)
+                        .ok_or("Conversation not found")?;
+                // Hide quoted history that already has its own card.
+                presentation::dedupe_quoted(&mut messages);
                 Ok(json!({"summary": summary, "messages": messages}))
             }
             Request::MarkRead { account_id, ids } => {
@@ -971,7 +1072,8 @@ impl Runtime {
                         "mode": agent_mode
                     },
                     "tasks": [],
-                    "banners": banners
+                    "banners": banners,
+                    "trustedImageSenders": self.trusted_image_senders()
                 }))
             }
             Request::ConnectMock { endpoint } => {
@@ -1761,6 +1863,42 @@ mod tests {
             conversation["messages"]
                 .as_array()
                 .is_some_and(|messages| !messages.is_empty())
+        );
+        let first_message = &conversation["messages"][0];
+        assert!(first_message["content"].is_object());
+        assert!(
+            first_message["to"]
+                .as_array()
+                .is_some_and(|to| !to.is_empty()),
+            "detail fetch must persist To/Cc recipients"
+        );
+        let inline_attachment = conversation["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| {
+                message["attachments"]
+                    .as_array()
+                    .unwrap_or(&Vec::new())
+                    .clone()
+            })
+            .find(|attachment| attachment["inline"] == true)
+            .map(|attachment| attachment.clone());
+        assert!(
+            inline_attachment.is_some(),
+            "inline attachment must be presented"
+        );
+        let inline_id = inline_attachment.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let bytes = runtime
+            .attachment_bytes(account_id, &inline_id)
+            .await
+            .unwrap();
+        assert!(
+            bytes.starts_with(b"\x89PNG"),
+            "attachment bytes must come from GetAttachment"
         );
         let message_id = conversation["messages"][0]["id"].as_str().unwrap();
         let updated = runtime

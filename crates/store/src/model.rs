@@ -60,6 +60,9 @@ pub struct ItemRecord {
     pub cc: Vec<Participant>,
     #[serde(default)]
     pub bcc: Vec<Participant>,
+    /// `Reply-To` recipients, filled when a message body is fetched.
+    #[serde(default)]
+    pub reply_to: Vec<Participant>,
     /// UNIX milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub received_at: Option<i64>,
@@ -94,6 +97,19 @@ pub struct MessageBody {
     pub html: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Sanitized HTML of the unique part only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_html: Option<String>,
+    /// Plain text of the unique part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_text: Option<String>,
+    /// Serialized quoted parts, newest first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts_json: Option<String>,
+    /// Body schema version. Bodies older than the current reader contract are
+    /// fetched again on demand.
+    #[serde(default)]
+    pub version: i64,
     /// UNIX milliseconds.
     pub fetched_at: i64,
 }

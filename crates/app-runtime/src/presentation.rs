@@ -181,6 +181,11 @@ pub struct Attachment {
     pub size: u64,
     pub mime: String,
     pub kind: AttachmentKind,
+    /// `is_inline` and referenced by a matching `cid:` image in the body.
+    #[serde(default)]
+    pub inline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dangerous: Option<bool>,
 }
@@ -219,6 +224,56 @@ pub struct MailBody {
     pub html: Option<String>,
 }
 
+/// The reader's view of a message body: the unique part plus quoted history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub split: ContentSplit,
+    #[serde(default)]
+    pub quoted: Vec<QuotedMessage>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContentSplit {
+    Server,
+    Heuristic,
+    #[default]
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotedHeaders {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Contact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<String>,
+    #[serde(default)]
+    pub to: Vec<Contact>,
+    #[serde(default)]
+    pub cc: Vec<Contact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotedMessage {
+    pub headers: QuotedHeaders,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Set when this quote duplicates a message already shown in the thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_thread_message_id: Option<Id>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Meeting {
@@ -252,11 +307,20 @@ pub struct MailMessage {
     pub subject: String,
     pub preview: String,
     pub received_at: Iso,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<Iso>,
     pub unread: bool,
     pub flagged: bool,
     pub categories: Vec<CategoryColor>,
     pub importance: Importance,
     pub body: MailBody,
+    /// The reader's unique content plus quoted history.
+    pub content: MailContent,
+    #[serde(default)]
+    pub reply_to: Vec<Contact>,
+    /// True when the sender address is the connected account.
+    #[serde(default)]
+    pub is_me: bool,
     pub attachments: Vec<Attachment>,
     pub external_sender: bool,
     pub remote_content: bool,
@@ -475,6 +539,11 @@ pub fn is_external_sender(sender_email: &str, account_email: &str) -> bool {
     }
 }
 
+/// Case-insensitive address comparison used for the "me" flag.
+pub fn same_address(left: &str, right: &str) -> bool {
+    left.trim().eq_ignore_ascii_case(right.trim())
+}
+
 fn mail_domain(email: &str) -> Option<&str> {
     let (_, domain) = email.rsplit_once('@')?;
     let domain = domain.trim();
@@ -663,6 +732,215 @@ pub fn conversation_summary_from_ews_items(
 }
 
 // ---------------------------------------------------------------------------
+// Stored content parts
+// ---------------------------------------------------------------------------
+
+/// Serializable mirror of the sanitizer's quoted parts, written by the sync
+/// engine into `bodies.parts_json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct StoredMailParts {
+    #[serde(default)]
+    pub split: String,
+    #[serde(default)]
+    pub quoted: Vec<StoredQuotedPart>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct StoredQuotedPart {
+    #[serde(default)]
+    pub html: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub headers: StoredQuotedHeaders,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct StoredQuotedHeaders {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub sent: Option<String>,
+    #[serde(default)]
+    pub to: Vec<String>,
+    #[serde(default)]
+    pub cc: Vec<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+}
+
+/// Serializes the sanitizer's split into the store's opaque `parts_json`.
+pub(crate) fn stored_parts_json(parts: &mail_agent_sanitize::MailContentParts) -> String {
+    let stored = StoredMailParts {
+        split: parts.split.as_str().to_owned(),
+        quoted: parts
+            .quoted
+            .iter()
+            .map(|part| StoredQuotedPart {
+                html: part.html.clone(),
+                text: part.text.clone(),
+                headers: StoredQuotedHeaders {
+                    from: part.headers.from.clone(),
+                    sent: part.headers.sent.clone(),
+                    to: part.headers.to.clone(),
+                    cc: part.headers.cc.clone(),
+                    subject: part.headers.subject.clone(),
+                },
+            })
+            .collect(),
+    };
+    serde_json::to_string(&stored)
+        .unwrap_or_else(|_| "{\"split\":\"none\",\"quoted\":[]}".to_owned())
+}
+
+fn content_from_store(body: Option<&store::MessageBody>) -> MailContent {
+    let Some(body) = body else {
+        return MailContent {
+            html: None,
+            text: None,
+            split: ContentSplit::None,
+            quoted: Vec::new(),
+        };
+    };
+    let has_unique = body
+        .unique_html
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || body
+            .unique_text
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+    let mut content = MailContent {
+        html: body
+            .unique_html
+            .clone()
+            .filter(|value| !value.trim().is_empty()),
+        text: body
+            .unique_text
+            .clone()
+            .filter(|value| !value.trim().is_empty()),
+        split: ContentSplit::None,
+        quoted: Vec::new(),
+    };
+    if has_unique
+        && let Some(stored) = body
+            .parts_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<StoredMailParts>(json).ok())
+    {
+        content.split = match stored.split.as_str() {
+            "server" => ContentSplit::Server,
+            "heuristic" => ContentSplit::Heuristic,
+            _ => ContentSplit::None,
+        };
+        content.quoted = stored
+            .quoted
+            .into_iter()
+            .map(quoted_message_from_stored)
+            .collect();
+    }
+    if content.html.is_none() || content.text.is_none() {
+        content.html = content.html.or_else(|| body.html.clone());
+        content.text = content.text.or_else(|| body.text.clone());
+    }
+    content
+}
+
+fn quoted_message_from_stored(part: StoredQuotedPart) -> QuotedMessage {
+    QuotedMessage {
+        headers: QuotedHeaders {
+            from: part.headers.from.as_deref().map(contact_from_header),
+            sent: part.headers.sent,
+            to: part
+                .headers
+                .to
+                .iter()
+                .map(|value| contact_from_header(value))
+                .collect(),
+            cc: part
+                .headers
+                .cc
+                .iter()
+                .map(|value| contact_from_header(value))
+                .collect(),
+            subject: part.headers.subject,
+        },
+        html: non_empty(&part.html).map(str::to_owned),
+        text: non_empty(&part.text).map(str::to_owned),
+        in_thread_message_id: None,
+    }
+}
+
+fn contact_from_header(value: &str) -> Contact {
+    let value = value.trim();
+    if let Some((name, address)) = value.rsplit_once('<')
+        && let Some(address) = address.trim().strip_suffix('>')
+    {
+        let name = name.trim().trim_matches('"');
+        return contact(Some(name), address);
+    }
+    contact(None, value)
+}
+
+/// Hides quoted history that is already represented by another card.
+///
+/// Matching uses the same sender address and a high token overlap on the
+/// quoted text. The display `Sent:` value is localized text, so it is not
+/// parsed as a timestamp.
+pub fn dedupe_quoted(messages: &mut [MailMessage]) {
+    let snapshot: Vec<(Id, String, String)> = messages
+        .iter()
+        .map(|message| {
+            (
+                message.id.clone(),
+                message.from.email.to_ascii_lowercase(),
+                normalized_for_compare(message.content.text.as_deref().unwrap_or("")),
+            )
+        })
+        .collect();
+
+    for message in messages.iter_mut() {
+        for quote in &mut message.content.quoted {
+            let Some(from) = quote.headers.from.as_ref() else {
+                continue;
+            };
+            let quote_text = normalized_for_compare(quote.text.as_deref().unwrap_or(""));
+            if quote_text.is_empty() {
+                continue;
+            }
+            let from_email = from.email.to_ascii_lowercase();
+            let matched = snapshot.iter().find(|(id, email, text)| {
+                id != &message.id
+                    && email == &from_email
+                    && text_similarity(&quote_text, text) > 0.8
+            });
+            if let Some((id, _, _)) = matched {
+                quote.in_thread_message_id = Some(id.clone());
+            }
+        }
+    }
+}
+
+fn normalized_for_compare(value: &str) -> String {
+    value
+        .split_whitespace()
+        .take(120)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn text_similarity(left: &str, right: &str) -> f64 {
+    let left: HashSet<&str> = left.split_whitespace().collect();
+    let right: HashSet<&str> = right.split_whitespace().collect();
+    if left.is_empty() || right.is_empty() {
+        return 0.0;
+    }
+    let intersection = left.intersection(&right).count();
+    intersection as f64 / left.union(&right).count() as f64
+}
+
+// ---------------------------------------------------------------------------
 // Message detail
 // ---------------------------------------------------------------------------
 
@@ -673,7 +951,8 @@ pub fn message_from_store(
     account_id: &str,
     account_email: Option<&str>,
 ) -> MailMessage {
-    let body = body_from_store(body);
+    let full_body = body_from_store(body);
+    let content = content_from_store(body);
     let from = item
         .sender
         .as_ref()
@@ -683,10 +962,17 @@ pub fn message_from_store(
         .preview
         .clone()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| body_preview(&body));
+        .or_else(|| {
+            content
+                .text
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .unwrap_or_else(|| body_preview(&full_body));
     let external_sender = account_email
         .map(|account| is_external_sender(&from.email, account))
         .unwrap_or(false);
+    let is_me = account_email.is_some_and(|account| same_address(&from.email, account));
     MailMessage {
         id: item.id.clone(),
         conversation_id: conversation_id(&item.conversation_id, &item.id),
@@ -696,17 +982,24 @@ pub fn message_from_store(
         to: item.to.iter().map(contact_from_store).collect(),
         cc: item.cc.iter().map(contact_from_store).collect(),
         bcc: item.bcc.iter().map(contact_from_store).collect(),
+        reply_to: item.reply_to.iter().map(contact_from_store).collect(),
         subject: item.subject.clone(),
         preview,
         received_at: received_at_from_store(item),
+        sent_at: item.sent_at.map(iso8601_from_unix_millis),
         unread: !item.is_read,
         flagged: false,
         categories: category_colors(&item.categories),
         importance: importance_from_label(item.importance.as_deref()),
-        body: body.clone(),
-        attachments: attachments_from_store(attachments),
+        body: full_body.clone(),
+        content,
+        is_me,
+        attachments: attachments_from_store(attachments, full_body.html.as_deref()),
         external_sender,
-        remote_content: body.html.as_deref().is_some_and(html_has_remote_content),
+        remote_content: full_body
+            .html
+            .as_deref()
+            .is_some_and(html_has_remote_content),
         draft: Some(item.is_draft),
         meeting: None,
     }
@@ -723,6 +1016,12 @@ pub fn message_from_ews(
     account_email: Option<&str>,
 ) -> MailMessage {
     let body = body_from_ews(item.body.as_ref());
+    let content = MailContent {
+        html: body.html.clone(),
+        text: body.text.clone(),
+        split: ContentSplit::None,
+        quoted: Vec::new(),
+    };
     let from = item
         .from
         .as_ref()
@@ -736,6 +1035,7 @@ pub fn message_from_ews(
     let external_sender = account_email
         .map(|account| is_external_sender(&from.email, account))
         .unwrap_or(false);
+    let is_me = account_email.is_some_and(|account| same_address(&from.email, account));
     MailMessage {
         id: item.id.as_str().to_owned(),
         conversation_id: conversation_id(&item.conversation_id, item.id.as_str()),
@@ -745,6 +1045,7 @@ pub fn message_from_ews(
         to: item.to.iter().map(contact_from_ews).collect(),
         cc: item.cc.iter().map(contact_from_ews).collect(),
         bcc: item.bcc.iter().map(contact_from_ews).collect(),
+        reply_to: item.reply_to.iter().map(contact_from_ews).collect(),
         subject: item.subject.clone().unwrap_or_default(),
         preview,
         received_at: item
@@ -752,12 +1053,28 @@ pub fn message_from_ews(
             .clone()
             .or_else(|| item.sent_at.clone())
             .unwrap_or_default(),
+        sent_at: item.sent_at.clone(),
         unread: item.is_read == Some(false),
         flagged: false,
         categories: category_colors(&item.categories),
         importance: importance_from_label(item.importance.as_deref()),
         body: body.clone(),
-        attachments: item.attachments.iter().map(attachment_from_ews).collect(),
+        content,
+        is_me,
+        attachments: item
+            .attachments
+            .iter()
+            .map(|attachment| {
+                let mut mapped = attachment_from_ews(attachment);
+                mapped.inline = attachment.is_inline
+                    && attachment.content_id.as_deref().is_some_and(|cid| {
+                        body.html
+                            .as_deref()
+                            .is_some_and(|html| html_has_content_id(html, cid))
+                    });
+                mapped
+            })
+            .collect(),
         external_sender,
         remote_content: body.html.as_deref().is_some_and(html_has_remote_content),
         draft: None,
@@ -769,11 +1086,20 @@ pub fn message_from_ews(
 // Attachments
 // ---------------------------------------------------------------------------
 
-pub fn attachments_from_store(records: &[store::AttachmentRecord]) -> Vec<Attachment> {
-    records.iter().map(attachment_from_store).collect()
+pub fn attachments_from_store(
+    records: &[store::AttachmentRecord],
+    body_html: Option<&str>,
+) -> Vec<Attachment> {
+    records
+        .iter()
+        .map(|record| attachment_from_store(record, body_html))
+        .collect()
 }
 
-pub fn attachment_from_store(record: &store::AttachmentRecord) -> Attachment {
+pub fn attachment_from_store(
+    record: &store::AttachmentRecord,
+    body_html: Option<&str>,
+) -> Attachment {
     let name = non_empty(&record.name)
         .map(str::to_owned)
         .unwrap_or_else(|| "Attachment".to_owned());
@@ -789,6 +1115,12 @@ pub fn attachment_from_store(record: &store::AttachmentRecord) -> Attachment {
         size: non_negative_size(record.size_bytes),
         kind: attachment_kind(&mime, &name),
         mime,
+        inline: record.is_inline
+            && record
+                .content_id
+                .as_deref()
+                .is_some_and(|cid| body_html.is_some_and(|html| html_has_content_id(html, cid))),
+        content_id: record.content_id.clone(),
         dangerous: dangerous_attachment(&name).then_some(true),
     }
 }
@@ -812,6 +1144,8 @@ pub fn attachment_from_ews(attachment: &ews::Attachment) -> Attachment {
         size: attachment.size.unwrap_or(0),
         kind: attachment_kind(&mime, &name),
         mime,
+        inline: attachment.is_inline,
+        content_id: attachment.content_id.clone(),
         dangerous: dangerous_attachment(&name).then_some(true),
     }
 }
@@ -1206,7 +1540,7 @@ fn body_preview(body: &MailBody) -> String {
         .unwrap_or_default()
 }
 
-fn preview_from_text(text: &str, limit: usize) -> String {
+pub(crate) fn preview_from_text(text: &str, limit: usize) -> String {
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = compact.chars();
     let mut preview = chars.by_ref().take(limit).collect::<String>();
@@ -1235,6 +1569,8 @@ fn html_has_remote_content(html: &str) -> bool {
         "src=\"http",
         "src='http",
         "src=http",
+        "data-remote-src=\"http",
+        "data-remote-src='http",
         "url(http",
         "url(\"http",
         "url('http",
@@ -1243,6 +1579,15 @@ fn html_has_remote_content(html: &str) -> bool {
     ]
     .iter()
     .any(|needle| html.contains(needle))
+}
+
+/// Whether a sanitized body references an inline `cid:` attachment.
+fn html_has_content_id(html: &str, content_id: &str) -> bool {
+    let html = html.to_ascii_lowercase();
+    let content_id = content_id.to_ascii_lowercase();
+    let content_id = content_id.trim().trim_matches(['<', '>']);
+    html.contains(&format!("data-cid=\"{content_id}\""))
+        || html.contains(&format!("data-cid='{content_id}'"))
 }
 
 fn max_importance<'a>(labels: impl Iterator<Item = Option<&'a str>>) -> Importance {
@@ -1334,9 +1679,9 @@ mod tests {
         let item = item("conv-1", "msg-1");
         let body = store::MessageBody {
             item_id: "msg-1".to_owned(),
-            html: Some("<img src=\"https://tracker.example/pixel\">".to_owned()),
+            html: Some("<img data-remote-src=\"https://tracker.example/pixel\">".to_owned()),
             text: Some("Hello there".to_owned()),
-            fetched_at: 0,
+            ..store::MessageBody::default()
         };
         let attachments = [store::AttachmentRecord {
             id: "att-1".to_owned(),
@@ -1369,8 +1714,10 @@ mod tests {
             kind: ews::ItemKind::Message,
             subject: Some("Quarterly report".to_owned()),
             body: Some(ews::ItemBody::html("<p>See attached</p>")),
+            unique_body: None,
             body_preview: Some("See attached".to_owned()),
             from: Some(mailbox.clone()),
+            reply_to: Vec::new(),
             to: vec![ews::Mailbox::new("mina@example.com")],
             cc: Vec::new(),
             bcc: Vec::new(),
@@ -1405,6 +1752,96 @@ mod tests {
         assert!(message.external_sender);
         assert!(message.unread);
         assert_eq!(message.attachments[0].kind, AttachmentKind::Document);
+    }
+
+    #[test]
+    fn maps_unique_content_and_quoted_headers() {
+        let item = item("conv-1", "msg-1");
+        let stored = StoredMailParts {
+            split: "heuristic".to_owned(),
+            quoted: vec![StoredQuotedPart {
+                html: "<p>Earlier text</p>".to_owned(),
+                text: "Earlier text".to_owned(),
+                headers: StoredQuotedHeaders {
+                    from: Some("Sara Ahmadi <sara@example.test>".to_owned()),
+                    sent: Some("Tuesday".to_owned()),
+                    to: vec!["Mina <mina@example.test>".to_owned()],
+                    cc: Vec::new(),
+                    subject: Some("Budget".to_owned()),
+                },
+            }],
+        };
+        let body = store::MessageBody {
+            item_id: "msg-1".to_owned(),
+            html: Some("<p>Full body</p>".to_owned()),
+            text: Some("Full body".to_owned()),
+            unique_html: Some("<p>My reply</p>".to_owned()),
+            unique_text: Some("My reply".to_owned()),
+            parts_json: Some(serde_json::to_string(&stored).unwrap()),
+            version: 1,
+            ..store::MessageBody::default()
+        };
+        let message =
+            message_from_store(&item, Some(&body), &[], "acct-1", Some("mina@example.com"));
+        assert_eq!(message.content.split, ContentSplit::Heuristic);
+        assert_eq!(message.content.text.as_deref(), Some("My reply"));
+        assert_eq!(message.content.quoted.len(), 1);
+        let headers = &message.content.quoted[0].headers;
+        assert_eq!(
+            headers.from.as_ref().map(|from| from.email.as_str()),
+            Some("sara@example.test")
+        );
+        assert_eq!(headers.subject.as_deref(), Some("Budget"));
+        assert!(message.is_me);
+    }
+
+    #[test]
+    fn dedupes_quotes_that_match_an_existing_card() {
+        let body = store::MessageBody {
+            item_id: "msg-2".to_owned(),
+            html: Some("<p>Hello team</p>".to_owned()),
+            text: Some("Hello team".to_owned()),
+            unique_html: Some("<p>Hello team</p>".to_owned()),
+            unique_text: Some("Hello team".to_owned()),
+            parts_json: Some("{\"split\":\"none\",\"quoted\":[]}".to_owned()),
+            version: 1,
+            ..store::MessageBody::default()
+        };
+        let mut sender = item("conv-1", "msg-1");
+        sender.sender = Some(participant("Sara", "sara@example.test"));
+        sender.received_at = Some(1_704_067_200_000);
+        let mut reply = item("conv-1", "msg-2");
+        reply.sender = Some(participant("Mina", "mina@example.test"));
+        reply.received_at = Some(1_704_070_800_000);
+        let mut first = message_from_store(&sender, Some(&body), &[], "acct-1", None);
+        first.content.text = Some("Hello team".to_owned());
+        first.content.html = None;
+        let mut second = message_from_store(&reply, Some(&body), &[], "acct-1", None);
+        second.content.text = Some("My answer".to_owned());
+        second.content.html = None;
+        second.content.quoted = vec![QuotedMessage {
+            headers: QuotedHeaders {
+                from: Some(contact_from_store(&participant(
+                    "Sara",
+                    "sara@example.test",
+                ))),
+                sent: None,
+                to: Vec::new(),
+                cc: Vec::new(),
+                subject: None,
+            },
+            html: None,
+            text: Some("Hello team".to_owned()),
+            in_thread_message_id: None,
+        }];
+        let mut messages = vec![first, second];
+        dedupe_quoted(&mut messages);
+        assert_eq!(
+            messages[1].content.quoted[0]
+                .in_thread_message_id
+                .as_deref(),
+            Some("msg-1")
+        );
     }
 
     #[test]

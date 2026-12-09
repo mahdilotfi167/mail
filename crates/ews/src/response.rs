@@ -53,14 +53,23 @@ pub fn parse_item(node: &XmlNode) -> Result<Item, MailError> {
         },
         value: body.text.clone(),
     });
+    let unique_body = node.child("UniqueBody").map(|body| ItemBody {
+        kind: match body.attr("BodyType") {
+            Some("HTML") | Some("Html") => BodyType::Html,
+            _ => BodyType::Text,
+        },
+        value: body.text.clone(),
+    });
 
     Ok(Item {
         id,
         kind,
         subject: node.child_text("Subject"),
         body,
+        unique_body,
         body_preview: node.child_text("BodyPreview"),
         from: node.child("From").and_then(parse_mailbox),
+        reply_to: parse_mailboxes(node, "ReplyTo"),
         to: parse_mailboxes(node, "ToRecipients"),
         cc: parse_mailboxes(node, "CcRecipients"),
         bcc: parse_mailboxes(node, "BccRecipients"),
@@ -188,8 +197,10 @@ pub fn parse_find_items(root: &XmlNode, shape: &ItemShape) -> Result<FindItemsRe
                     kind: ItemKind::Message,
                     subject: None,
                     body: None,
+                    unique_body: None,
                     body_preview: None,
                     from: None,
+                    reply_to: Vec::new(),
                     to: Vec::new(),
                     cc: Vec::new(),
                     bcc: Vec::new(),
@@ -576,5 +587,62 @@ mod sync_tests {
         let result = parse_sync_items(&parsed.root).expect("items");
         assert_eq!(result.sync_state, "H4sIAAA==");
         assert!(!result.includes_last_item_in_range);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn node(name: &str) -> XmlNode {
+        XmlNode {
+            name: name.to_owned(),
+            attrs: BTreeMap::new(),
+            children: Vec::new(),
+            text: String::new(),
+        }
+    }
+
+    fn mailbox(name: &str, address: &str) -> XmlNode {
+        let mut mailbox = node("Mailbox");
+        let mut name_node = node("Name");
+        name_node.text = name.to_owned();
+        let mut address_node = node("EmailAddress");
+        address_node.text = address.to_owned();
+        mailbox.children.push(name_node);
+        mailbox.children.push(address_node);
+        mailbox
+    }
+
+    #[test]
+    fn parses_unique_body_and_reply_to() {
+        let mut item = node("Message");
+        let mut id = node("ItemId");
+        id.attrs.insert("Id".to_owned(), "m1".to_owned());
+        item.children.push(id);
+
+        let mut body = node("Body");
+        body.attrs.insert("BodyType".to_owned(), "HTML".to_owned());
+        body.text = "<p>full</p>".to_owned();
+        item.children.push(body);
+
+        let mut unique = node("UniqueBody");
+        unique
+            .attrs
+            .insert("BodyType".to_owned(), "HTML".to_owned());
+        unique.text = "<p>unique</p>".to_owned();
+        item.children.push(unique);
+
+        let mut reply_to = node("ReplyTo");
+        reply_to.children.push(mailbox("Sara", "sara@example.test"));
+        item.children.push(reply_to);
+
+        let parsed = parse_item(&item).expect("item");
+        assert_eq!(parsed.unique_body.expect("unique").value, "<p>unique</p>");
+        assert_eq!(
+            parsed.reply_to[0].address.as_deref(),
+            Some("sara@example.test")
+        );
     }
 }

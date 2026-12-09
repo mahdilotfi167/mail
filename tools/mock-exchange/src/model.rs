@@ -29,7 +29,10 @@ pub struct ItemRecord {
     pub subject: String,
     pub body: String,
     pub body_type: String,
+    /// The unique part of a reply, when the fixture models one.
+    pub unique_body: Option<String>,
     pub from: Option<(Option<String>, String)>,
+    pub reply_to: Vec<(Option<String>, String)>,
     pub to: Vec<(Option<String>, String)>,
     pub cc: Vec<(Option<String>, String)>,
     pub bcc: Vec<(Option<String>, String)>,
@@ -201,7 +204,7 @@ impl Mailbox {
                 "Sara Ahmadi",
                 "sara@example.test",
                 "جلسه تیمی فردا",
-                "<p>سلام، جلسه فردا ساعت ۱۰ در اتاق ۲ برگزار می‌شود.</p>",
+                "<p>سلام، جلسه فردا ساعت ۱۰ در اتاق ۲ برگزار می‌شود.</p><p><img src=\"cid:logo@1x\" alt=\"logo\"></p>",
                 false,
                 "2026-12-08T09:30:00Z",
                 vec!["Work".to_owned()],
@@ -238,7 +241,38 @@ impl Mailbox {
                 received,
             );
             item.categories = categories;
+            if item.subject == "جلسه تیمی فردا" {
+                item.to = vec![(Some("Mina".to_owned()), "me@example.test".to_owned())];
+                item.reply_to = vec![(Some("Team".to_owned()), "team@example.test".to_owned())];
+                item.unique_body = Some(item.body.clone());
+            }
             mailbox.add_item(item);
+        }
+
+        // An inline `cid:` image, so detail fetches and the reader can be
+        // exercised end to end.
+        let inline_parent = mailbox
+            .items
+            .values()
+            .find(|item| item.subject == "جلسه تیمی فردا")
+            .map(|item| item.id.clone());
+        if let Some(parent) = inline_parent {
+            let attachment = AttachmentRecord {
+                id: mailbox.next_attachment_id(),
+                parent_id: parent.clone(),
+                name: "logo.png".to_owned(),
+                content_type: "image/png".to_owned(),
+                content: b"\x89PNG\r\n\x1a\nfake-logo".to_vec(),
+                is_inline: true,
+                content_id: Some("logo@1x".to_owned()),
+            };
+            if let Some(item) = mailbox.items.get_mut(&parent) {
+                item.attachments.push(attachment.id.clone());
+                item.has_attachments = true;
+            }
+            mailbox
+                .attachments
+                .insert(attachment.id.clone(), attachment);
         }
 
         let mut draft = mailbox.new_item_record(
@@ -424,7 +458,9 @@ impl Mailbox {
             subject: subject.to_owned(),
             body: body.to_owned(),
             body_type: body_type.to_owned(),
+            unique_body: None,
             from: Some((from_name, from_address.to_owned())),
+            reply_to: Vec::new(),
             to: Vec::new(),
             cc: Vec::new(),
             bcc: Vec::new(),

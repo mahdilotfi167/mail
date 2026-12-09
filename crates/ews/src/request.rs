@@ -741,6 +741,15 @@ mod tests {
     }
 
     #[test]
+    fn message_detail_shape_requests_unique_body_and_reply_to() {
+        let xml = item_shape(&ItemShape::message_detail());
+        assert!(xml.contains(r#"FieldURI="item:UniqueBody""#));
+        assert!(xml.contains(r#"FieldURI="message:ReplyTo""#));
+        assert!(xml.contains("<t:BodyType>HTML</t:BodyType>"));
+        assert!(xml.contains("<t:BaseShape>AllProperties</t:BaseShape>"));
+    }
+
+    #[test]
     fn create_message_has_disposition_and_recipients() {
         let mut message = NewMessage::new("Hi", ItemBody::text("body"));
         message.to.push(Mailbox::new("a@example.com"));

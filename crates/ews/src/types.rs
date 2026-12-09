@@ -221,6 +221,19 @@ impl ItemShape {
         self.body_type = BodyType::Html;
         self
     }
+
+    /// The shape the reader needs for one message: all header properties, the
+    /// HTML body, and the fields that identify the unique part of a reply.
+    pub fn message_detail() -> Self {
+        let mut shape = Self::all_properties().html_body();
+        shape
+            .additional_properties
+            .push("item:UniqueBody".to_owned());
+        shape
+            .additional_properties
+            .push("message:ReplyTo".to_owned());
+        shape
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,8 +411,11 @@ pub struct Item {
     pub kind: ItemKind,
     pub subject: Option<String>,
     pub body: Option<ItemBody>,
+    /// The part of the body Exchange considers unique to this message.
+    pub unique_body: Option<ItemBody>,
     pub body_preview: Option<String>,
     pub from: Option<Mailbox>,
+    pub reply_to: Vec<Mailbox>,
     pub to: Vec<Mailbox>,
     pub cc: Vec<Mailbox>,
     pub bcc: Vec<Mailbox>,

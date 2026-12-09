@@ -112,6 +112,7 @@ export function Composer({
       size: file.size,
       mime: file.type || 'application/octet-stream',
       kind: file.type.startsWith('image/') ? 'image' : /\.(xlsx?|csv)$/i.test(file.name) ? 'document' : 'file',
+      inline: false,
       dangerous: /\.(exe|js|scr|bat|msi|ps1|vbs|lnk)$/i.test(file.name),
     }));
     update({ attachments: [...draft.attachments, ...next] });

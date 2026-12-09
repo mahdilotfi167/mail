@@ -27,11 +27,12 @@ describe('mail flow', () => {
     const reader = screen.getByRole('article', { name: 'Message' });
     expect(within(reader).getByText(/Q4 budget review/)).toBeInTheDocument();
     expect(within(reader).getByText('budget-q4.xlsx')).toBeInTheDocument();
-    expect(within(reader).getByRole('button', { name: 'Summarize this thread' })).toBeInTheDocument();
+    expect(within(reader).getByRole('button', { name: 'Summarize' })).toBeInTheDocument();
+    // The old fixture summary must never appear on real threads.
+    expect(within(reader).queryByText('Sara asks two questions about the Q4 budget and needs a reply before Thursday.')).toBeNull();
 
-    await user.click(within(reader).getByRole('button', { name: 'Summarize this thread' }));
-    expect(within(reader).getByText('AI summary')).toBeInTheDocument();
-    expect(within(reader).getByText('Sources:')).toBeInTheDocument();
+    await user.click(within(reader).getByRole('button', { name: 'Summarize' }));
+    expect(screen.queryByText('Sara asks two questions about the Q4 budget and needs a reply before Thursday.')).toBeNull();
 
     // Search replaces the list and offers server/AI follow-ups.
     const search = screen.getByRole('textbox', { name: 'Search mail' });
