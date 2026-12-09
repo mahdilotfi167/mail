@@ -1,3 +1,10 @@
 node_modules/
 dist/
 /dump/
+target/
+/apps/desktop/dist-native/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.local

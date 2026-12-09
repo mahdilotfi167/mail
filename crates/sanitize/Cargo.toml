@@ -1,0 +1,16 @@
+[package]
+name = "mail-agent-sanitize"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.85"
+publish = false
+description = "Conservative HTML sanitizer, unsafe-formatting cleanup, and plain-text fallback for Mail Agent."
+
+[lints]
+workspace = true
+
+[dependencies]
+ammonia = "4.2"
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"
+unicode-normalization = "0.1"

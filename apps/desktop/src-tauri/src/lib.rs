@@ -1,0 +1,36 @@
+mod commands;
+mod runtime;
+mod tray;
+
+use tauri::Manager;
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .invoke_handler(tauri::generate_handler![
+            commands::mail::mail_command,
+            commands::approval::approval_list,
+            commands::approval::approval_decide,
+            commands::approval::approval_focus,
+            commands::windows::open_composer_window,
+            commands::windows::open_message_window,
+            commands::windows::open_approval_window,
+            commands::windows::focus_approval_window,
+            commands::windows::open_main_window,
+            commands::windows::emit_shell_intent,
+        ])
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let runtime = runtime::RuntimeState::open(data_dir)
+                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            app.manage(runtime);
+            #[cfg(desktop)]
+            tray::create(app.handle())?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running Mail Agent");
+}

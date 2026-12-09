@@ -1,0 +1,809 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use mail_agent_store::{
+    ConflictDraft, ConflictResolution, ConflictStatus, FolderRecord, ItemRecord,
+    MAX_CONVERSATION_ITEMS, MessageBody, OutboxDraft, OutboxStatus, Participant, SearchQuery,
+    Store, StoreError, StoreKey, SyncBatch, SyncChange, SyncScope, now_millis,
+};
+use serde_json::json;
+use tempfile::TempDir;
+
+const KEY_TEXT: &str = "mail-agent-store-test-key-not-a-production-secret";
+
+fn key() -> StoreKey {
+    StoreKey::from_passphrase(KEY_TEXT)
+}
+
+fn temp_store() -> (TempDir, Store) {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let store = Store::open(directory.path().join("mail.db"), &key()).expect("open store");
+    (directory, store)
+}
+
+fn participant(name: &str, address: &str) -> Participant {
+    Participant {
+        name: Some(name.to_string()),
+        address: address.to_string(),
+    }
+}
+
+fn item(id: &str, folder: &str, subject: &str, received_at: i64) -> ItemRecord {
+    ItemRecord {
+        id: id.to_string(),
+        folder_id: folder.to_string(),
+        subject: subject.to_string(),
+        sender: Some(participant("Sender Name", "sender@example.test")),
+        to: vec![participant("Recipient", "recipient@example.test")],
+        received_at: Some(received_at),
+        ..ItemRecord::default()
+    }
+}
+
+fn folder(id: &str, name: &str, order: i64) -> FolderRecord {
+    FolderRecord {
+        id: id.to_string(),
+        display_name: name.to_string(),
+        sort_order: order,
+        ..FolderRecord::default()
+    }
+}
+
+fn attachment(id: &str, item_id: &str, name: &str) -> mail_agent_store::AttachmentRecord {
+    mail_agent_store::AttachmentRecord {
+        id: id.to_string(),
+        item_id: item_id.to_string(),
+        name: name.to_string(),
+        content_type: Some("application/pdf".to_string()),
+        ..mail_agent_store::AttachmentRecord::default()
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn read_database_files(directory: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(directory).expect("read temp dir") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        if path.is_file() {
+            files.push((
+                path.file_name().unwrap().to_string_lossy().to_string(),
+                std::fs::read(&path).expect("read database file"),
+            ));
+        }
+    }
+    files
+}
+
+#[test]
+fn sqlcipher_rejects_wrong_and_missing_keys_and_hides_plaintext() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("mail.db");
+    let sentinel = "STORE-PLAINTEXT-SENTINEL-7f3c9b1e";
+    let store_key = key();
+
+    {
+        let store = Store::open(&path, &store_key).expect("open store");
+        let item = item("i1", "inbox", sentinel, 1);
+        store.upsert_item(&item).expect("insert item");
+        store
+            .put_body(&MessageBody {
+                item_id: "i1".to_string(),
+                html: Some(format!("<p>{sentinel}</p>")),
+                text: Some(sentinel.to_string()),
+                fetched_at: 2,
+            })
+            .expect("insert body");
+    }
+
+    let wrong = StoreKey::from_passphrase("definitely-the-wrong-key");
+    assert!(Store::open(&path, &wrong).is_err());
+
+    let unkeyed = rusqlite::Connection::open(&path).expect("open raw file");
+    assert!(
+        unkeyed
+            .query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .is_err(),
+        "an unkeyed connection must not read the database"
+    );
+    drop(unkeyed);
+
+    let files = read_database_files(directory.path());
+    assert!(!files.is_empty());
+    for (name, bytes) in &files {
+        assert!(
+            !bytes.starts_with(b"SQLite format 3\0"),
+            "{name} has a SQLite header"
+        );
+        assert!(
+            !contains(bytes, sentinel.as_bytes()),
+            "{name} contains plaintext"
+        );
+    }
+
+    let reopened = Store::open(&path, &store_key).expect("reopen with correct key");
+    assert_eq!(reopened.get_item("i1").unwrap().unwrap().subject, sentinel);
+    assert_eq!(
+        reopened.get_body("i1").unwrap().unwrap().text.as_deref(),
+        Some(sentinel)
+    );
+}
+
+#[test]
+fn migrations_are_idempotent_and_data_survives_reopen() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("mail.db");
+
+    let (version, expected) = {
+        let store = Store::open(&path, &key()).expect("open store");
+        let version = store.schema_version().expect("schema version");
+        assert!(version >= 1);
+        store
+            .upsert_item(&item("i1", "inbox", "persisted", 1))
+            .expect("insert");
+        (version, "persisted")
+    };
+
+    let store = Store::open(&path, &key()).expect("reopen store");
+    assert_eq!(store.schema_version().unwrap(), version);
+    assert_eq!(store.get_item("i1").unwrap().unwrap().subject, expected);
+    assert_eq!(store.integrity_check().unwrap(), "ok");
+}
+
+#[test]
+fn folders_items_bodies_and_attachments_round_trip() {
+    let (_directory, store) = temp_store();
+
+    store
+        .upsert_folders(&[folder("inbox", "Inbox", 1), folder("archive", "Archive", 2)])
+        .expect("folders");
+    assert_eq!(
+        store.get_folder("inbox").unwrap().unwrap().display_name,
+        "Inbox"
+    );
+    assert_eq!(store.list_folders().unwrap().len(), 2);
+
+    let mut message = item("i1", "inbox", "موضوع پیام", 1_700_000_000_000);
+    message.cc = vec![participant("Cc", "cc@example.test")];
+    message.bcc = vec![participant("Bcc", "bcc@example.test")];
+    message.categories = vec!["کار".to_string(), "مهم".to_string()];
+    message.change_key = Some("ck-1".to_string());
+    message.is_read = true;
+    message.has_attachments = true;
+    store.upsert_item(&message).expect("item");
+
+    let loaded = store.get_item("i1").unwrap().unwrap();
+    assert_eq!(loaded, message);
+    assert_eq!(
+        store.get_item_change_key("i1").unwrap().as_deref(),
+        Some("ck-1")
+    );
+    assert_eq!(store.list_items_in_folder("inbox", 10, 0).unwrap().len(), 1);
+    assert_eq!(store.list_recent_items(10).unwrap().len(), 1);
+
+    let body = MessageBody {
+        item_id: "i1".to_string(),
+        html: Some("<p>سلام</p>".to_string()),
+        text: Some("سلام دنیا".to_string()),
+        fetched_at: 42,
+    };
+    store.put_body(&body).expect("body");
+    assert_eq!(store.get_body("i1").unwrap().unwrap(), body);
+
+    store
+        .replace_attachments("i1", &[attachment("a1", "i1", "گزارش.pdf")])
+        .expect("attachments");
+    assert_eq!(store.list_attachments("i1").unwrap().len(), 1);
+
+    message.subject = "موضوع ویرایش‌شده".to_string();
+    message.is_read = false;
+    store.upsert_item(&message).expect("update");
+    assert_eq!(
+        store.get_item("i1").unwrap().unwrap().subject,
+        message.subject
+    );
+
+    assert!(store.delete_item("i1").unwrap());
+    assert!(store.get_item("i1").unwrap().is_none());
+    assert!(store.get_body("i1").unwrap().is_none());
+    assert!(store.list_attachments("i1").unwrap().is_empty());
+    assert!(!store.delete_item("i1").unwrap());
+}
+
+#[test]
+fn conversation_items_prefer_true_conversation_ids_and_guard_item_fallback() {
+    let (_directory, store) = temp_store();
+
+    let mut first = item("c1", "inbox", "first", 300);
+    first.conversation_id = Some("conv-1".to_string());
+    let mut second = item("c2", "inbox", "second", 100);
+    second.conversation_id = Some("conv-1".to_string());
+    let mut third = item("c3", "inbox", "third", 200);
+    third.conversation_id = Some("conv-1".to_string());
+
+    // An item whose own id matches the conversation id must not shadow the
+    // real conversation when it belongs to another thread.
+    let mut shadow = item("conv-1", "inbox", "shadow", 50);
+    shadow.conversation_id = Some("other-conversation".to_string());
+
+    // Local-only items are reachable by id as a fallback.
+    let mut draft = item("draft-1", "drafts", "draft", 400);
+    draft.conversation_id = None;
+    let mut blank = item("draft-blank", "drafts", "blank", 450);
+    blank.conversation_id = Some(String::new());
+    let mut whitespace = item("draft-space", "drafts", "space", 460);
+    whitespace.conversation_id = Some("   ".to_string());
+
+    // An item id fallback must not be used when the item has a real thread.
+    let mut threaded = item("draft-threaded", "drafts", "threaded", 500);
+    threaded.conversation_id = Some("conv-2".to_string());
+    let mut threaded_sibling = item("c4", "inbox", "sibling", 600);
+    threaded_sibling.conversation_id = Some("conv-2".to_string());
+
+    store
+        .upsert_items(&[
+            first,
+            second,
+            third,
+            shadow,
+            draft,
+            blank,
+            whitespace,
+            threaded,
+            threaded_sibling,
+        ])
+        .expect("items");
+
+    let conversation = store
+        .list_conversation_items("conv-1")
+        .expect("conversation");
+    let ids = conversation
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec!["c2", "c3", "c1"]);
+
+    assert_eq!(
+        store
+            .list_conversation_items("conv-2")
+            .unwrap()
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["draft-threaded", "c4"]
+    );
+
+    for draft_id in ["draft-1", "draft-blank", "draft-space"] {
+        let items = store.list_conversation_items(draft_id).expect("fallback");
+        assert_eq!(items.len(), 1, "{draft_id}");
+        assert_eq!(items[0].id, draft_id);
+    }
+
+    // The item belongs to a real conversation, so its id is not a conversation
+    // alias and this must not fall back.
+    assert_eq!(
+        store.list_conversation_items("draft-threaded").unwrap(),
+        Vec::new()
+    );
+    assert_eq!(
+        store.list_conversation_items("missing").unwrap(),
+        Vec::new()
+    );
+    assert_eq!(store.list_conversation_items("   ").unwrap(), Vec::new());
+}
+
+#[test]
+fn conversation_items_are_bounded_and_oldest_first() {
+    let (_directory, store) = temp_store();
+    let total = MAX_CONVERSATION_ITEMS + 7;
+    let items = (0..total)
+        .map(|index| {
+            let mut item = item(
+                &format!("item-{index:04}"),
+                "inbox",
+                "conversation item",
+                i64::from(index),
+            );
+            item.conversation_id = Some("large-conversation".to_string());
+            item
+        })
+        .collect::<Vec<_>>();
+    store.upsert_items(&items).expect("items");
+
+    let conversation = store
+        .list_conversation_items("large-conversation")
+        .expect("bounded conversation");
+    assert_eq!(conversation.len(), MAX_CONVERSATION_ITEMS as usize);
+    assert_eq!(conversation.first().unwrap().id, "item-0000");
+    assert_eq!(
+        conversation.last().unwrap().id,
+        format!("item-{:04}", MAX_CONVERSATION_ITEMS - 1)
+    );
+}
+
+#[test]
+fn persian_search_matches_variants_and_filters() {
+    let (_directory, store) = temp_store();
+    store
+        .upsert_folders(&[folder("inbox", "Inbox", 1), folder("archive", "Archive", 2)])
+        .expect("folders");
+
+    let mut alpha = item("a", "inbox", "گزارش جلسه پروژه آلفا", 400);
+    alpha.sender = Some(participant("مریم", "maryam@example.test"));
+    let mut beta = item("b", "inbox", "همكاري تيم", 300);
+    beta.is_read = false;
+    let mut budget = item("c", "archive", "Project budget review", 200);
+    budget.is_read = true;
+    budget.has_attachments = true;
+    let mut delta = item("d", "archive", "صورت جلسه", 100);
+    delta.is_read = true;
+    store
+        .upsert_items(&[alpha, beta, budget, delta])
+        .expect("items");
+
+    store
+        .put_body(&MessageBody {
+            item_id: "b".to_string(),
+            html: None,
+            text: Some("می\u{200C}خواهم صورت\u{200C}جلسه را ببینم".to_string()),
+            fetched_at: 1,
+        })
+        .expect("body b");
+    store
+        .put_body(&MessageBody {
+            item_id: "d".to_string(),
+            html: None,
+            text: Some("بودجه پروژه".to_string()),
+            fetched_at: 1,
+        })
+        .expect("body d");
+    store
+        .replace_attachments("c", &[attachment("c1", "c", "گزارش-مالی.pdf")])
+        .expect("attachment c");
+
+    let ids = |query: SearchQuery| {
+        let result = store.search(&query).expect("search");
+        result
+            .hits
+            .iter()
+            .map(|hit| hit.item.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let sorted_ids = |query: SearchQuery| {
+        let mut ids = ids(query);
+        ids.sort();
+        ids
+    };
+
+    // Arabic kaf/yeh in the index, Persian forms in the query.
+    assert_eq!(ids(SearchQuery::text("همکاری")), vec!["b"]);
+    // ZWNJ is ignored on both sides.
+    assert_eq!(ids(SearchQuery::text("میخواهم")), vec!["b"]);
+    // Body text and English case folding. Rank order is not part of the public
+    // contract beyond bm25 ordering, so compare the set for multi-hit queries.
+    assert_eq!(sorted_ids(SearchQuery::text("پروژه")), vec!["a", "d"]);
+    assert_eq!(ids(SearchQuery::text("PROJECT")), vec!["c"]);
+    // Attachment names are indexed.
+    assert_eq!(ids(SearchQuery::text("مالی")), vec!["c"]);
+
+    let mut query = SearchQuery::text("پروژه");
+    query.folder_id = Some("archive".to_string());
+    assert_eq!(ids(query), vec!["d"]);
+
+    let mut query = SearchQuery::text("");
+    query.received_after = Some(250);
+    query.received_before = Some(350);
+    assert_eq!(ids(query), vec!["b"]);
+
+    let mut query = SearchQuery::text("");
+    query.unread_only = true;
+    assert_eq!(ids(query), vec!["a", "b"]);
+
+    let mut query = SearchQuery::text("");
+    query.has_attachments = Some(true);
+    assert_eq!(ids(query), vec!["c"]);
+
+    let mut query = SearchQuery::text("");
+    query.limit = 1;
+    query.offset = 1;
+    let page = store.search(&query).expect("page");
+    assert_eq!(page.total, 4);
+    assert_eq!(page.hits.len(), 1);
+    assert_eq!(page.hits[0].item.id, "b");
+    assert!(page.hits[0].rank.is_none());
+
+    let ranked = store.search(&SearchQuery::text("پروژه")).expect("ranked");
+    assert!(ranked.hits.iter().all(|hit| hit.rank.is_some()));
+
+    // Updating an item replaces its index row instead of orphaning the old one.
+    let mut updated = store.get_item("a").unwrap().unwrap();
+    updated.subject = "گزارش جلسه".to_string();
+    store.upsert_item(&updated).expect("update");
+    assert_eq!(ids(SearchQuery::text("آلفا")), Vec::<String>::new());
+    assert_eq!(sorted_ids(SearchQuery::text("جلسه")), vec!["a", "d"]);
+
+    assert!(store.delete_item("d").unwrap());
+    assert_eq!(ids(SearchQuery::text("بودجه")), Vec::<String>::new());
+
+    // A query made only of ignored characters must not become "match all".
+    assert_eq!(ids(SearchQuery::text("\u{200C}")), Vec::<String>::new());
+}
+
+#[test]
+fn sync_batch_updates_rows_and_cursor_atomically() {
+    let (_directory, store) = temp_store();
+    let scope = SyncScope::folder("inbox");
+
+    let initial = SyncBatch {
+        scope: scope.clone(),
+        expected_state: None,
+        next_state: "state-1".to_string(),
+        changes: vec![
+            SyncChange::FolderUpserted {
+                folder: folder("inbox", "Inbox", 1),
+            },
+            SyncChange::ItemUpserted {
+                item: item("i1", "inbox", "first", 1),
+            },
+            SyncChange::ItemUpserted {
+                item: item("i2", "inbox", "second", 2),
+            },
+        ],
+    };
+    let outcome = store.apply_sync_batch(&initial).expect("initial batch");
+    assert_eq!(outcome.upserted_items, 2);
+    assert_eq!(outcome.upserted_folders, 1);
+    assert_eq!(
+        store.get_sync_cursor(&scope).unwrap().unwrap().state,
+        "state-1"
+    );
+
+    // A stale expected state must not change rows or the cursor.
+    let stale = SyncBatch {
+        scope: scope.clone(),
+        expected_state: Some("state-0".to_string()),
+        next_state: "state-2".to_string(),
+        changes: vec![SyncChange::ItemDeleted {
+            item_id: "i1".to_string(),
+        }],
+    };
+    let error = store.apply_sync_batch(&stale).unwrap_err();
+    assert!(matches!(error, StoreError::SyncCursorConflict { .. }));
+    assert!(store.get_item("i1").unwrap().is_some());
+    assert_eq!(
+        store.get_sync_cursor(&scope).unwrap().unwrap().state,
+        "state-1"
+    );
+
+    // Invalid next state is rejected before any change is applied.
+    let invalid = SyncBatch {
+        scope: scope.clone(),
+        expected_state: Some("state-1".to_string()),
+        next_state: "   ".to_string(),
+        changes: vec![SyncChange::ItemDeleted {
+            item_id: "i1".to_string(),
+        }],
+    };
+    let error = store.apply_sync_batch(&invalid).unwrap_err();
+    assert!(matches!(error, StoreError::InvalidSyncBatch(_)));
+    assert!(store.get_item("i1").unwrap().is_some());
+
+    let mut updated = item("i1", "inbox", "first edited", 1);
+    updated.is_read = true;
+    let next = SyncBatch {
+        scope: scope.clone(),
+        expected_state: Some("state-1".to_string()),
+        next_state: "state-2".to_string(),
+        changes: vec![
+            SyncChange::ItemUpserted { item: updated },
+            SyncChange::ItemDeleted {
+                item_id: "i2".to_string(),
+            },
+        ],
+    };
+    let outcome = store.apply_sync_batch(&next).expect("next batch");
+    assert_eq!(outcome.upserted_items, 1);
+    assert_eq!(outcome.deleted_items, 1);
+    assert_eq!(
+        store.get_item("i1").unwrap().unwrap().subject,
+        "first edited"
+    );
+    assert!(store.get_item("i2").unwrap().is_none());
+    assert_eq!(
+        store.get_sync_cursor(&scope).unwrap().unwrap().state,
+        "state-2"
+    );
+
+    assert!(store.clear_sync_cursor(&scope).unwrap());
+    assert!(store.get_sync_cursor(&scope).unwrap().is_none());
+}
+
+#[test]
+fn sync_cursors_and_outbox_survive_reopen() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("mail.db");
+    let scope = SyncScope::folder("inbox");
+    let draft = {
+        let mut draft = OutboxDraft::new("SendItem", json!({"id": "i1"}));
+        draft.id = Some("op-persisted".to_string());
+        draft
+    };
+
+    {
+        let store = Store::open(&path, &key()).expect("open");
+        store
+            .set_sync_cursor(&scope, "persisted-state", 123)
+            .expect("cursor");
+        store.enqueue_outbox(&draft, 10).expect("enqueue");
+    }
+
+    let store = Store::open(&path, &key()).expect("reopen");
+    let cursor = store.get_sync_cursor(&scope).unwrap().unwrap();
+    assert_eq!(cursor.state, "persisted-state");
+    assert_eq!(cursor.updated_at, 123);
+    let entry = store.get_outbox("op-persisted").unwrap().unwrap();
+    assert_eq!(entry.status, OutboxStatus::Pending);
+    assert_eq!(entry.created_at, 10);
+
+    assert_eq!(store.clear_all_sync_cursors().unwrap(), 1);
+    assert!(store.get_sync_cursor(&scope).unwrap().is_none());
+}
+
+#[test]
+fn outbox_dedupes_claims_and_retries() {
+    let (_directory, store) = temp_store();
+
+    let mut draft = OutboxDraft::new("UpdateItem", json!({"id": "i1"}));
+    draft.id = Some("op-1".to_string());
+    draft.dedupe_key = Some("same-write".to_string());
+    draft.not_before = Some(1_000);
+
+    let first = store.enqueue_outbox(&draft, 500).expect("enqueue");
+    assert!(first.created);
+    assert_eq!(first.entry.status, OutboxStatus::Pending);
+    assert_eq!(first.entry.next_attempt_at, 1_000);
+
+    let duplicate = store.enqueue_outbox(&draft, 600).expect("dedupe");
+    assert!(!duplicate.created);
+    assert_eq!(duplicate.entry.id, first.entry.id);
+
+    assert!(store.claim_due_outbox(999, 10).unwrap().is_empty());
+    let claimed = store.claim_due_outbox(1_000, 10).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].status, OutboxStatus::InFlight);
+    assert_eq!(claimed[0].attempts, 1);
+    assert_eq!(claimed[0].claimed_at, Some(1_000));
+    assert!(store.claim_due_outbox(1_000, 10).unwrap().is_empty());
+
+    let done = store.complete_outbox("op-1", 1_100).unwrap();
+    assert_eq!(done.status, OutboxStatus::Done);
+    assert_eq!(done.completed_at, Some(1_100));
+    assert_eq!(
+        store.complete_outbox("op-1", 1_200).unwrap().status,
+        OutboxStatus::Done
+    );
+
+    let mut retry = OutboxDraft::new("MoveItem", json!({"id": "i2"}));
+    retry.id = Some("op-2".to_string());
+    retry.max_attempts = 2;
+    store.enqueue_outbox(&retry, 0).expect("enqueue retry");
+
+    assert_eq!(store.claim_due_outbox(2_000, 10).unwrap()[0].attempts, 1);
+    let pending = store
+        .fail_outbox("op-2", "ErrorServerBusy", Some(3_000), 2_100)
+        .unwrap();
+    assert_eq!(pending.status, OutboxStatus::Pending);
+    assert_eq!(pending.next_attempt_at, 3_000);
+    assert!(store.claim_due_outbox(2_999, 10).unwrap().is_empty());
+
+    assert_eq!(store.claim_due_outbox(3_000, 10).unwrap()[0].attempts, 2);
+    let failed = store
+        .fail_outbox("op-2", "ErrorIrresolvableConflict", Some(4_000), 3_100)
+        .unwrap();
+    assert_eq!(failed.status, OutboxStatus::Failed);
+    assert_eq!(
+        failed.last_error.as_deref(),
+        Some("ErrorIrresolvableConflict")
+    );
+
+    // A manual requeue starts a fresh attempt budget.
+    let requeued = store.requeue_outbox("op-2", 3_200).unwrap();
+    assert_eq!(requeued.status, OutboxStatus::Pending);
+    assert_eq!(requeued.attempts, 0);
+    assert!(requeued.last_error.is_none());
+
+    // Cancel and invalid transitions.
+    let claimed = store.claim_due_outbox(3_200, 10).unwrap();
+    assert_eq!(claimed.len(), 1);
+    let cancelled = store.cancel_outbox("op-2", 3_300).unwrap();
+    assert_eq!(cancelled.status, OutboxStatus::Cancelled);
+    assert!(matches!(
+        store.fail_outbox("op-2", "late", None, 3_400),
+        Err(StoreError::InvalidOutboxTransition { .. })
+    ));
+    assert!(store.get_outbox("missing").unwrap().is_none());
+    assert!(matches!(
+        store.complete_outbox("missing", 1),
+        Err(StoreError::OutboxNotFound(_))
+    ));
+}
+
+#[test]
+fn stale_in_flight_outbox_is_recovered() {
+    let (_directory, store) = temp_store();
+    let mut draft = OutboxDraft::new("UpdateItem", json!({}));
+    draft.id = Some("op-stale".to_string());
+    store.enqueue_outbox(&draft, 0).expect("enqueue");
+
+    assert_eq!(store.claim_due_outbox(5_000, 10).unwrap().len(), 1);
+    assert_eq!(store.requeue_stale_outbox(5_001, 6_000).unwrap(), 1);
+    let entry = store.get_outbox("op-stale").unwrap().unwrap();
+    assert_eq!(entry.status, OutboxStatus::Pending);
+    assert!(entry.claimed_at.is_none());
+    assert_eq!(entry.next_attempt_at, 6_000);
+    assert_eq!(store.claim_due_outbox(6_000, 10).unwrap()[0].attempts, 2);
+}
+
+#[test]
+fn concurrent_claims_do_not_double_claim() {
+    let directory = Arc::new(tempfile::tempdir().expect("temp dir"));
+    let store =
+        Arc::new(Store::open(directory.path().join("mail.db"), &key()).expect("open store"));
+
+    for index in 0..4 {
+        let mut draft = OutboxDraft::new("UpdateItem", json!({"index": index}));
+        draft.id = Some(format!("op-{index}"));
+        store.enqueue_outbox(&draft, 0).expect("enqueue");
+    }
+
+    let mut claimed = std::thread::scope(|scope| {
+        let first = {
+            let store = Arc::clone(&store);
+            scope.spawn(move || store.claim_due_outbox(1_000, 2).expect("first claim"))
+        };
+        let second = {
+            let store = Arc::clone(&store);
+            scope.spawn(move || store.claim_due_outbox(1_000, 2).expect("second claim"))
+        };
+        let mut claimed = first.join().expect("first thread");
+        claimed.extend(second.join().expect("second thread"));
+        claimed
+    });
+
+    claimed.sort_by(|a, b| a.id.cmp(&b.id));
+    let ids = claimed
+        .iter()
+        .map(|entry| entry.id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec!["op-0", "op-1", "op-2", "op-3"]);
+    assert!(claimed.iter().all(|entry| entry.attempts == 1));
+}
+
+#[test]
+fn conflicts_park_and_requeue_outbox_writes() {
+    let (_directory, store) = temp_store();
+    let mut draft = OutboxDraft::new("UpdateItem", json!({"change": "local"}));
+    draft.id = Some("op-conflict".to_string());
+    store.enqueue_outbox(&draft, 0).expect("enqueue");
+    assert_eq!(store.claim_due_outbox(1_000, 10).unwrap().len(), 1);
+
+    let mut conflict = ConflictDraft::new(
+        "change_key",
+        json!({"body": "local"}),
+        json!({"body": "remote"}),
+    );
+    conflict.outbox_id = Some("op-conflict".to_string());
+    conflict.item_id = Some("i1".to_string());
+    conflict.base_change_key = Some("ck-base".to_string());
+    conflict.local_change_key = Some("ck-local".to_string());
+    conflict.remote_change_key = Some("ck-remote".to_string());
+
+    let recorded = store.record_conflict(&conflict, 1_100).unwrap();
+    assert_eq!(recorded.status, ConflictStatus::Open);
+    assert_eq!(
+        store.get_outbox("op-conflict").unwrap().unwrap().status,
+        OutboxStatus::AwaitingConflict
+    );
+    assert_eq!(
+        store
+            .list_conflicts(Some(ConflictStatus::Open), 10)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let resolved = store
+        .resolve_conflict(
+            &recorded.id,
+            ConflictResolution::KeepLocal,
+            Some(json!({"body": "local"})),
+            true,
+            1_200,
+        )
+        .unwrap();
+    assert_eq!(resolved.status, ConflictStatus::Resolved);
+    assert_eq!(resolved.resolution, Some(ConflictResolution::KeepLocal));
+    assert_eq!(
+        store.get_outbox("op-conflict").unwrap().unwrap().status,
+        OutboxStatus::Pending
+    );
+    // Resolving twice is idempotent.
+    assert_eq!(
+        store
+            .resolve_conflict(
+                &recorded.id,
+                ConflictResolution::KeepRemote,
+                None,
+                true,
+                1_300
+            )
+            .unwrap()
+            .resolution,
+        Some(ConflictResolution::KeepLocal)
+    );
+
+    // A pending write cannot be parked as a conflict.
+    let mut pending = OutboxDraft::new("CreateItem", json!({}));
+    pending.id = Some("op-pending".to_string());
+    store.enqueue_outbox(&pending, 2_000).expect("enqueue");
+    let mut bad = ConflictDraft::new("change_key", json!({}), json!({}));
+    bad.outbox_id = Some("op-pending".to_string());
+    assert!(matches!(
+        store.record_conflict(&bad, 2_100),
+        Err(StoreError::InvalidOutboxTransition { .. })
+    ));
+
+    assert!(matches!(
+        store.resolve_conflict("missing", ConflictResolution::Discarded, None, false, 2_200),
+        Err(StoreError::ConflictNotFound(_))
+    ));
+}
+
+#[test]
+fn domain_values_serialize_as_snake_case() {
+    let message = item("i1", "inbox", "hello", 1);
+    let value = serde_json::to_value(&message).expect("serialize item");
+    assert!(value.get("folder_id").is_some());
+    assert!(value.get("folderId").is_none());
+    assert_eq!(value["sender"]["address"], "sender@example.test");
+
+    assert_eq!(
+        serde_json::to_value(SyncScope::folder("inbox")).unwrap(),
+        json!({"scope": "folder", "folder_id": "inbox"})
+    );
+    assert_eq!(
+        serde_json::to_value(OutboxStatus::AwaitingConflict).unwrap(),
+        json!("awaiting_conflict")
+    );
+    assert_eq!(
+        serde_json::to_value(ConflictResolution::KeepRemote).unwrap(),
+        json!("keep_remote")
+    );
+
+    let query: SearchQuery = serde_json::from_value(json!({"text": "x"})).expect("query");
+    assert_eq!(query.limit, 50);
+    let batch: SyncBatch = serde_json::from_value(json!({
+        "scope": {"scope": "hierarchy"},
+        "expected_state": null,
+        "next_state": "s1",
+        "changes": []
+    }))
+    .expect("batch");
+    assert_eq!(batch.scope, SyncScope::Hierarchy);
+}
+
+#[test]
+fn store_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Store>();
+    let _ = StoreKey::from_bytes(vec![1, 2, 3]);
+    assert!(now_millis() > 0);
+}

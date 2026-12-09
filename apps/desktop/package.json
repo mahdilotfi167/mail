@@ -1,0 +1,13 @@
+{
+  "name": "mail-agent-desktop-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Tauri app root for the Mail Agent desktop shell",
+  "scripts": {
+    "dev": "tauri dev --features app-runtime",
+    "build": "tauri build --features app-runtime",
+    "package:linux": "bash scripts/package-linux.sh",
+    "smoke:native": "bash scripts/native-smoke.sh",
+    "check:config": "tauri info"
+  }
+}

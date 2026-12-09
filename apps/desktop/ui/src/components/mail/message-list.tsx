@@ -1,0 +1,518 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import {
+  Archive,
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
+  CalendarDays,
+  Check,
+  ChevronDown,
+  Filter,
+  FolderInput,
+  Inbox,
+  Mail,
+  MailOpen,
+  Search,
+  Sparkles,
+  Tag,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useApp } from '@/app/app-context';
+import { useSettings } from '@/app/settings-context';
+import { useI18n } from '@/i18n/i18n';
+import { navigate, useRoute } from '@/router';
+import { mailCommand } from '@/api/client';
+import type { ConversationFilter, ConversationSort, ConversationSummary } from '@/api/types';
+import { useInfiniteConversations, useMessageActions, useSearch } from '@/data/hooks';
+import { cn } from '@/lib/utils';
+import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
+import { Input } from '@/components/ui/input';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Badge } from '@/components/ui/badge';
+import { Skeleton } from '@/components/ui/misc';
+import { Tooltip } from '@/components/ui/tooltip';
+import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { EmptyState } from '@/components/states/empty-state';
+import { MessageRow } from './message-row';
+import { useQueryClient } from '@tanstack/react-query';
+
+type FilterState = ConversationFilter;
+type Row = { type: 'group'; key: string; label: string } | { type: 'item'; item: ConversationSummary };
+
+function dateGroup(value: string, t: (key: string) => string, now = new Date()): { key: string; label: string } {
+  const date = new Date(value);
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const diff = Math.floor((start.getTime() - new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()) / 86_400_000);
+  if (diff <= 0) return { key: 'today', label: t('Today') };
+  if (diff === 1) return { key: 'yesterday', label: t('Yesterday') };
+  if (diff < 7) return { key: 'week', label: t('Earlier this week') };
+  if (diff < 14) return { key: 'last-week', label: t('Last week') };
+  if (date.getMonth() === now.getMonth() && date.getFullYear() === now.getFullYear()) return { key: 'month', label: t('Earlier this month') };
+  return { key: `${date.getFullYear()}-${date.getMonth()}`, label: new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' }).format(date) };
+}
+
+export function MessageList({ folderId, width }: { folderId: string; width: number | 'fill' }) {
+  const { t, number } = useI18n();
+  const { settings } = useSettings();
+  const route = useRoute();
+  const {
+    accounts,
+    folders,
+    activeAccountId,
+    selectedIds,
+    toggleSelected,
+    selectAll,
+    clearSelection,
+    toast,
+    agentOpen,
+    setAgentOpen,
+    openComposer,
+    setSidebarCollapsed,
+    sidebarCollapsed,
+  } = useApp();
+  const [filter, setFilter] = useState<FilterState>({});
+  const [sort, setSort] = useState<ConversationSort>('date-desc');
+  const [focusedTab, setFocusedTab] = useState<'focused' | 'other'>('focused');
+  const [search, setSearch] = useState('');
+  const [searchMode, setSearchMode] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const parentRef = useRef<HTMLDivElement>(null);
+  const actions = useMessageActions();
+  const client = useQueryClient();
+
+  const folder = folders.find((item) => item.id === folderId);
+  const folderLabel = folder ? t(folder.name) : folderId === 'f-unified' ? t('Unified Inbox') : t('Inbox');
+  const account = accounts.find((item) => item.id === activeAccountId);
+  const showTriageTabs = settings.triage && (folder?.kind === 'inbox' || folderId === 'f-unified');
+  const isSearch = search.trim().length > 0;
+
+  const listQuery = useInfiniteConversations(activeAccountId, folderId, {
+    filter,
+    sort,
+    focused: showTriageTabs && !isSearch ? focusedTab : undefined,
+    unifiedAccountIds: accounts.map((item) => item.id),
+    enabled: !isSearch,
+  });
+  const searchQuery = useSearch(activeAccountId, isSearch ? search : '');
+  const items = useMemo(
+    () => (isSearch ? searchQuery.data?.items ?? [] : listQuery.data?.pages.flatMap((page) => page.items) ?? []),
+    [isSearch, searchQuery.data, listQuery.data],
+  );
+  const total = isSearch ? searchQuery.data?.total ?? 0 : listQuery.data?.pages[0]?.total ?? 0;
+  const loading = isSearch ? searchQuery.isLoading : listQuery.isLoading;
+  const delayedLoading = useDelayed(loading, 150);
+
+  const rows = useMemo(() => {
+    if (sort !== 'date-desc' || !settings.conversationView) {
+      return items.map((item) => ({ type: 'item', item }) as Row);
+    }
+    const result: Row[] = [];
+    let last: string | null = null;
+    for (const item of items) {
+      const group = dateGroup(item.receivedAt, t);
+      if (group.key !== last) {
+        result.push({ type: 'group', key: group.key, label: group.label });
+        last = group.key;
+      }
+      result.push({ type: 'item', item });
+    }
+    return result;
+  }, [items, sort, settings.conversationView, t]);
+
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => parentRef.current,
+    estimateSize: (index) => {
+      const row = rows[index];
+      if (!row) return 76;
+      if (row.type === 'group') return 28;
+      return settings.density === 'compact' ? 36 : 76;
+    },
+    overscan: 10,
+    initialRect: { width: 400, height: 800 },
+  });
+
+  useEffect(() => {
+    const focus = () => {
+      searchRef.current?.focus();
+      searchRef.current?.select();
+    };
+    const clear = () => {
+      setSearch('');
+      setSearchMode(false);
+    };
+    window.addEventListener('mailagent:focus-search', focus);
+    window.addEventListener('mailagent:clear-search', clear);
+    return () => {
+      window.removeEventListener('mailagent:focus-search', focus);
+      window.removeEventListener('mailagent:clear-search', clear);
+    };
+  }, []);
+
+  const allLoadedIds = items.map((item) => item.id);
+  const selectedInFolder = allLoadedIds.filter((id) => selectedIds.has(id));
+  const activeFilterCount = Object.values(filter).filter(Boolean).length;
+
+  const folderOptions = [
+    { id: 'f-archive', name: 'Archive' },
+    { id: 'f-projects', name: 'Projects' },
+    { id: 'f-finance', name: 'Finance' },
+    { id: 'f-deleted', name: 'Deleted' },
+  ];
+
+  const applyAction = async (label: string, action: () => Promise<unknown>) => {
+    try {
+      await action();
+      clearSelection();
+      toast(label);
+      await client.invalidateQueries({ queryKey: ['conversations'] });
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('Something went wrong.'), { tone: 'negative' });
+    }
+  };
+
+  const openItem = (item: ConversationSummary) => {
+    navigate(`/mail/${folderId}/${item.id}`);
+    if (settings.markRead === 'immediate') {
+      void actions.markRead.mutateAsync({ accountId: item.accountId, ids: [item.id], read: true });
+    }
+  };
+
+  const renderRow = (row: Row) => {
+    if (row.type === 'group') {
+      return (
+        <div className="sticky top-0 z-[1] flex h-7 items-center bg-surface-default-primary/95 px-3 text-xs font-medium text-content-default-secondary backdrop-blur-sm">
+          {row.label}
+        </div>
+      );
+    }
+    return (
+      <MessageRow
+        item={row.item}
+        selected={selectedIds.has(row.item.id)}
+        compact={settings.density === 'compact'}
+        focused={route.name === 'mail' && route.conversationId === row.item.id}
+        allIds={allLoadedIds}
+        onOpen={() => openItem(row.item)}
+        onSelect={(mode) => toggleSelected(row.item.id, mode, allLoadedIds)}
+        onArchive={() => void applyAction(t('Archived'), () => actions.archive.mutateAsync({ accountId: activeAccountId, ids: [row.item.id] }))}
+        onDelete={() => void applyAction(t('Deleted'), () => actions.remove.mutateAsync({ accountId: activeAccountId, ids: [row.item.id] }))}
+        onToggleRead={() => void applyAction(row.item.unreadCount > 0 ? t('Mark read') : t('Mark unread'), () => actions.markRead.mutateAsync({ accountId: activeAccountId, ids: [row.item.id], read: row.item.unreadCount === 0 }))}
+        onFlag={() => void applyAction(t('Flag'), () => actions.toggleFlag.mutateAsync({ accountId: activeAccountId, ids: [row.item.id] }))}
+        onCategorize={() => void applyAction(t('Categorized'), () => actions.categorize.mutateAsync({ accountId: activeAccountId, ids: [row.item.id], add: ['blue'] }))}
+        onAskAi={() => { setAgentOpen(true); }}
+      />
+    );
+  };
+
+  return (
+    <section
+      aria-label={t('Messages')}
+      className={cn('flex h-full min-h-0 flex-col border-e border-border-default-secondary bg-surface-default-primary', width === 'fill' && 'w-full flex-1')}
+      style={width === 'fill' ? undefined : { width }}
+    >
+      <header className="shrink-0 border-b border-border-default-secondary px-3 pb-2 pt-2.5">
+        <div className="flex items-center gap-1.5">
+          {sidebarCollapsed ? (
+            <Tooltip content={t('Folders')}>
+              <IconButton label={t('Folders')} onClick={() => setSidebarCollapsed(false)}>
+                <Inbox />
+              </IconButton>
+            </Tooltip>
+          ) : null}
+          <div className="relative min-w-0 flex-1">
+            <Search className="pointer-events-none absolute start-2.5 top-1/2 size-4 -translate-y-1/2 text-content-default-secondary" />
+            <Input
+              ref={searchRef}
+              value={search}
+              onChange={(event) => {
+                setSearch(event.target.value);
+                setSearchMode(true);
+              }}
+              onFocus={() => setSearchMode(true)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  setSearch('');
+                  setSearchMode(false);
+                  searchRef.current?.blur();
+                }
+                if (event.key === 'Enter' && isSearch) {
+                  setSearchMode(true);
+                }
+              }}
+              placeholder={t('Search mail')}
+              aria-label={t('Search mail')}
+              className="h-9 ps-8 pe-14 text-sm"
+            />
+            <span className="pointer-events-none absolute end-2 top-1/2 -translate-y-1/2 rounded border border-border-default-secondary px-1 text-2xs text-content-default-secondary">⌘K</span>
+          </div>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                aria-label={t('Filter')}
+                className={cn('relative flex size-[var(--icon-btn)] items-center justify-center rounded-lg text-content-default-secondary hover:bg-surface-default-secondary', activeFilterCount > 0 && 'bg-surface-selected text-content-brand-on-secondary')}
+              >
+                <Filter className="size-[18px]" />
+                {activeFilterCount > 0 ? <span className="absolute end-0.5 top-0.5 flex size-4 items-center justify-center rounded-full bg-surface-brand-primary text-2xs font-bold text-content-brand-on-primary">{activeFilterCount}</span> : null}
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-52">
+              <DropdownMenuLabel>{t('Filter')}</DropdownMenuLabel>
+              <DropdownMenuCheckboxItem checked={Boolean(filter.unread)} onCheckedChange={(value) => setFilter((current) => ({ ...current, unread: Boolean(value) }))}>{t('Unread')}</DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem checked={Boolean(filter.flagged)} onCheckedChange={(value) => setFilter((current) => ({ ...current, flagged: Boolean(value) }))}>{t('Flagged')}</DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem checked={Boolean(filter.hasAttachments)} onCheckedChange={(value) => setFilter((current) => ({ ...current, hasAttachments: Boolean(value) }))}>{t('Has attachments')}</DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem checked={Boolean(filter.toMe)} onCheckedChange={(value) => setFilter((current) => ({ ...current, toMe: Boolean(value) }))}>{t('To me')}</DropdownMenuCheckboxItem>
+              <DropdownMenuCheckboxItem checked={Boolean(filter.mentionsMe)} onCheckedChange={(value) => setFilter((current) => ({ ...current, mentionsMe: Boolean(value) }))}>{t('Mentions me')}</DropdownMenuCheckboxItem>
+              {activeFilterCount > 0 ? (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onSelect={() => setFilter({})}>{t('Clear filters')}</DropdownMenuItem>
+                </>
+              ) : null}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button type="button" aria-label={t('Sort by date')} className="flex size-[var(--icon-btn)] items-center justify-center rounded-lg text-content-default-secondary hover:bg-surface-default-secondary">
+                {sort.endsWith('asc') ? <ArrowUpNarrowWide className="size-[18px]" /> : <ArrowDownWideNarrow className="size-[18px]" />}
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-48">
+              <DropdownMenuLabel>{t('Sort by date')}</DropdownMenuLabel>
+              <DropdownMenuRadioGroup value={sort} onValueChange={(value) => setSort(value as ConversationSort)}>
+                <DropdownMenuRadioItem value="date-desc">{t('Newest')}</DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="date-asc">{t('Oldest')}</DropdownMenuRadioItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuRadioItem value="sender">{t('Sender')}</DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="subject">{t('Subject')}</DropdownMenuRadioItem>
+                <DropdownMenuRadioItem value="size">{t('Size')}</DropdownMenuRadioItem>
+              </DropdownMenuRadioGroup>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+
+        {activeFilterCount > 0 ? (
+          <div className="mt-1.5 flex flex-wrap gap-1">
+            {filter.unread ? <FilterChip label={t('Unread')} onRemove={() => setFilter((current) => ({ ...current, unread: false }))} /> : null}
+            {filter.flagged ? <FilterChip label={t('Flagged')} onRemove={() => setFilter((current) => ({ ...current, flagged: false }))} /> : null}
+            {filter.hasAttachments ? <FilterChip label={t('Has attachments')} onRemove={() => setFilter((current) => ({ ...current, hasAttachments: false }))} /> : null}
+            {filter.toMe ? <FilterChip label={t('To me')} onRemove={() => setFilter((current) => ({ ...current, toMe: false }))} /> : null}
+            {filter.mentionsMe ? <FilterChip label={t('Mentions me')} onRemove={() => setFilter((current) => ({ ...current, mentionsMe: false }))} /> : null}
+          </div>
+        ) : null}
+      </header>
+
+      {selectedInFolder.length >= 2 ? (
+        <BulkToolbar
+          count={selectedInFolder.length}
+          onClear={clearSelection}
+          onMarkRead={() => void applyAction(t('Mark read'), () => actions.markRead.mutateAsync({ accountId: activeAccountId, ids: selectedInFolder, read: true }))}
+          onMarkUnread={() => void applyAction(t('Mark unread'), () => actions.markRead.mutateAsync({ accountId: activeAccountId, ids: selectedInFolder, read: false }))}
+          onArchive={() => void applyAction(t('Archived'), () => actions.archive.mutateAsync({ accountId: activeAccountId, ids: selectedInFolder }))}
+          onDelete={() => void applyAction(t('Deleted'), () => actions.remove.mutateAsync({ accountId: activeAccountId, ids: selectedInFolder }))}
+          onMove={(target) => void applyAction(t('Moved'), () => actions.move.mutateAsync({ accountId: activeAccountId, ids: selectedInFolder, folderId: target }))}
+          onCategorize={() => void applyAction(t('Categorized'), () => actions.categorize.mutateAsync({ accountId: activeAccountId, ids: selectedInFolder, add: ['red'] }))}
+          folderOptions={folderOptions}
+        />
+      ) : (
+        <div className="flex shrink-0 items-center gap-2 px-3 pb-2 pt-1.5">
+          <div className="min-w-0 flex-1">
+            <h1 className="truncate text-lg font-medium text-content-default-primary">
+              {isSearch ? t('Results for “{query}”', { query: search }) : folderLabel}
+            </h1>
+            <div className="text-xs text-content-default-secondary">
+              {isSearch ? t('{count} messages', { count: number(total) }) : t('{count} messages', { count: number(total) })}
+              {isSearch ? <span className="ms-2">· {t('Local')}</span> : null}
+            </div>
+          </div>
+          {!isSearch ? (
+            <div className="flex items-center gap-1">
+              <Tooltip content={t('Select all')}>
+                <IconButton label={t('Select all')} size="sm" onClick={() => selectAll(allLoadedIds)}><Check className="size-4" /></IconButton>
+              </Tooltip>
+              <Tooltip content={t('Agent')}>
+                <IconButton label={t('Agent')} size="sm" active={agentOpen} onClick={() => setAgentOpen(!agentOpen)}><Sparkles /></IconButton>
+              </Tooltip>
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {showTriageTabs && !isSearch ? (
+        <div className="flex shrink-0 items-center gap-1 border-b border-border-default-secondary px-3" role="tablist" aria-label={t('Filter')}>
+          {(['focused', 'other'] as const).map((tab) => (
+            <button
+              key={tab}
+              role="tab"
+              aria-selected={focusedTab === tab}
+              onClick={() => setFocusedTab(tab)}
+              className={cn('relative h-8 px-2 text-sm', focusedTab === tab ? 'font-medium text-content-default-primary' : 'text-content-default-secondary hover:text-content-default-primary')}
+            >
+              {t(tab === 'focused' ? 'Focused' : 'Other')}
+              {focusedTab === tab ? <span className="absolute inset-x-1 bottom-0 h-0.5 rounded-full bg-surface-brand-primary" /> : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {selectedInFolder.length === allLoadedIds.length && allLoadedIds.length > 0 ? (
+        <div className="flex min-h-8 shrink-0 items-center justify-center gap-1 border-b border-border-default-secondary bg-surface-brand-secondary px-3 text-xs text-content-brand-on-secondary">
+          {t('All {count} on this page are selected. Select all {total} in {folder}?', { count: number(allLoadedIds.length), total: number(total), folder: folderLabel })}
+        </div>
+      ) : null}
+
+      <div ref={parentRef} className="min-h-0 flex-1 overflow-y-auto" role="listbox" aria-label={folderLabel} onScroll={() => {
+        const element = parentRef.current;
+        if (!element || isSearch) return;
+        if (element.scrollHeight - element.scrollTop - element.clientHeight < 800 && listQuery.hasNextPage && !listQuery.isFetchingNextPage) {
+          void listQuery.fetchNextPage();
+        }
+      }}>
+        {delayedLoading ? (
+          <div>
+            {Array.from({ length: 8 }).map((_, index) => (
+              <SkeletonRow key={index} compact={settings.density === 'compact'} />
+            ))}
+          </div>
+        ) : rows.length === 0 ? (
+          isSearch ? (
+            <div>
+              <EmptyState
+                icon={<Search />}
+                title={t('No results for “{query}”.', { query: search })}
+                action={{ label: t('Ask AI instead'), onClick: () => { setAgentOpen(true); navigate(`/agent`); } }}
+              />
+              <button type="button" onClick={() => setSearch('')} className="mx-auto block text-sm text-content-brand-primary">{t('Clear filters')}</button>
+            </div>
+          ) : activeFilterCount > 0 ? (
+            <EmptyState icon={<Filter />} title={t('No messages match these filters.')} action={{ label: t('Clear filters'), onClick: () => setFilter({}) }} />
+          ) : (
+            <EmptyState icon={<Inbox />} title={folder?.kind === 'inbox' ? t('Your inbox is empty.') : t('No messages in {folder}.', { folder: folderLabel })} />
+          )
+        ) : virtualizer.getVirtualItems().length === 0 ? (
+          <div>{rows.slice(0, 60).map((row, index) => <div key={row.type === 'group' ? `g-${row.key}` : row.item.id + index}>{renderRow(row)}</div>)}</div>
+        ) : (
+          <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
+            {virtualizer.getVirtualItems().map((virtualRow) => {
+              const row = rows[virtualRow.index];
+              if (!row) return null;
+              return (
+                <div
+                  key={row.type === 'group' ? `g-${row.key}` : row.item.id}
+                  ref={virtualizer.measureElement}
+                  data-index={virtualRow.index}
+                  style={{ position: 'absolute', top: 0, insetInlineStart: 0, width: '100%', transform: `translateY(${virtualRow.start}px)` }}
+                >
+                  {renderRow(row)}
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {!delayedLoading && !isSearch && items.length > 0 ? (
+          <div className="flex h-10 items-center justify-center text-xs text-content-default-secondary">
+            {listQuery.isFetchingNextPage ? t('Loading') : listQuery.hasNextPage ? '' : t('All')}
+          </div>
+        ) : null}
+        {isSearch && searchQuery.data ? (
+          <div className="border-t border-border-default-secondary">
+            <button type="button" onClick={() => void mailCommand('search', { accountId: activeAccountId, query: search, limit: 50, server: true })} className="flex h-10 w-full items-center gap-2 px-3 text-start text-sm text-content-brand-primary hover:bg-surface-hover">
+              <Search className="size-4" /> {t('Search the server too')}
+            </button>
+            <button type="button" onClick={() => { setAgentOpen(true); navigate('/agent'); }} className="flex h-10 w-full items-center gap-2 px-3 text-start text-sm text-content-brand-primary hover:bg-surface-hover">
+              <Sparkles className="size-4" /> {t('Ask AI instead')}
+            </button>
+          </div>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+function useDelayed(active: boolean, delay: number) {
+  const [shown, setShown] = useState(false);
+  useEffect(() => {
+    if (!active) {
+      setShown(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShown(true), delay);
+    return () => window.clearTimeout(timer);
+  }, [active, delay]);
+  return shown;
+}
+
+function FilterChip({ label, onRemove }: { label: string; onRemove: () => void }) {
+  return (
+    <span className="inline-flex h-6 items-center gap-1 rounded-full bg-surface-default-secondary px-2 text-2xs text-content-default-primary">
+      {label}
+      <button type="button" onClick={onRemove} aria-label={`Remove ${label}`} className="flex size-3.5 items-center justify-center rounded-full hover:bg-surface-hover"><X className="size-3" /></button>
+    </span>
+  );
+}
+
+function SkeletonRow({ compact }: { compact: boolean }) {
+  return (
+    <div className={cn('flex items-center gap-2 border-b border-border-default-secondary px-3', compact ? 'h-9' : 'h-[76px]')}>
+      <Skeleton className="size-2 rounded-full" />
+      <Skeleton className="size-8 rounded-full" />
+      <div className="flex-1 space-y-1.5">
+        <Skeleton className="h-3 w-1/3" />
+        <Skeleton className="h-3 w-4/5" />
+        {!compact ? <Skeleton className="h-3 w-2/3" /> : null}
+      </div>
+    </div>
+  );
+}
+
+function BulkToolbar({
+  count,
+  onClear,
+  onMarkRead,
+  onMarkUnread,
+  onArchive,
+  onDelete,
+  onMove,
+  onCategorize,
+  folderOptions,
+}: {
+  count: number;
+  onClear: () => void;
+  onMarkRead: () => void;
+  onMarkUnread: () => void;
+  onArchive: () => void;
+  onDelete: () => void;
+  onMove: (folderId: string) => void;
+  onCategorize: () => void;
+  folderOptions: { id: string; name: string }[];
+}) {
+  const { t, number } = useI18n();
+  return (
+    <div className="flex h-[72px] shrink-0 flex-col justify-center gap-1.5 border-b border-border-default-secondary bg-surface-selected px-3">
+      <div className="flex items-center gap-2">
+        <Checkbox checked aria-label={t('Select all')} />
+        <span className="text-sm font-medium text-content-brand-on-secondary">{t('{count} selected', { count: number(count) })}</span>
+        <Button variant="ghost" size="sm" className="ms-auto h-7" onClick={onClear}><X className="size-3.5" /> {t('Clear selection')}</Button>
+      </div>
+      <div className="flex items-center gap-0.5">
+        <Tooltip content={t('Archive')}><IconButton label={t('Archive')} size="sm" onClick={onArchive}><Archive /></IconButton></Tooltip>
+        <Tooltip content={t('Delete')}><IconButton label={t('Delete')} size="sm" onClick={onDelete}><Trash2 /></IconButton></Tooltip>
+        <Tooltip content={t('Mark read')}><IconButton label={t('Mark read')} size="sm" onClick={onMarkRead}><MailOpen /></IconButton></Tooltip>
+        <Tooltip content={t('Mark unread')}><IconButton label={t('Mark unread')} size="sm" onClick={onMarkUnread}><Mail /></IconButton></Tooltip>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild><IconButton label={t('Move to…')} size="sm"><FolderInput /></IconButton></DropdownMenuTrigger>
+          <DropdownMenuContent align="start">
+            {folderOptions.map((folder) => <DropdownMenuItem key={folder.id} onSelect={() => onMove(folder.id)}>{t(folder.name)}</DropdownMenuItem>)}
+          </DropdownMenuContent>
+        </DropdownMenu>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild><IconButton label={t('Categorize')} size="sm"><Tag /></IconButton></DropdownMenuTrigger>
+          <DropdownMenuContent align="start"><DropdownMenuItem onSelect={onCategorize}>{t('Finance')}</DropdownMenuItem><DropdownMenuItem onSelect={onCategorize}>{t('Project')}</DropdownMenuItem></DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+    </div>
+  );
+}

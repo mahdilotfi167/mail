@@ -1,0 +1,1672 @@
+//! Axum server and EWS operation dispatch for the synthetic mock.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use base64::Engine;
+use roxmltree::{Document, Node};
+use tokio::sync::oneshot;
+use url::Url;
+
+use crate::model::{ItemRecord, JournalKind, Mailbox, ModelError};
+use crate::ntlm;
+use crate::soap;
+
+#[derive(Debug, Clone)]
+pub enum AuthMode {
+    None,
+    Basic { username: String, password: String },
+    Ntlm { user: String, password: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seed {
+    Synthetic,
+    Empty,
+}
+
+#[derive(Debug, Clone)]
+pub struct MockConfig {
+    pub listen: String,
+    pub auth: AuthMode,
+    pub seed: Seed,
+}
+
+impl Default for MockConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:0".to_owned(),
+            auth: AuthMode::Basic {
+                username: "mock".to_owned(),
+                password: "mock".to_owned(),
+            },
+            seed: Seed::Synthetic,
+        }
+    }
+}
+
+impl MockConfig {
+    pub fn basic(username: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            auth: AuthMode::Basic {
+                username: username.into(),
+                password: password.into(),
+            },
+            ..Self::default()
+        }
+    }
+
+    pub fn ntlm(user: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            auth: AuthMode::Ntlm {
+                user: user.into(),
+                password: password.into(),
+            },
+            ..Self::default()
+        }
+    }
+}
+
+struct Inner {
+    mailbox: Mutex<Mailbox>,
+    ntlm: Mutex<HashMap<SocketAddr, ntlm::Connection>>,
+    auth: AuthMode,
+    stats: Mutex<Stats>,
+    behavior: Mutex<Behavior>,
+    requests: AtomicU64,
+}
+
+#[derive(Default)]
+struct Stats {
+    requests: u64,
+    write_attempts: u64,
+    auth_failures: u64,
+}
+
+#[derive(Default)]
+struct Behavior {
+    fail_next_writes: usize,
+    expire_after: Option<u64>,
+    expired_once: bool,
+}
+
+#[derive(Clone)]
+pub struct MockExchange {
+    inner: Arc<Inner>,
+}
+
+impl MockExchange {
+    pub fn new(config: MockConfig) -> Self {
+        let mailbox = match config.seed {
+            Seed::Synthetic => Mailbox::seeded(),
+            Seed::Empty => Mailbox::empty(),
+        };
+        Self {
+            inner: Arc::new(Inner {
+                mailbox: Mutex::new(mailbox),
+                ntlm: Mutex::new(HashMap::new()),
+                auth: config.auth,
+                stats: Mutex::new(Stats::default()),
+                behavior: Mutex::new(Behavior::default()),
+                requests: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    pub fn requests(&self) -> u64 {
+        self.inner.requests.load(Ordering::SeqCst)
+    }
+
+    pub fn write_attempts(&self) -> u64 {
+        self.inner.stats.lock().expect("mock stats").write_attempts
+    }
+
+    pub fn auth_failures(&self) -> u64 {
+        self.inner.stats.lock().expect("mock stats").auth_failures
+    }
+
+    pub fn fail_next_writes(&self, count: usize) {
+        self.inner
+            .behavior
+            .lock()
+            .expect("mock behavior")
+            .fail_next_writes = count;
+    }
+
+    pub fn expire_session_after(&self, requests: u64) {
+        self.inner
+            .behavior
+            .lock()
+            .expect("mock behavior")
+            .expire_after = Some(requests);
+    }
+
+    /// A snapshot for tests and local inspection. The server keeps the real
+    /// state; this clone is safe to read.
+    pub fn mailbox(&self) -> Mailbox {
+        self.inner.mailbox.lock().expect("mock mailbox").clone()
+    }
+
+    pub fn item_count(&self, folder: &str) -> usize {
+        self.inner
+            .mailbox
+            .lock()
+            .expect("mock mailbox")
+            .folder_items(folder)
+            .len()
+    }
+}
+
+pub struct MockServer {
+    endpoint: Url,
+    exchange: MockExchange,
+    shutdown: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockServer {
+    pub async fn start(config: MockConfig) -> std::io::Result<Self> {
+        let listener = tokio::net::TcpListener::bind(&config.listen).await?;
+        let address = listener.local_addr()?;
+        let endpoint =
+            Url::parse(&format!("http://{address}/EWS/Exchange.asmx")).expect("mock endpoint URL");
+        let exchange = MockExchange::new(config);
+        let app = Router::new()
+            .route("/EWS/Exchange.asmx", post(ews_handler))
+            .route("/health", get(|| async { "ok" }))
+            .with_state(exchange.inner.clone());
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+        Ok(Self {
+            endpoint,
+            exchange,
+            shutdown: Some(shutdown_tx),
+            task,
+        })
+    }
+
+    pub fn endpoint(&self) -> &Url {
+        &self.endpoint
+    }
+
+    pub fn exchange(&self) -> &MockExchange {
+        &self.exchange
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(sender) = self.shutdown.take() {
+            let _ = sender.send(());
+        }
+        let _ = self.task.await;
+    }
+}
+
+async fn ews_handler(
+    State(inner): State<Arc<Inner>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = authenticate(&inner, peer, &headers) {
+        return response;
+    }
+
+    let text = match std::str::from_utf8(&body) {
+        Ok(text) => text,
+        Err(_) => return xml_error(StatusCode::BAD_REQUEST, "Fault", "request is not UTF-8"),
+    };
+    let document = match Document::parse(text) {
+        Ok(document) => document,
+        Err(error) => {
+            return xml_error(
+                StatusCode::BAD_REQUEST,
+                "Fault",
+                &format!("invalid XML: {error}"),
+            );
+        }
+    };
+    let Some(action) = operation_name(&document) else {
+        return xml_error(StatusCode::BAD_REQUEST, "Fault", "missing SOAP body");
+    };
+    let is_write = is_write_operation(&action);
+
+    inner.requests.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut stats = inner.stats.lock().expect("mock stats");
+        stats.requests += 1;
+        if is_write {
+            stats.write_attempts += 1;
+        }
+    }
+
+    if is_write {
+        let mut behavior = inner.behavior.lock().expect("mock behavior");
+        if behavior.fail_next_writes > 0 {
+            behavior.fail_next_writes -= 1;
+            drop(behavior);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::CONTENT_TYPE, "text/plain")],
+                "injected write failure".to_owned(),
+            )
+                .into_response();
+        }
+    }
+
+    {
+        let mut behavior = inner.behavior.lock().expect("mock behavior");
+        if let Some(after) = behavior.expire_after
+            && !behavior.expired_once
+            && inner.requests.load(Ordering::SeqCst) >= after
+        {
+            behavior.expired_once = true;
+            drop(behavior);
+            return (
+                StatusCode::from_u16(440).expect("440 is a valid status"),
+                [(header::CONTENT_TYPE, "text/xml")],
+                "<error>session expired</error>".to_owned(),
+            )
+                .into_response();
+        }
+    }
+
+    let mut mailbox = inner.mailbox.lock().expect("mock mailbox");
+    match dispatch(&action, &document, &mut mailbox) {
+        Ok(inner_xml) => xml_ok(&soap::envelope(&action, &inner_xml)),
+        Err(error) => xml_ok(&soap::error(&action, error.code, &error.message)),
+    }
+}
+
+fn authenticate(inner: &Inner, peer: SocketAddr, headers: &HeaderMap) -> Option<Response> {
+    match &inner.auth {
+        AuthMode::None => None,
+        AuthMode::Basic { username, password } => {
+            let value = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_basic);
+            match value {
+                Some((user, pass)) if user == *username && pass == *password => None,
+                _ => {
+                    inner.stats.lock().expect("mock stats").auth_failures += 1;
+                    Some(
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            [(header::WWW_AUTHENTICATE, "Basic realm=\"mock-exchange\"")],
+                            "authentication required",
+                        )
+                            .into_response(),
+                    )
+                }
+            }
+        }
+        AuthMode::Ntlm { user, password } => {
+            let header = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok());
+            let mut connections = inner.ntlm.lock().expect("ntlm connections");
+            let connection = connections.entry(peer).or_default();
+
+            if header.is_none() {
+                if connection.authenticated {
+                    return None;
+                }
+                return Some(ntlm_unauthorized(None, inner));
+            }
+            let Some((kind, token)) = header.and_then(ntlm::parse_header) else {
+                return Some(ntlm_unauthorized(None, inner));
+            };
+            match kind {
+                ntlm::Kind::Negotiate => match connection.challenge(&token) {
+                    Ok(challenge) => Some(ntlm_unauthorized(Some(&challenge), inner)),
+                    Err(_) => Some(ntlm_unauthorized(None, inner)),
+                },
+                ntlm::Kind::Authenticate => {
+                    if connection.authenticate(&token, user, password).is_ok() {
+                        None
+                    } else {
+                        Some(ntlm_unauthorized(None, inner))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_basic(value: &str) -> Option<(String, String)> {
+    let encoded = value.trim().strip_prefix("Basic ")?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    let (user, password) = text.split_once(':')?;
+    Some((user.to_owned(), password.to_owned()))
+}
+
+fn ntlm_unauthorized(challenge: Option<&[u8]>, inner: &Inner) -> Response {
+    inner.stats.lock().expect("mock stats").auth_failures += 1;
+    let value = challenge
+        .map(ntlm::challenge_header)
+        .unwrap_or_else(|| "NTLM".to_owned());
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, value.as_str())],
+        "authentication required",
+    )
+        .into_response()
+}
+
+fn operation_name(document: &Document<'_>) -> Option<String> {
+    let body = document.descendants().find(|node| local(*node) == "Body")?;
+    body.children()
+        .find(|node| node.is_element())
+        .map(|node| local(node).to_owned())
+}
+
+fn is_write_operation(action: &str) -> bool {
+    matches!(
+        action,
+        "CreateItem"
+            | "UpdateItem"
+            | "SendItem"
+            | "MoveItem"
+            | "CopyItem"
+            | "DeleteItem"
+            | "AcceptItem"
+            | "TentativelyAcceptItem"
+            | "DeclineItem"
+            | "CreateAttachment"
+            | "CreateFolder"
+            | "UpdateFolder"
+            | "MoveFolder"
+            | "SetUserOofSettings"
+            | "UpdateInboxRules"
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+fn dispatch(
+    action: &str,
+    document: &Document<'_>,
+    mailbox: &mut Mailbox,
+) -> Result<String, ModelError> {
+    let body = document
+        .descendants()
+        .find(|node| local(*node) == "Body")
+        .ok_or_else(|| ModelError::invalid("missing SOAP Body"))?;
+    let request = body
+        .children()
+        .find(|node| node.is_element())
+        .ok_or_else(|| ModelError::invalid("missing operation element"))?;
+
+    match action {
+        "GetFolder" => get_folder(request, mailbox),
+        "FindFolder" => find_folder(request, mailbox),
+        "FindItem" => find_item(request, mailbox),
+        "GetItem" => get_item(request, mailbox),
+        "GetAttachment" => get_attachment(request, mailbox),
+        "ResolveNames" => resolve_names(request, mailbox),
+        "SyncFolderHierarchy" => sync_folder_hierarchy(request, mailbox),
+        "SyncFolderItems" => sync_folder_items(request, mailbox),
+        "CreateItem" => create_item(request, mailbox),
+        "UpdateItem" => update_item(request, mailbox),
+        "SendItem" => send_item(request, mailbox),
+        "MoveItem" => move_or_copy_item(request, mailbox, false),
+        "CopyItem" => move_or_copy_item(request, mailbox, true),
+        "DeleteItem" => delete_item(request, mailbox),
+        "CreateAttachment" => create_attachment(request, mailbox),
+        "AcceptItem" | "TentativelyAcceptItem" | "DeclineItem" => Ok(String::new()),
+        "CreateFolder" => create_folder(request, mailbox),
+        "UpdateFolder" => update_folder(request, mailbox),
+        "MoveFolder" => move_folder(request, mailbox),
+        "GetUserOofSettings" => get_oof(mailbox),
+        "SetUserOofSettings" => set_oof(request, mailbox),
+        "GetInboxRules" => get_inbox_rules(mailbox),
+        "UpdateInboxRules" => update_inbox_rules(request, mailbox),
+        "GetUserConfiguration" => get_user_configuration(request, mailbox),
+        "GetRooms" => get_rooms(mailbox),
+        "GetRoomLists" => get_room_lists(mailbox),
+        other => Err(ModelError::invalid(format!(
+            "unsupported operation {other}"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+fn get_folder(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String, ModelError> {
+    let folder_id = resolve_context_folder(request, mailbox, &["FolderIds"])?;
+    let folder = mailbox
+        .folders
+        .get(&folder_id)
+        .ok_or_else(|| ModelError::not_found("folder"))?;
+    Ok(format!(
+        "<m:Folders>{}</m:Folders>",
+        soap::folder_xml(folder, mailbox)
+    ))
+}
+
+fn find_folder(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String, ModelError> {
+    let parent = resolve_context_folder(request, mailbox, &["ParentFolderIds"])?;
+    let deep = attr(request, "Traversal") == Some("Deep");
+    let descendants = deep.then(|| mailbox.folder_descendants(&parent));
+    let folders: Vec<String> = mailbox
+        .folders
+        .values()
+        .filter(|folder| {
+            if let Some(descendants) = &descendants {
+                descendants.contains(&folder.id)
+            } else {
+                folder.parent_id.as_deref() == Some(parent.as_str())
+            }
+        })
+        .map(|folder| soap::folder_xml(folder, mailbox))
+        .collect();
+    Ok(format!(
+        r#"<m:RootFolder TotalItemsInView="{}" IndexedPagingOffset="{}" IncludesLastItemInRange="true"><m:Folders>{}</m:Folders></m:RootFolder>"#,
+        folders.len(),
+        folders.len(),
+        folders.join("")
+    ))
+}
+
+fn find_item(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String, ModelError> {
+    let folder = resolve_context_folder(request, mailbox, &["ParentFolderIds"])?;
+    let (offset, page_max) = page(request);
+    let calendar_view = calendar_view(request);
+    let max = calendar_view
+        .as_ref()
+        .map(|view| view.max_entries as usize)
+        .unwrap_or(page_max);
+    let (base_shape, body_type) = shape(request);
+    let restriction = restriction(request);
+
+    let mut items: Vec<&ItemRecord> = mailbox
+        .folder_items(&folder)
+        .into_iter()
+        .filter(|item| item_matches(item, restriction.as_ref()))
+        .filter(|item| {
+            calendar_view
+                .as_ref()
+                .is_none_or(|view| item.kind == "CalendarItem" && overlaps(item, view))
+        })
+        .collect();
+
+    if calendar_view.is_some() {
+        items.sort_by(|a, b| a.start.cmp(&b.start));
+    } else if let Some((field, descending)) = sort_order(request) {
+        match field.as_str() {
+            "item:Subject" => items.sort_by(|a, b| a.subject.cmp(&b.subject)),
+            _ => items.sort_by(|a, b| a.received_at.cmp(&b.received_at)),
+        }
+        if descending {
+            items.reverse();
+        }
+    } else {
+        items.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+    }
+
+    let total = items.len();
+    let page_items: Vec<String> = items
+        .into_iter()
+        .skip(if calendar_view.is_some() { 0 } else { offset })
+        .take(max)
+        .map(|item| soap::item_xml(mailbox, item, &base_shape, &body_type))
+        .collect();
+    let returned = page_items.len();
+    let includes_last = offset.saturating_add(returned) >= total;
+    Ok(format!(
+        r#"<m:RootFolder TotalItemsInView="{total}" IndexedPagingOffset="{}" IncludesLastItemInRange="{includes_last}"><m:Items>{}</m:Items></m:RootFolder>"#,
+        offset.saturating_add(returned),
+        page_items.join("")
+    ))
+}
+
+fn get_item(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String, ModelError> {
+    let (base_shape, body_type) = shape(request);
+    let ids = item_ids(request, "ItemIds");
+    let mut items = Vec::new();
+    for id in ids {
+        if let Some(item) = mailbox.items.get(&id) {
+            if item.deleted {
+                return Err(ModelError::not_found("item"));
+            }
+            items.push(soap::item_xml(mailbox, item, &base_shape, &body_type));
+        } else {
+            return Err(ModelError::not_found("item"));
+        }
+    }
+    Ok(format!("<m:Items>{}</m:Items>", items.join("")))
+}
+
+fn get_attachment(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String, ModelError> {
+    let ids = node_ids(request, "AttachmentIds", "AttachmentId");
+    if ids.is_empty() {
+        return Err(ModelError::invalid("missing AttachmentIds"));
+    }
+    let mut attachments = Vec::new();
+    for id in ids {
+        let attachment = mailbox
+            .attachments
+            .get(&id)
+            .ok_or_else(|| ModelError::not_found("attachment"))?;
+        attachments.push(soap::attachment_xml(attachment, true));
+    }
+    Ok(format!(
+        "<m:Attachments>{}</m:Attachments>",
+        attachments.join("")
+    ))
+}
+
+fn resolve_names(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String, ModelError> {
+    let query = child_text(request, "UnresolvedEntry").unwrap_or_default();
+    let needle = query.to_lowercase();
+    let mut results = Vec::new();
+    for item in mailbox.items.values() {
+        if item.kind != "Contact" && item.kind != "Message" {
+            continue;
+        }
+        let matches = item.subject.to_lowercase().contains(&needle)
+            || item.from.as_ref().is_some_and(|(name, address)| {
+                name.as_deref()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(&needle)
+                    || address.to_lowercase().contains(&needle)
+            })
+            || item.to.iter().any(|(name, address)| {
+                name.as_deref()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(&needle)
+                    || address.to_lowercase().contains(&needle)
+            });
+        if matches {
+            let (name, address) = if item.kind == "Contact" {
+                (
+                    item.subject.clone(),
+                    item.to
+                        .first()
+                        .map(|(_, address)| address.clone())
+                        .unwrap_or_else(|| "contact@example.test".to_owned()),
+                )
+            } else {
+                let (name, address) = item.from.clone().unwrap_or((
+                    Some(item.subject.clone()),
+                    "unknown@example.test".to_owned(),
+                ));
+                (name.unwrap_or_else(|| address.clone()), address)
+            };
+            results.push(format!(
+                "<m:Resolution><t:Mailbox><t:Name>{}</t:Name><t:EmailAddress>{}</t:EmailAddress><t:RoutingType>SMTP</t:RoutingType></t:Mailbox></m:Resolution>",
+                soap::escape(&name),
+                soap::escape(&address)
+            ));
+        }
+    }
+    Ok(format!(
+        r#"<m:ResolutionSet TotalItemsInView="{}" IncludesLastItemInRange="true">{}</m:ResolutionSet>"#,
+        results.len(),
+        results.join("")
+    ))
+}
+
+fn sync_folder_items(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String, ModelError> {
+    let folder = resolve_context_folder(request, mailbox, &["SyncFolderId"])?;
+    let state = child_text(request, "SyncState");
+    let start = match state.as_deref() {
+        Some(state) => mailbox.parse_sync_state(&folder, state)?,
+        None => 0,
+    };
+    let (base_shape, body_type) = shape(request);
+    let mut changes = Vec::new();
+    for entry in mailbox.item_journal.iter().skip(start) {
+        if entry.folder != folder {
+            continue;
+        }
+        match entry.kind {
+            JournalKind::Create => {
+                if let Some(item) = mailbox.items.get(&entry.item_id)
+                    && !item.deleted
+                {
+                    changes.push(format!(
+                        "<t:Create>{}</t:Create>",
+                        soap::item_xml(mailbox, item, &base_shape, &body_type)
+                    ));
+                }
+            }
+            JournalKind::Update => {
+                if let Some(item) = mailbox.items.get(&entry.item_id)
+                    && !item.deleted
+                {
+                    changes.push(format!(
+                        "<t:Update>{}</t:Update>",
+                        soap::item_xml(mailbox, item, &base_shape, &body_type)
+                    ));
+                }
+            }
+            JournalKind::Delete => {
+                changes.push(format!(
+                    r#"<t:Delete><t:ItemId Id="{}"/></t:Delete>"#,
+                    soap::escape(&entry.item_id)
+                ));
+            }
+        }
+    }
+    let next = mailbox.sync_state(&folder, mailbox.item_journal.len());
+    Ok(format!(
+        r#"<m:RootFolder IncludesLastItemInRange="true"><m:SyncState>{}</m:SyncState><m:Changes>{}</m:Changes></m:RootFolder>"#,
+        soap::escape(&next),
+        changes.join("")
+    ))
+}
+
+fn sync_folder_hierarchy(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String, ModelError> {
+    let state = child_text(request, "SyncState");
+    let change = |folder: &crate::model::FolderRecord, change: &str| {
+        format!(
+            "<t:{change}>{}</t:{change}>",
+            soap::folder_xml(folder, mailbox)
+        )
+    };
+    let mut changes = Vec::new();
+    if let Some(state) = state.as_deref() {
+        let start = mailbox.parse_hierarchy_state(state)?;
+        for entry in mailbox.folder_journal.iter().skip(start) {
+            if let Some(folder) = mailbox.folders.get(&entry.folder_id) {
+                let kind = match entry.kind {
+                    JournalKind::Create => "Create",
+                    JournalKind::Update => "Update",
+                    JournalKind::Delete => "Delete",
+                };
+                changes.push(change(folder, kind));
+            }
+        }
+    } else {
+        // A first sync is a snapshot of every current folder, not just folders
+        // created through CreateFolder. Distinguished folders are seeded
+        // directly and have no journal entry of their own.
+        for folder in mailbox.folders.values() {
+            changes.push(change(folder, "Create"));
+        }
+    }
+    let next = mailbox.hierarchy_state(mailbox.folder_journal.len());
+    Ok(format!(
+        r#"<m:RootFolder IncludesLastItemInRange="true"><m:SyncState>{}</m:SyncState><m:Changes>{}</m:Changes></m:RootFolder>"#,
+        soap::escape(&next),
+        changes.join("")
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Writes
+// ---------------------------------------------------------------------------
+
+fn create_item(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, ModelError> {
+    let disposition = attr(request, "MessageDisposition").unwrap_or("SaveOnly");
+    let items = child(request, "Items")
+        .or_else(|| find_descendant(request, "Items"))
+        .ok_or_else(|| ModelError::invalid("missing Items"))?;
+    let node = items
+        .children()
+        .find(|node| node.is_element())
+        .ok_or_else(|| ModelError::invalid("missing item element"))?;
+
+    let item = match local(node) {
+        "Message" => create_message_item(node, disposition, mailbox)?,
+        "CalendarItem" => create_calendar_item(node, mailbox)?,
+        "Contact" => create_contact_item(node, mailbox)?,
+        "Task" => create_task_item(node, mailbox)?,
+        "ReplyToItem" | "ReplyAllToItem" | "ForwardItem" => {
+            create_reply_item(node, disposition, mailbox)?
+        }
+        other => return Err(ModelError::invalid(format!("unsupported item {other}"))),
+    };
+
+    Ok(format!(
+        "<m:Items>{}</m:Items>",
+        soap::item_xml(mailbox, &item, "IdOnly", "Text")
+    ))
+}
+
+fn create_message_item(
+    node: Node<'_, '_>,
+    disposition: &str,
+    mailbox: &mut Mailbox,
+) -> Result<ItemRecord, ModelError> {
+    let subject = child_text(node, "Subject").unwrap_or_default();
+    let (body, body_type) = body(node);
+    let send = matches!(disposition, "SendAndSaveCopy" | "SendOnly");
+    let folder = if send { "sentitems" } else { "drafts" };
+    let now = now();
+    let mut item = mailbox.new_item_record(
+        "Message",
+        folder,
+        &subject,
+        &body,
+        &body_type,
+        Some("Me".to_owned()),
+        "me@example.test",
+        send,
+        &now,
+    );
+    item.to = mailboxes(node, "ToRecipients");
+    item.cc = mailboxes(node, "CcRecipients");
+    item.bcc = mailboxes(node, "BccRecipients");
+    item.categories = categories(node);
+    if let Some(importance) = child_text(node, "Importance") {
+        item.importance = importance;
+    }
+    if send {
+        item.sent_at = Some(now);
+    }
+    let item = mailbox.create_item(item);
+    Ok(item)
+}
+
+fn create_calendar_item(
+    node: Node<'_, '_>,
+    mailbox: &mut Mailbox,
+) -> Result<ItemRecord, ModelError> {
+    let subject = child_text(node, "Subject").unwrap_or_default();
+    let (body, body_type) = body(node);
+    let now = now();
+    let mut item = mailbox.new_item_record(
+        "CalendarItem",
+        "calendar",
+        &subject,
+        &body,
+        &body_type,
+        Some("Me".to_owned()),
+        "me@example.test",
+        true,
+        &now,
+    );
+    item.start = child_text(node, "Start");
+    item.end = child_text(node, "End");
+    item.is_all_day = child_text(node, "IsAllDayEvent")
+        .and_then(|value| parse_bool(&value))
+        .unwrap_or(false);
+    item.location = child_text(node, "Location");
+    item.required_attendees = mailboxes(node, "RequiredAttendees");
+    item.optional_attendees = mailboxes(node, "OptionalAttendees");
+    item.reminder_minutes =
+        child_text(node, "ReminderMinutesBeforeStart").and_then(|value| value.parse().ok());
+    Ok(mailbox.create_item(item))
+}
+
+fn create_contact_item(
+    node: Node<'_, '_>,
+    mailbox: &mut Mailbox,
+) -> Result<ItemRecord, ModelError> {
+    let display = child_text(node, "DisplayName")
+        .or_else(|| child_text(node, "Subject"))
+        .unwrap_or_default();
+    let now = now();
+    let mut item = mailbox.new_item_record(
+        "Contact",
+        "contacts",
+        &display,
+        "",
+        "Text",
+        Some("Me".to_owned()),
+        "me@example.test",
+        true,
+        &now,
+    );
+    item.item_class = "IPM.Contact".to_owned();
+    if let Some(address) = find_descendant(node, "EmailAddresses")
+        .and_then(|emails| find_descendant(emails, "Entry"))
+        .map(|entry| entry.text().unwrap_or_default().to_owned())
+    {
+        item.to.push((Some(display), address));
+    }
+    Ok(mailbox.create_item(item))
+}
+
+fn create_task_item(node: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<ItemRecord, ModelError> {
+    let subject = child_text(node, "Subject").unwrap_or_default();
+    let (body, body_type) = body(node);
+    let now = now();
+    let mut item = mailbox.new_item_record(
+        "Task",
+        "tasks",
+        &subject,
+        &body,
+        &body_type,
+        Some("Me".to_owned()),
+        "me@example.test",
+        false,
+        &now,
+    );
+    item.item_class = "IPM.Task".to_owned();
+    Ok(mailbox.create_item(item))
+}
+
+fn create_reply_item(
+    node: Node<'_, '_>,
+    disposition: &str,
+    mailbox: &mut Mailbox,
+) -> Result<ItemRecord, ModelError> {
+    let reference = find_descendant(node, "ReferenceItemId")
+        .and_then(|id| attr(id, "Id"))
+        .ok_or_else(|| ModelError::not_found("reference item"))?;
+    let original = mailbox
+        .items
+        .get(reference)
+        .ok_or_else(|| ModelError::not_found("reference item"))?
+        .clone();
+    let (body, body_type) = body(node);
+    let prefix = match local(node) {
+        "ForwardItem" => "Fwd: ",
+        _ => "Re: ",
+    };
+    let send = matches!(disposition, "SendAndSaveCopy" | "SendOnly");
+    let folder = if send { "sentitems" } else { "drafts" };
+    let now = now();
+    let mut item = mailbox.new_item_record(
+        "Message",
+        folder,
+        &format!("{prefix}{}", original.subject),
+        &body,
+        &body_type,
+        Some("Me".to_owned()),
+        "me@example.test",
+        send,
+        &now,
+    );
+    item.to = mailboxes(node, "ToRecipients");
+    item.cc = mailboxes(node, "CcRecipients");
+    item.conversation_id = original.conversation_id.clone();
+    if send {
+        item.sent_at = Some(now);
+    }
+    Ok(mailbox.create_item(item))
+}
+
+fn update_item(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, ModelError> {
+    let item_change = find_descendant(request, "ItemChange")
+        .ok_or_else(|| ModelError::invalid("missing ItemChange"))?;
+    let id_node =
+        child(item_change, "ItemId").ok_or_else(|| ModelError::invalid("missing ItemId"))?;
+    let id = attr(id_node, "Id")
+        .ok_or_else(|| ModelError::invalid("missing ItemId.Id"))?
+        .to_owned();
+    let change_key = attr(id_node, "ChangeKey").map(str::to_owned);
+
+    let mut subject = None;
+    let mut body_value = None;
+    let mut body_type = None;
+    let mut to = None;
+    let mut cc = None;
+    let mut bcc = None;
+    let mut start = None;
+    let mut end = None;
+    let mut is_all_day = None;
+    let mut location = None;
+    let mut reminder_minutes = None;
+    let mut required_attendees = None;
+    let mut optional_attendees = None;
+    let mut is_read = None;
+    let mut categories_value = None;
+    let mut importance = None;
+
+    if let Some(updates) = find_descendant(item_change, "Updates") {
+        for field in updates.descendants() {
+            if local(field) != "SetItemField" {
+                continue;
+            }
+            let Some(field_uri) =
+                find_descendant(field, "FieldURI").and_then(|n| attr(n, "FieldURI"))
+            else {
+                continue;
+            };
+            match field_uri {
+                "item:Subject" => {
+                    subject = find_descendant(field, "Subject")
+                        .and_then(|n| n.text())
+                        .map(str::to_owned)
+                }
+                "item:Body" => {
+                    if let Some(node) = find_descendant(field, "Body") {
+                        body_value = Some(node.text().unwrap_or_default().to_owned());
+                        body_type = Some(attr(node, "BodyType").unwrap_or("Text").to_owned());
+                    }
+                }
+                "message:IsRead" => {
+                    is_read = find_descendant(field, "IsRead")
+                        .and_then(|n| n.text())
+                        .and_then(parse_bool);
+                }
+                "message:ToRecipients" => {
+                    to = Some(mailboxes(field, "ToRecipients"));
+                }
+                "message:CcRecipients" => {
+                    cc = Some(mailboxes(field, "CcRecipients"));
+                }
+                "message:BccRecipients" => {
+                    bcc = Some(mailboxes(field, "BccRecipients"));
+                }
+                "calendar:Start" => {
+                    start = find_descendant(field, "Start")
+                        .and_then(|n| n.text())
+                        .map(str::to_owned);
+                }
+                "calendar:End" => {
+                    end = find_descendant(field, "End")
+                        .and_then(|n| n.text())
+                        .map(str::to_owned);
+                }
+                "calendar:IsAllDayEvent" => {
+                    is_all_day = find_descendant(field, "IsAllDayEvent")
+                        .and_then(|n| n.text())
+                        .and_then(parse_bool);
+                }
+                "calendar:Location" => {
+                    location = find_descendant(field, "Location")
+                        .and_then(|n| n.text())
+                        .map(str::to_owned);
+                }
+                "calendar:ReminderMinutesBeforeStart" => {
+                    reminder_minutes = find_descendant(field, "ReminderMinutesBeforeStart")
+                        .and_then(|n| n.text())
+                        .and_then(|value| value.parse().ok());
+                }
+                "calendar:RequiredAttendees" => {
+                    required_attendees = Some(mailboxes(field, "RequiredAttendees"));
+                }
+                "calendar:OptionalAttendees" => {
+                    optional_attendees = Some(mailboxes(field, "OptionalAttendees"));
+                }
+                "item:Categories" => {
+                    categories_value = Some(
+                        find_descendant(field, "Categories")
+                            .map(|container| {
+                                container
+                                    .descendants()
+                                    .filter(|n| local(*n) == "String")
+                                    .filter_map(|n| n.text().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    );
+                }
+                "item:Importance" => {
+                    importance = find_descendant(field, "Importance")
+                        .and_then(|n| n.text())
+                        .map(str::to_owned)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let item = mailbox.update_item(&id, change_key.as_deref(), move |item| {
+        if let Some(subject) = subject {
+            item.subject = subject;
+        }
+        if let Some(body) = body_value {
+            item.body = body;
+            item.body_type = body_type.clone().unwrap_or_else(|| "Text".to_owned());
+        }
+        if let Some(is_read) = is_read {
+            item.is_read = is_read;
+        }
+        if let Some(recipients) = to {
+            item.to = recipients;
+        }
+        if let Some(recipients) = cc {
+            item.cc = recipients;
+        }
+        if let Some(recipients) = bcc {
+            item.bcc = recipients;
+        }
+        if let Some(start) = start {
+            item.start = Some(start);
+        }
+        if let Some(end) = end {
+            item.end = Some(end);
+        }
+        if let Some(is_all_day) = is_all_day {
+            item.is_all_day = is_all_day;
+        }
+        if let Some(location) = location {
+            item.location = Some(location);
+        }
+        if let Some(minutes) = reminder_minutes {
+            item.reminder_minutes = Some(minutes);
+        }
+        if let Some(recipients) = required_attendees {
+            item.required_attendees = recipients;
+        }
+        if let Some(recipients) = optional_attendees {
+            item.optional_attendees = recipients;
+        }
+        if let Some(categories) = categories_value {
+            item.categories = categories;
+        }
+        if let Some(importance) = importance {
+            item.importance = importance;
+        }
+    })?;
+    Ok(format!(
+        "<m:Items>{}</m:Items>",
+        soap::item_xml(mailbox, &item, "IdOnly", "Text")
+    ))
+}
+
+fn send_item(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, ModelError> {
+    let id = item_ids(request, "ItemIds")
+        .into_iter()
+        .next()
+        .ok_or_else(|| ModelError::invalid("missing ItemIds"))?;
+    mailbox.move_item(&id, "sentitems")?;
+    let now = now();
+    mailbox.update_item(&id, None, |item| {
+        item.sent_at = Some(now);
+        item.is_read = true;
+    })?;
+    Ok(String::new())
+}
+
+fn move_or_copy_item(
+    request: Node<'_, '_>,
+    mailbox: &mut Mailbox,
+    copy: bool,
+) -> Result<String, ModelError> {
+    let destination = resolve_context_folder(request, mailbox, &["ToFolderId"])?;
+    let ids = item_ids(request, "ItemIds");
+    let mut moved = Vec::new();
+    for id in ids {
+        let item = if copy {
+            mailbox.copy_item(&id, &destination)?
+        } else {
+            mailbox.move_item(&id, &destination)?
+        };
+        moved.push(soap::item_xml(mailbox, &item, "IdOnly", "Text"));
+    }
+    Ok(format!("<m:Items>{}</m:Items>", moved.join("")))
+}
+
+fn delete_item(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, ModelError> {
+    let mode = attr(request, "DeleteType").unwrap_or("MoveToDeletedItems");
+    for id in item_ids(request, "ItemIds") {
+        mailbox.delete_item(&id, mode)?;
+    }
+    Ok(String::new())
+}
+
+fn create_attachment(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, ModelError> {
+    let parent = find_descendant(request, "ParentItemId")
+        .and_then(|node| attr(node, "Id"))
+        .ok_or_else(|| ModelError::invalid("missing ParentItemId"))?
+        .to_owned();
+    let attachment = find_descendant(request, "FileAttachment")
+        .ok_or_else(|| ModelError::invalid("missing FileAttachment"))?;
+    let name = child_text(attachment, "Name").unwrap_or_else(|| "attachment.bin".to_owned());
+    let content_type = child_text(attachment, "ContentType")
+        .unwrap_or_else(|| "application/octet-stream".to_owned());
+    let content = child_text(attachment, "Content")
+        .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+        .unwrap_or_default();
+    let is_inline = child_text(attachment, "IsInline")
+        .and_then(|value| parse_bool(&value))
+        .unwrap_or(false);
+    let attachment = mailbox.add_attachment(&parent, &name, &content_type, content, is_inline)?;
+    Ok(format!(
+        "<m:Attachments>{}</m:Attachments>",
+        soap::attachment_xml(&attachment, false)
+    ))
+}
+
+fn create_folder(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, ModelError> {
+    let parent = resolve_context_folder(request, mailbox, &["ParentFolderId"])?;
+    let name = find_descendant(request, "DisplayName")
+        .and_then(|node| node.text())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| ModelError::invalid("missing DisplayName"))?;
+    let class = find_descendant(request, "FolderClass")
+        .and_then(|node| node.text())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "IPF.Note".to_owned());
+    let folder = mailbox.create_folder_record(Some(&parent), &name, &class);
+    Ok(format!(
+        "<m:Folders>{}</m:Folders>",
+        soap::folder_xml(&folder, mailbox)
+    ))
+}
+
+fn update_folder(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, ModelError> {
+    let id = find_descendant(request, "FolderId")
+        .and_then(|node| attr(node, "Id"))
+        .ok_or_else(|| ModelError::invalid("missing FolderId"))?
+        .to_owned();
+    let name = find_descendant(request, "DisplayName")
+        .and_then(|node| node.text())
+        .ok_or_else(|| ModelError::invalid("missing DisplayName"))?
+        .to_owned();
+    let folder = {
+        let folder = mailbox
+            .folders
+            .get_mut(&id)
+            .ok_or_else(|| ModelError::not_found("folder"))?;
+        folder.display_name = name;
+        folder.clone()
+    };
+    mailbox
+        .folder_journal
+        .push(crate::model::FolderJournalEntry {
+            folder_id: id,
+            kind: JournalKind::Update,
+        });
+    Ok(format!(
+        "<m:Folders>{}</m:Folders>",
+        soap::folder_xml(&folder, mailbox)
+    ))
+}
+
+fn move_folder(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, ModelError> {
+    let destination = resolve_context_folder(request, mailbox, &["ToFolderId"])?;
+    let id = find_descendant(request, "FolderIds")
+        .and_then(|container| find_descendant(container, "FolderId"))
+        .and_then(|node| attr(node, "Id"))
+        .ok_or_else(|| ModelError::invalid("missing FolderIds"))?
+        .to_owned();
+    let folder = {
+        let folder = mailbox
+            .folders
+            .get_mut(&id)
+            .ok_or_else(|| ModelError::not_found("folder"))?;
+        folder.parent_id = Some(destination);
+        folder.clone()
+    };
+    mailbox
+        .folder_journal
+        .push(crate::model::FolderJournalEntry {
+            folder_id: id,
+            kind: JournalKind::Update,
+        });
+    Ok(format!(
+        "<m:Folders>{}</m:Folders>",
+        soap::folder_xml(&folder, mailbox)
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+fn get_oof(mailbox: &Mailbox) -> Result<String, ModelError> {
+    Ok(format!(
+        "<m:UserOofSettings><t:OofState>{}</t:OofState><t:ExternalAudience>{}</t:ExternalAudience><t:InternalReply><t:Message>{}</t:Message></t:InternalReply><t:ExternalReply><t:Message>{}</t:Message></t:ExternalReply></m:UserOofSettings>",
+        soap::escape(&mailbox.oof.state),
+        soap::escape(&mailbox.oof.external_audience),
+        soap::escape(&mailbox.oof.internal_reply),
+        soap::escape(&mailbox.oof.external_reply)
+    ))
+}
+
+fn set_oof(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, ModelError> {
+    let settings = find_descendant(request, "UserOofSettings")
+        .ok_or_else(|| ModelError::invalid("missing UserOofSettings"))?;
+    if let Some(state) = child_text(settings, "OofState") {
+        mailbox.oof.state = state;
+    }
+    if let Some(audience) = child_text(settings, "ExternalAudience") {
+        mailbox.oof.external_audience = audience;
+    }
+    if let Some(reply) = find_descendant(settings, "InternalReply")
+        .and_then(|node| find_descendant(node, "Message"))
+        .and_then(|node| node.text())
+    {
+        mailbox.oof.internal_reply = reply.to_owned();
+    }
+    if let Some(reply) = find_descendant(settings, "ExternalReply")
+        .and_then(|node| find_descendant(node, "Message"))
+        .and_then(|node| node.text())
+    {
+        mailbox.oof.external_reply = reply.to_owned();
+    }
+    Ok(String::new())
+}
+
+fn get_inbox_rules(mailbox: &Mailbox) -> Result<String, ModelError> {
+    let rules: Vec<String> = mailbox
+        .rules
+        .iter()
+        .map(|rule| {
+            format!(
+                r#"<t:Rule><t:RuleId Id="{}"/><t:DisplayName>{}</t:DisplayName><t:Priority>{}</t:Priority><t:IsEnabled>{}</t:IsEnabled><t:Conditions><t:FromAddresses><t:Address><t:Name>{}</t:Name></t:Address></t:FromAddresses></t:Conditions><t:Actions><t:MoveToFolder><t:FolderId Id="{}"/></t:MoveToFolder><t:MarkAsRead>{}</t:MarkAsRead></t:Actions></t:Rule>"#,
+                soap::escape(&rule.id),
+                soap::escape(&rule.display_name),
+                rule.priority,
+                rule.enabled,
+                soap::escape(rule.from_contains.as_deref().unwrap_or_default()),
+                soap::escape(rule.move_to_folder.as_deref().unwrap_or("inbox")),
+                rule.mark_as_read
+            )
+        })
+        .collect();
+    Ok(format!("<m:InboxRules>{}</m:InboxRules>", rules.join("")))
+}
+
+fn update_inbox_rules(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, ModelError> {
+    let operations = find_descendant(request, "Operations")
+        .ok_or_else(|| ModelError::invalid("missing Operations"))?;
+    for operation in operations.children().filter(|node| node.is_element()) {
+        match local(operation) {
+            "CreateRuleOperation" => {
+                let rule =
+                    child(operation, "Rule").ok_or_else(|| ModelError::invalid("missing Rule"))?;
+                let display_name =
+                    child_text(rule, "DisplayName").unwrap_or_else(|| "Rule".to_owned());
+                let priority = child_text(rule, "Priority")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(1);
+                let enabled = child_text(rule, "IsEnabled")
+                    .and_then(|value| parse_bool(&value))
+                    .unwrap_or(true);
+                let from_contains = find_descendant(rule, "FromAddresses")
+                    .and_then(|container| find_descendant(container, "Name"))
+                    .and_then(|node| node.text())
+                    .map(str::to_owned);
+                let move_to_folder = find_descendant(rule, "MoveToFolder")
+                    .and_then(|container| find_descendant(container, "FolderId"))
+                    .and_then(|node| attr(node, "Id"))
+                    .map(str::to_owned);
+                let mark_as_read = find_descendant(rule, "MarkAsRead")
+                    .and_then(|node| node.text())
+                    .and_then(parse_bool)
+                    .unwrap_or(false);
+                let id = mailbox.allocate_rule_id();
+                mailbox.rules.push(crate::model::InboxRuleRecord {
+                    id,
+                    display_name,
+                    priority,
+                    enabled,
+                    from_contains,
+                    move_to_folder,
+                    mark_as_read,
+                });
+            }
+            "SetRuleOperation" => {
+                if let Some(rule) = child(operation, "Rule")
+                    && let Some(id) =
+                        find_descendant(rule, "RuleId").and_then(|node| attr(node, "Id"))
+                {
+                    let enabled =
+                        child_text(rule, "IsEnabled").and_then(|value| parse_bool(&value));
+                    if let Some(rule) = mailbox.rules.iter_mut().find(|rule| rule.id == id)
+                        && let Some(enabled) = enabled
+                    {
+                        rule.enabled = enabled;
+                    }
+                }
+            }
+            "DeleteRuleOperation" => {
+                if let Some(id) =
+                    find_descendant(operation, "RuleId").and_then(|node| attr(node, "Id"))
+                {
+                    mailbox.rules.retain(|rule| rule.id != id);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(String::new())
+}
+
+fn get_user_configuration(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String, ModelError> {
+    let name = find_descendant(request, "UserConfigurationName")
+        .and_then(|node| attr(node, "Name"))
+        .unwrap_or("CategoryList");
+    let values: Vec<String> = mailbox
+        .oof_categories
+        .iter()
+        .map(|value| format!("<m:String>{}</m:String>", soap::escape(value)))
+        .collect();
+    Ok(format!(
+        r#"<m:UserConfiguration><m:UserConfigurationName Name="{}"/><m:Dictionary><m:DictionaryEntry><m:DictionaryKey>CategoryList</m:DictionaryKey><m:DictionaryValue>{}</m:DictionaryValue></m:DictionaryEntry></m:Dictionary></m:UserConfiguration>"#,
+        soap::escape(name),
+        values.join("")
+    ))
+}
+
+fn get_rooms(mailbox: &Mailbox) -> Result<String, ModelError> {
+    let rooms: Vec<String> = mailbox
+        .rooms
+        .iter()
+        .map(|room| {
+            format!(
+                "<m:Room><t:Name>{}</t:Name><t:EmailAddress>{}</t:EmailAddress></m:Room>",
+                soap::escape(&room.name),
+                soap::escape(&room.address)
+            )
+        })
+        .collect();
+    Ok(format!("<m:Rooms>{}</m:Rooms>", rooms.join("")))
+}
+
+fn get_room_lists(mailbox: &Mailbox) -> Result<String, ModelError> {
+    let lists: Vec<String> = mailbox
+        .room_lists
+        .iter()
+        .map(|list| {
+            format!(
+                "<m:RoomList><t:Name>{}</t:Name><t:EmailAddress>{}</t:EmailAddress></m:RoomList>",
+                soap::escape(&list.name),
+                soap::escape(&list.address)
+            )
+        })
+        .collect();
+    Ok(format!("<m:RoomLists>{}</m:RoomLists>", lists.join("")))
+}
+
+// ---------------------------------------------------------------------------
+// Request helpers
+// ---------------------------------------------------------------------------
+
+fn local<'a>(node: Node<'a, 'a>) -> &'a str {
+    node.tag_name().name()
+}
+
+fn child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
+    node.children()
+        .find(|child| child.is_element() && local(*child) == name)
+}
+
+fn find_descendant<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
+    if node.is_element() && local(node) == name {
+        return Some(node);
+    }
+    for child in node.children() {
+        if let Some(found) = find_descendant(child, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn child_text(node: Node<'_, '_>, name: &str) -> Option<String> {
+    child(node, name)
+        .and_then(|node| node.text())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn attr<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
+    node.attribute(name)
+}
+
+fn body(node: Node<'_, '_>) -> (String, String) {
+    let Some(body) = find_descendant(node, "Body") else {
+        return (String::new(), "Text".to_owned());
+    };
+    (
+        body.text().unwrap_or_default().to_owned(),
+        attr(body, "BodyType").unwrap_or("Text").to_owned(),
+    )
+}
+
+fn categories(node: Node<'_, '_>) -> Vec<String> {
+    find_descendant(node, "Categories")
+        .map(|container| {
+            container
+                .descendants()
+                .filter(|node| local(*node) == "String")
+                .filter_map(|node| node.text().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn mailboxes(node: Node<'_, '_>, container: &str) -> Vec<(Option<String>, String)> {
+    let Some(container) = find_descendant(node, container) else {
+        return Vec::new();
+    };
+    container
+        .descendants()
+        .filter(|node| local(*node) == "Mailbox")
+        .filter_map(|mailbox| {
+            let address = find_descendant(mailbox, "EmailAddress")
+                .and_then(|node| node.text())
+                .map(str::to_owned)?;
+            let name = find_descendant(mailbox, "Name")
+                .and_then(|node| node.text())
+                .map(str::to_owned);
+            Some((name, address))
+        })
+        .collect()
+}
+
+fn item_ids(node: Node<'_, '_>, container: &str) -> Vec<String> {
+    node_ids(node, container, "ItemId")
+}
+
+fn node_ids(node: Node<'_, '_>, container: &str, element: &str) -> Vec<String> {
+    let Some(container) = find_descendant(node, container) else {
+        return Vec::new();
+    };
+    container
+        .descendants()
+        .filter(|node| local(*node) == element)
+        .filter_map(|node| attr(node, "Id").map(str::to_owned))
+        .collect()
+}
+
+fn resolve_context_folder(
+    request: Node<'_, '_>,
+    mailbox: &Mailbox,
+    containers: &[&str],
+) -> Result<String, ModelError> {
+    for container in containers {
+        let Some(node) = find_descendant(request, container) else {
+            continue;
+        };
+        let reference = folder_reference(node);
+        if let Some((kind, id)) = reference {
+            return mailbox
+                .resolve_folder(kind, &id)
+                .ok_or_else(|| ModelError::not_found("folder"));
+        }
+    }
+    Err(ModelError::invalid("missing folder reference"))
+}
+
+fn folder_reference(node: Node<'_, '_>) -> Option<(&'static str, String)> {
+    if let Some(folder) = find_descendant(node, "DistinguishedFolderId") {
+        return attr(folder, "Id").map(|id| ("DistinguishedFolderId", id.to_owned()));
+    }
+    if let Some(folder) = find_descendant(node, "FolderId") {
+        return attr(folder, "Id").map(|id| ("FolderId", id.to_owned()));
+    }
+    None
+}
+
+fn page(request: Node<'_, '_>) -> (usize, usize) {
+    let view = find_descendant(request, "IndexedPageItemView")
+        .or_else(|| find_descendant(request, "IndexedPageFolderView"));
+    let Some(view) = view else {
+        return (0, 50);
+    };
+    (
+        attr(view, "Offset")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
+        attr(view, "MaxEntriesReturned")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(50),
+    )
+}
+
+#[derive(Debug)]
+struct CalendarViewRequest {
+    start: String,
+    end: String,
+    max_entries: u32,
+}
+
+fn calendar_view(request: Node<'_, '_>) -> Option<CalendarViewRequest> {
+    let view = find_descendant(request, "CalendarView")?;
+    Some(CalendarViewRequest {
+        start: attr(view, "StartDate")?.to_owned(),
+        end: attr(view, "EndDate")?.to_owned(),
+        max_entries: attr(view, "MaxEntriesReturned")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(50),
+    })
+}
+
+fn overlaps(item: &ItemRecord, view: &CalendarViewRequest) -> bool {
+    let Some(start) = item.start.as_deref() else {
+        return false;
+    };
+    let end = item.end.as_deref().unwrap_or(start);
+    // Synthetic fixtures use normalized ISO-8601 UTC values, so byte order is
+    // chronological. The overlap is half-open: [view.start, view.end).
+    start < view.end.as_str() && end > view.start.as_str()
+}
+
+fn shape(request: Node<'_, '_>) -> (String, String) {
+    let shape =
+        find_descendant(request, "ItemShape").or_else(|| find_descendant(request, "FolderShape"));
+    let Some(shape) = shape else {
+        return ("Default".to_owned(), "Text".to_owned());
+    };
+    let base = find_descendant(shape, "BaseShape")
+        .and_then(|node| node.text())
+        .unwrap_or("Default")
+        .to_owned();
+    let body = find_descendant(shape, "BodyType")
+        .and_then(|node| node.text())
+        .unwrap_or("Text")
+        .to_owned();
+    (base, body)
+}
+
+#[derive(Debug)]
+struct Rule {
+    field: String,
+    value: String,
+    contains: bool,
+}
+
+fn restriction(request: Node<'_, '_>) -> Option<Rule> {
+    let restriction = find_descendant(request, "Restriction")?;
+    if let Some(contains) = find_descendant(restriction, "Contains") {
+        return Some(Rule {
+            field: find_descendant(contains, "FieldURI")
+                .and_then(|node| attr(node, "FieldURI"))?
+                .to_owned(),
+            value: find_descendant(contains, "Constant")
+                .and_then(|node| attr(node, "Value"))?
+                .to_owned(),
+            contains: true,
+        });
+    }
+    let equal = find_descendant(restriction, "IsEqualTo")?;
+    Some(Rule {
+        field: find_descendant(equal, "FieldURI")
+            .and_then(|node| attr(node, "FieldURI"))?
+            .to_owned(),
+        value: find_descendant(equal, "Constant")
+            .and_then(|node| attr(node, "Value"))?
+            .to_owned(),
+        contains: false,
+    })
+}
+
+fn item_matches(item: &ItemRecord, rule: Option<&Rule>) -> bool {
+    let Some(rule) = rule else {
+        return true;
+    };
+    let haystack = match rule.field.as_str() {
+        "item:Subject" => item.subject.clone(),
+        "message:From" => item
+            .from
+            .as_ref()
+            .map(|(name, address)| format!("{} {}", name.as_deref().unwrap_or_default(), address))
+            .unwrap_or_default(),
+        "item:ItemClass" => item.item_class.clone(),
+        "message:IsRead" => item.is_read.to_string(),
+        "item:HasAttachments" => item.has_attachments.to_string(),
+        _ => return false,
+    };
+    if rule.contains {
+        haystack.to_lowercase().contains(&rule.value.to_lowercase())
+    } else {
+        haystack.eq_ignore_ascii_case(&rule.value)
+    }
+}
+
+fn sort_order(request: Node<'_, '_>) -> Option<(String, bool)> {
+    let order = find_descendant(request, "FieldOrder")?;
+    let field = find_descendant(order, "FieldURI")
+        .and_then(|node| attr(node, "FieldURI"))?
+        .to_owned();
+    Some((field, attr(order, "Order") == Some("Descending")))
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn now() -> String {
+    "2026-12-09T12:00:00Z".to_owned()
+}
+
+// ---------------------------------------------------------------------------
+// HTTP response helpers
+// ---------------------------------------------------------------------------
+
+fn xml_ok(body: &str) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+        body.to_owned(),
+    )
+        .into_response()
+}
+
+fn xml_error(status: StatusCode, code: &str, message: &str) -> Response {
+    let body = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>{}</faultcode><faultstring>{}</faultstring></s:Fault></s:Body></s:Envelope>"#,
+        soap::escape(code),
+        soap::escape(message)
+    );
+    (
+        status,
+        [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}

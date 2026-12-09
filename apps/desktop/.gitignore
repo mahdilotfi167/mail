@@ -1,0 +1,9 @@
+dist-native/
+ui/dist/
+ui/node_modules/
+ui/test-results/
+ui/playwright-report/
+src-tauri/target/
+src-tauri/gen/schemas/
+*.log
+ui/shot-*.png

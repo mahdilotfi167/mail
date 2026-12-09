@@ -1,0 +1,277 @@
+//! SOAP response rendering for the mock Exchange server.
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+
+use crate::model::{AttachmentRecord, FolderRecord, ItemRecord, Mailbox};
+
+pub const EWS_NS_MESSAGES: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
+pub const EWS_NS_TYPES: &str = "http://schemas.microsoft.com/exchange/services/2006/types";
+pub const SOAP_NS: &str = "http://schemas.xmlsoap.org/soap/envelope/";
+
+pub fn envelope(action: &str, inner: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="{SOAP_NS}">
+  <s:Header>
+    <h:ServerVersionInfo xmlns:h="{EWS_NS_TYPES}" MajorVersion="15" MinorVersion="2" MajorBuildNumber="2562" MinorBuildNumber="57"/>
+  </s:Header>
+  <s:Body>
+    <m:{action}Response xmlns:m="{EWS_NS_MESSAGES}" xmlns:t="{EWS_NS_TYPES}">
+      <m:ResponseMessages>
+        <m:{action}ResponseMessage ResponseClass="Success">
+          <m:ResponseCode>NoError</m:ResponseCode>
+          {inner}
+        </m:{action}ResponseMessage>
+      </m:ResponseMessages>
+    </m:{action}Response>
+  </s:Body>
+</s:Envelope>"#
+    )
+}
+
+pub fn error(action: &str, code: &str, message: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="{SOAP_NS}">
+  <s:Body>
+    <m:{action}Response xmlns:m="{EWS_NS_MESSAGES}" xmlns:t="{EWS_NS_TYPES}">
+      <m:ResponseMessages>
+        <m:{action}ResponseMessage ResponseClass="Error">
+          <m:ResponseCode>{}</m:ResponseCode>
+          <m:MessageText>{}</m:MessageText>
+        </m:{action}ResponseMessage>
+      </m:ResponseMessages>
+    </m:{action}Response>
+  </s:Body>
+</s:Envelope>"#,
+        escape(code),
+        escape(message)
+    )
+}
+
+pub fn item_xml(mailbox: &Mailbox, item: &ItemRecord, base_shape: &str, body_type: &str) -> String {
+    let element = match item.kind.as_str() {
+        "CalendarItem" => "CalendarItem",
+        "Contact" => "Contact",
+        "Task" => "Task",
+        _ => "Message",
+    };
+    let mut xml = format!("<t:{element}>");
+    xml.push_str(&item_id_xml(item));
+    if base_shape == "IdOnly" {
+        xml.push_str(&format!("</t:{element}>"));
+        return xml;
+    }
+
+    xml.push_str(&format!("<t:Subject>{}</t:Subject>", escape(&item.subject)));
+    if base_shape == "AllProperties" {
+        xml.push_str(&format!(
+            "<t:Body BodyType=\"{}\">{}</t:Body>",
+            escape(&item.body_type),
+            escape(&item.body)
+        ));
+        xml.push_str(&format!(
+            "<t:BodyPreview>{}</t:BodyPreview>",
+            escape(&plain_preview(&item.body))
+        ));
+    } else if body_type == "HTML" || base_shape != "IdOnly" {
+        xml.push_str(&format!(
+            "<t:Body BodyType=\"{}\">{}</t:Body>",
+            escape(&item.body_type),
+            escape(&item.body)
+        ));
+    }
+
+    if let Some((name, address)) = &item.from {
+        xml.push_str(&mailbox_wrapper("From", name.as_deref(), address));
+    }
+    xml.push_str(&mailboxes_xml("ToRecipients", &item.to));
+    xml.push_str(&mailboxes_xml("CcRecipients", &item.cc));
+    xml.push_str(&mailboxes_xml("BccRecipients", &item.bcc));
+    xml.push_str(&format!(
+        "<t:DateTimeReceived>{}</t:DateTimeReceived>",
+        escape(&item.received_at)
+    ));
+    if let Some(sent) = &item.sent_at {
+        xml.push_str(&format!(
+            "<t:DateTimeSent>{}</t:DateTimeSent>",
+            escape(sent)
+        ));
+    }
+    xml.push_str(&format!("<t:IsRead>{}</t:IsRead>", item.is_read));
+    xml.push_str(&format!(
+        "<t:HasAttachments>{}</t:HasAttachments>",
+        item.has_attachments
+    ));
+    xml.push_str(&format!(
+        "<t:Importance>{}</t:Importance>",
+        escape(&item.importance)
+    ));
+    xml.push_str(&format!(
+        "<t:ItemClass>{}</t:ItemClass>",
+        escape(&item.item_class)
+    ));
+    if let Some(conversation) = &item.conversation_id {
+        xml.push_str(&format!(
+            r#"<t:ConversationId Id="{}"/>"#,
+            escape(conversation)
+        ));
+    }
+    if !item.categories.is_empty() {
+        xml.push_str("<t:Categories>");
+        for category in &item.categories {
+            xml.push_str(&format!("<t:String>{}</t:String>", escape(category)));
+        }
+        xml.push_str("</t:Categories>");
+    }
+    if let Some(start) = &item.start {
+        xml.push_str(&format!("<t:Start>{}</t:Start>", escape(start)));
+    }
+    if let Some(end) = &item.end {
+        xml.push_str(&format!("<t:End>{}</t:End>", escape(end)));
+    }
+    if item.kind == "CalendarItem" {
+        xml.push_str(&format!(
+            "<t:IsAllDayEvent>{}</t:IsAllDayEvent>",
+            item.is_all_day
+        ));
+    }
+    if let Some(location) = &item.location {
+        xml.push_str(&format!("<t:Location>{}</t:Location>", escape(location)));
+    }
+    xml.push_str(&mailboxes_xml(
+        "RequiredAttendees",
+        &item.required_attendees,
+    ));
+    xml.push_str(&mailboxes_xml(
+        "OptionalAttendees",
+        &item.optional_attendees,
+    ));
+    if let Some(minutes) = item.reminder_minutes {
+        xml.push_str(&format!(
+            "<t:ReminderIsSet>true</t:ReminderIsSet><t:ReminderMinutesBeforeStart>{minutes}</t:ReminderMinutesBeforeStart>"
+        ));
+    }
+    if !item.attachments.is_empty() {
+        let mut attachments = String::from("<t:Attachments>");
+        for id in &item.attachments {
+            if let Some(attachment) = mailbox.attachments.get(id) {
+                attachments.push_str(&attachment_xml(attachment, false));
+            }
+        }
+        attachments.push_str("</t:Attachments>");
+        xml.push_str(&attachments);
+    }
+    xml.push_str(&format!("</t:{element}>"));
+    xml
+}
+
+pub fn item_id_xml(item: &ItemRecord) -> String {
+    format!(
+        r#"<t:ItemId Id="{}" ChangeKey="{}"/>"#,
+        escape(&item.id),
+        escape(&item.change_key)
+    )
+}
+
+pub fn folder_xml(folder: &FolderRecord, mailbox: &Mailbox) -> String {
+    let items = mailbox.folder_items(&folder.id);
+    let total = items.len();
+    let unread = items.iter().filter(|item| !item.is_read).count();
+    let children = mailbox
+        .folders
+        .values()
+        .filter(|child| child.parent_id.as_deref() == Some(folder.id.as_str()))
+        .count();
+    let parent = folder
+        .parent_id
+        .as_ref()
+        .map(|id| format!(r#"<t:ParentFolderId Id="{}"/>"#, escape(id)))
+        .unwrap_or_default();
+    format!(
+        r#"<t:Folder><t:FolderId Id="{}"/>{parent}<t:DisplayName>{}</t:DisplayName><t:FolderClass>{}</t:FolderClass><t:TotalCount>{total}</t:TotalCount><t:UnreadCount>{unread}</t:UnreadCount><t:ChildFolderCount>{children}</t:ChildFolderCount></t:Folder>"#,
+        escape(&folder.id),
+        escape(&folder.display_name),
+        escape(&folder.folder_class)
+    )
+}
+
+pub fn attachment_xml(attachment: &AttachmentRecord, include_content: bool) -> String {
+    let mut xml = format!(
+        r#"<t:FileAttachment><t:AttachmentId Id="{}"/><t:Name>{}</t:Name><t:ContentType>{}</t:ContentType><t:Size>{}</t:Size><t:IsInline>{}</t:IsInline>"#,
+        escape(&attachment.id),
+        escape(&attachment.name),
+        escape(&attachment.content_type),
+        attachment.content.len(),
+        attachment.is_inline
+    );
+    if let Some(content_id) = &attachment.content_id {
+        xml.push_str(&format!(
+            "<t:ContentId>{}</t:ContentId>",
+            escape(content_id)
+        ));
+    }
+    if include_content {
+        xml.push_str(&format!(
+            "<t:Content>{}</t:Content>",
+            BASE64.encode(&attachment.content)
+        ));
+    }
+    xml.push_str("</t:FileAttachment>");
+    xml
+}
+
+pub fn mailbox_xml(name: Option<&str>, address: &str) -> String {
+    let mut xml = String::from("<t:Mailbox>");
+    if let Some(name) = name {
+        xml.push_str(&format!("<t:Name>{}</t:Name>", escape(name)));
+    }
+    xml.push_str(&format!(
+        "<t:EmailAddress>{}</t:EmailAddress><t:RoutingType>SMTP</t:RoutingType></t:Mailbox>",
+        escape(address)
+    ));
+    xml
+}
+
+fn mailbox_wrapper(container: &str, name: Option<&str>, address: &str) -> String {
+    format!(
+        "<t:{container}>{}</t:{container}>",
+        mailbox_xml(name, address)
+    )
+}
+
+fn mailboxes_xml(container: &str, mailboxes: &[(Option<String>, String)]) -> String {
+    if mailboxes.is_empty() {
+        return String::new();
+    }
+    let mut xml = format!("<t:{container}>");
+    for (name, address) in mailboxes {
+        xml.push_str(&mailbox_xml(name.as_deref(), address));
+    }
+    xml.push_str(&format!("</t:{container}>"));
+    xml
+}
+
+fn plain_preview(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for character in html.chars() {
+        match character {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(character),
+            _ => {}
+        }
+    }
+    out.trim().chars().take(200).collect()
+}
+
+pub fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}

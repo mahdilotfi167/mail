@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "approval",
+  "description": "Trusted approval window. It gets approval_list/approval_decide/approval_focus and no mailbox commands.",
+  "windows": ["approval"],
+  "permissions": [
+    "core:default"
+  ]
+}

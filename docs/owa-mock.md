@@ -9,7 +9,7 @@ npm run build
 npm run mock:owa
 ```
 
-1. Load or reload `dist/` at `chrome://extensions`. In **Options → Exchange**, paste the server address printed by the command (normally `http://127.0.0.1:8787`), save, and grant Chrome site access.
+1. Load or reload `legacy/extension/dist/` at `chrome://extensions`. In **Options → Exchange**, paste the server address printed by the command (normally `http://127.0.0.1:8787`), save, and grant Chrome site access.
 2. Click **Open Outlook**. Leave the mock tab open in any Chrome window in the same profile, click the extension icon, then check for **Connected to mock Outlook**. Pick a message in Outlook to set the current item; refresh the tab to see agent changes.
 3. Use your configured AI provider. All mailbox tools are available by default. Start a new chat when switching servers to avoid carrying context across mailboxes.
 

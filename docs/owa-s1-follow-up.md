@@ -4,7 +4,7 @@ For subsequent live probes, see the [S2 live verification matrix](owa-s2-live-ve
 
 **Result:** 40 sanitized request/response pairs and 192 indexed requests. There were 189 recorded responses, all HTTP 200; three requests have no recorded response. The run confirms several first-pass gaps without replaying any requests. The [separate S2 live test](owa-s2-smoke.md#live-result--2026-12-04) subsequently verified the extension session path with an Inbox lookup.
 
-**Evidence:** [fixtures and action timeline](../tests/fixtures/owa/2026-12-04T16-16-28-422Z/) · [first capture](owa-s1-capture.md) · [verification checklist](owa-follow-up-checklist.md)
+**Evidence:** [fixtures and action timeline](../legacy/extension/tests/fixtures/owa/2026-12-04T16-16-28-422Z/) · [first capture](owa-s1-capture.md) · [verification checklist](owa-follow-up-checklist.md)
 
 ## Transport and session
 

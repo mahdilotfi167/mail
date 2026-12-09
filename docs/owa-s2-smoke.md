@@ -2,11 +2,11 @@
 
 See the [live verification matrix](owa-s2-live-verification.md) for subsequent results from independently constructed requests and remaining limits.
 
-This test runs the standalone extension in [`scripts/owa-smoke/`](../scripts/owa-smoke/), not the main app. It does not modify the main manifest, UI, or `dist/`. The connection button runs an `IdOnly` `GetFolder` request for the distinguished Inbox, without reading a message. The separate conversation button reads one item in a user-selected synthetic conversation. Neither calls an AI provider.
+This test runs the standalone extension in [`scripts/owa-smoke/`](../legacy/extension/scripts/owa-smoke/), not the main app. It does not modify the main manifest, UI, or `dist/`. The connection button runs an `IdOnly` `GetFolder` request for the distinguished Inbox, without reading a message. The separate conversation button reads one item in a user-selected synthetic conversation. Neither calls an AI provider.
 
 ```sh
-node scripts/owa-smoke/run.mjs --mock
-node scripts/owa-smoke/run.mjs --live
+node legacy/extension/scripts/owa-smoke/run.mjs --mock
+node legacy/extension/scripts/owa-smoke/run.mjs --live
 ```
 
 If the Playwright-managed Chromium executable is not installed, set `CHROMIUM_PATH` to an installed Playwright Chromium executable. The mock verifies browser-to-extension messaging, same-origin cookies, the encoded request, and the success, login, canary, and Exchange-error branches. It runs only against a local server.

@@ -1,0 +1,572 @@
+/**
+ * Typed UI ↔ native contract. Mirrors apps/desktop/CONTRACT.md.
+ *
+ * The native side receives `{ request: MailRequest }` on `mail_command` and
+ * returns the matching response object. `mail_command` is the only mail IPC
+ * entry point; approval decisions have their own capability-scoped commands.
+ */
+
+export type Id = string;
+export type Iso = string;
+export type Language = 'en' | 'fa';
+export type ThemeMode = 'light' | 'dark' | 'system';
+export type CalendarPreference = 'auto' | 'jalali' | 'gregorian';
+export type DigitPreference = 'auto' | 'persian' | 'latin';
+export type Density = 'comfortable' | 'compact';
+export type CategoryColor =
+  | 'red'
+  | 'orange'
+  | 'yellow'
+  | 'green'
+  | 'teal'
+  | 'blue'
+  | 'purple'
+  | 'pink'
+  | 'gray'
+  | 'brown';
+
+export interface Account {
+  id: Id;
+  displayName: string;
+  email: string;
+  color: CategoryColor | string;
+  server: string;
+  signInMethod: 'negotiate' | 'ntlm' | 'basic' | 'oauth';
+  status: 'ok' | 'signed-out' | 'error';
+  unread: number;
+}
+
+export type FolderKind =
+  | 'inbox'
+  | 'drafts'
+  | 'sent'
+  | 'archive'
+  | 'deleted'
+  | 'junk'
+  | 'outbox'
+  | 'custom';
+
+export interface Folder {
+  id: Id;
+  accountId: Id;
+  parentId: Id | null;
+  name: string;
+  kind: FolderKind;
+  unread: number;
+  total: number;
+  pinned?: boolean;
+}
+
+export interface Category {
+  id: Id;
+  name: string;
+  color: CategoryColor;
+}
+
+export interface Contact {
+  id?: Id;
+  name: string;
+  email: string;
+  title?: string;
+  company?: string;
+  external?: boolean;
+  directory?: boolean;
+}
+
+export interface Attachment {
+  id: Id;
+  name: string;
+  size: number;
+  mime: string;
+  kind: 'file' | 'image' | 'calendar' | 'document' | 'archive';
+  dangerous?: boolean;
+}
+
+export type TriageLabel =
+  | 'needs-reply'
+  | 'fyi'
+  | 'newsletter'
+  | 'notification'
+  | 'vip';
+
+export interface ConversationSummary {
+  id: Id;
+  accountId: Id;
+  folderId: Id;
+  subject: string;
+  participants: Contact[];
+  preview: string;
+  receivedAt: Iso;
+  unreadCount: number;
+  messageCount: number;
+  hasAttachments: boolean;
+  flagged: boolean;
+  categories: CategoryColor[];
+  importance: 'normal' | 'high' | 'low';
+  draft?: boolean;
+  meeting?: boolean;
+  aiTriage?: TriageLabel;
+}
+
+export interface MailBody {
+  mode: 'text' | 'adaptive' | 'paper';
+  text?: string;
+  html?: string;
+}
+
+export interface Meeting {
+  id: Id;
+  title: string;
+  start: Iso;
+  end: Iso;
+  timeZone: string;
+  location?: string;
+  organizer: Contact;
+  attendees: Contact[];
+  myResponse: 'needs-action' | 'accepted' | 'tentative' | 'declined';
+  conflicts?: string[];
+  onlineUrl?: string;
+}
+
+export interface MailMessage {
+  id: Id;
+  conversationId: Id;
+  accountId: Id;
+  folderId: Id;
+  from: Contact;
+  to: Contact[];
+  cc: Contact[];
+  bcc: Contact[];
+  subject: string;
+  preview: string;
+  receivedAt: Iso;
+  unread: boolean;
+  flagged: boolean;
+  categories: CategoryColor[];
+  importance: 'normal' | 'high' | 'low';
+  body: MailBody;
+  attachments: Attachment[];
+  externalSender: boolean;
+  remoteContent: boolean;
+  draft?: boolean;
+  meeting?: Meeting;
+}
+
+export interface Calendar {
+  id: Id;
+  name: string;
+  color: CategoryColor;
+  visible: boolean;
+  primary?: boolean;
+}
+
+export interface CalendarEvent {
+  id: Id;
+  calendarId: Id;
+  title: string;
+  start: Iso;
+  end: Iso;
+  allDay?: boolean;
+  location?: string;
+  attendees?: Contact[];
+  notes?: string;
+  onlineUrl?: string;
+  response?: Meeting['myResponse'];
+  tentative?: boolean;
+  declined?: boolean;
+}
+
+export interface Task {
+  id: Id;
+  title: string;
+  due?: Iso;
+  done: boolean;
+  sourceMessageId?: Id;
+}
+
+export interface SyncState {
+  status: 'idle' | 'syncing' | 'offline' | 'paused' | 'error';
+  message: string;
+  progress?: { done: number; total: number };
+  lastSyncedAt?: Iso;
+}
+
+export type ReadingPane = 'right' | 'bottom' | 'off';
+
+export interface Provider {
+  id: Id;
+  name: string;
+  kind: 'local' | 'openai' | 'openrouter' | 'anthropic' | 'codex';
+  model?: string;
+  configured: boolean;
+}
+
+export interface Settings {
+  theme: ThemeMode;
+  language: Language;
+  calendar: CalendarPreference;
+  digits: DigitPreference;
+  density: Density;
+  readingPane: ReadingPane;
+  conversationView: boolean;
+  richMailInDark: boolean;
+  markRead: 'immediate' | 'after' | 'never';
+  undoSeconds: number;
+  warnExternal: boolean;
+  notifications: boolean;
+  notificationPreview: boolean;
+  agentInstructions: string;
+  triage: boolean;
+  aiMode: 'local' | 'cloud-redacted' | 'cloud';
+  providers: Provider[];
+  defaultModel?: string;
+}
+
+export interface ToolLine {
+  id: Id;
+  name: string;
+  label: string;
+  summary: string;
+  status: 'running' | 'completed' | 'error';
+  input: { label: string; value: string }[];
+  output: { label: string; value: string }[];
+  error?: string;
+}
+
+export type AgentPart =
+  | { type: 'text'; text: string }
+  | { type: 'reasoning'; text: string; durationMs: number }
+  | { type: 'tool'; tool: ToolLine }
+  | { type: 'approval'; approvalId: Id };
+
+export interface AgentMessage {
+  id: Id;
+  role: 'user' | 'assistant';
+  createdAt: Iso;
+  text?: string;
+  parts: AgentPart[];
+}
+
+export interface AgentThread {
+  id: Id;
+  title: string;
+  updatedAt: Iso;
+  messages: AgentMessage[];
+}
+
+export interface AgentState {
+  threads: AgentThread[];
+  activeThread?: AgentThread;
+  approval?: Approval;
+}
+
+export interface ApprovalWarning {
+  kind: 'external' | 'new-recipient' | 'cross-thread' | 'bulk' | 'invitation';
+  text: string;
+}
+
+export interface Approval {
+  id: Id;
+  op: string;
+  actionTitle: string;
+  source: string;
+  requestedAt: Iso;
+  expiresAt: Iso;
+  risk: 'normal' | 'warning';
+  warnings: ApprovalWarning[];
+  recipients?: { contact: Contact; external?: boolean; newRecipient?: boolean }[];
+  subject?: string;
+  body?: string;
+  bodyLabel?: string;
+  attachments?: Attachment[];
+  affected?: { id: Id; sender: string; subject: string; date: Iso }[];
+  target?: string;
+  responseText?: string;
+  explanation?: string;
+  changeKey?: string;
+}
+
+export interface ActivityEntry {
+  id: Id;
+  at: Iso;
+  source: string;
+  action: string;
+  target: string;
+  decision: 'approved' | 'policy' | 'denied' | 'failed';
+  result: string;
+  input?: string;
+}
+
+export interface Automation {
+  id: Id;
+  name: string;
+  trigger: string;
+  actions: string[];
+  policy: string;
+  lastRunAt?: Iso;
+  lastStatus: 'ok' | 'error' | 'never';
+  enabled: boolean;
+}
+
+export interface Banner {
+  id: Id;
+  kind: 'sign-in' | 'connection' | 'certificate' | 'provider' | 'offline' | 'conflict';
+  message: string;
+  actionLabel?: string;
+}
+
+export interface OnboardingState {
+  complete: boolean;
+  step: 1 | 2 | 3 | 4 | 5;
+}
+
+export interface BootstrapResponse {
+  accounts: Account[];
+  folders: Folder[];
+  categories: Category[];
+  calendars: Calendar[];
+  settings: Settings;
+  sync: SyncState;
+  onboarding: OnboardingState;
+  agent: AgentState;
+  tasks: Task[];
+  banners: Banner[];
+}
+
+export interface ConversationFilter {
+  unread?: boolean;
+  flagged?: boolean;
+  hasAttachments?: boolean;
+  toMe?: boolean;
+  mentionsMe?: boolean;
+  focused?: boolean;
+}
+
+export type ConversationSort = 'date-desc' | 'date-asc' | 'sender' | 'subject' | 'size';
+
+export type MailRequest =
+  | { op: 'ping' }
+  | { op: 'bootstrap'; accountId?: Id }
+  | {
+      op: 'list_conversations';
+      accountId: Id;
+      folderId: Id;
+      offset?: number;
+      limit?: number;
+      filter?: ConversationFilter;
+      sort?: ConversationSort;
+      query?: string;
+      focused?: 'focused' | 'other';
+    }
+  | { op: 'get_conversation'; accountId: Id; conversationId: Id }
+  | { op: 'get_message'; accountId: Id; messageId: Id }
+  | { op: 'mark_read'; accountId: Id; ids: Id[] }
+  | { op: 'mark_unread'; accountId: Id; ids: Id[] }
+  | { op: 'toggle_flag'; accountId: Id; ids: Id[]; value?: boolean }
+  | { op: 'archive_messages'; accountId: Id; ids: Id[] }
+  | { op: 'delete_messages'; accountId: Id; ids: Id[] }
+  | { op: 'move_messages'; accountId: Id; ids: Id[]; folderId: Id }
+  | {
+      op: 'categorize_messages';
+      accountId: Id;
+      ids: Id[];
+      add?: CategoryColor[];
+      remove?: CategoryColor[];
+    }
+  | { op: 'search'; accountId: Id; query: string; limit?: number; server?: boolean }
+  | { op: 'resolve_recipients'; query: string }
+  | { op: 'list_people'; query?: string }
+  | { op: 'search_people'; query: string }
+  | { op: 'list_calendar_events'; accountId: Id; start: Iso; end: Iso }
+  | { op: 'save_calendar_event'; accountId: Id; event: Omit<CalendarEvent, 'id'> & { id?: Id } }
+  | { op: 'delete_calendar_event'; accountId: Id; eventId: Id }
+  | {
+      op: 'respond_to_meeting';
+      accountId: Id;
+      messageId: Id;
+      response: Meeting['myResponse'];
+    }
+  | { op: 'list_tasks' }
+  | { op: 'save_task'; task: Omit<Task, 'id'> & { id?: Id } }
+  | { op: 'toggle_task'; id: Id; done: boolean }
+  | { op: 'agent_threads' }
+  | { op: 'agent_thread'; threadId: Id }
+  | {
+      op: 'agent_send';
+      threadId?: Id;
+      text: string;
+      context?: { messageIds?: Id[] };
+    }
+  | { op: 'agent_new_thread' }
+  | { op: 'agent_stop'; threadId: Id }
+  | { op: 'activity_list'; source?: string; decision?: ActivityEntry['decision'] }
+  | { op: 'list_automations' }
+  | { op: 'set_automation_enabled'; id: Id; enabled: boolean }
+  | { op: 'update_settings'; patch: Partial<Settings> }
+  | { op: 'save_draft'; draft: ComposerDraft }
+  | { op: 'send_message'; draft: ComposerDraft }
+  | { op: 'sync_action'; action: 'now' | 'pause' | 'resume' }
+  | { op: 'discover_account'; email: string }
+  | { op: 'connect_mock'; endpoint: string }
+  | {
+      op: 'sign_in';
+      email: string;
+      server: string;
+      method: Account['signInMethod'];
+      username?: string;
+      password?: string;
+    }
+  | { op: 'onboarding_complete'; aiMode?: Settings['aiMode']; provider?: Id }
+  | { op: 'simulate'; state: { offline?: boolean; banners?: Banner[]; sync?: SyncState } };
+
+export interface ComposerDraft {
+  accountId: Id;
+  id?: Id;
+  to: Contact[];
+  cc: Contact[];
+  bcc: Contact[];
+  subject: string;
+  body: string;
+  attachments: Attachment[];
+  replyTo?: Id;
+  kind?: 'new' | 'reply' | 'reply-all' | 'forward';
+}
+
+export interface ListConversationsResponse {
+  items: ConversationSummary[];
+  total: number;
+  hasMore: boolean;
+}
+export interface GetConversationResponse {
+  summary: ConversationSummary;
+  messages: MailMessage[];
+}
+export interface GetMessageResponse {
+  message: MailMessage;
+}
+export interface WriteResponse {
+  updated: number;
+  undoToken?: string;
+  flagged?: boolean;
+}
+export interface SearchResponse {
+  items: ConversationSummary[];
+  total: number;
+  serverSearched: boolean;
+}
+export interface PeopleResponse {
+  people: Contact[];
+}
+export interface CalendarEventsResponse {
+  events: CalendarEvent[];
+}
+export interface TasksResponse {
+  tasks: Task[];
+}
+export interface AgentThreadsResponse {
+  threads: AgentThread[];
+}
+export interface AgentThreadResponse {
+  thread: AgentThread;
+}
+export interface AgentSendResponse {
+  thread: AgentThread;
+  pendingApproval?: Approval;
+}
+export interface ActivityResponse {
+  entries: ActivityEntry[];
+}
+export interface AutomationsResponse {
+  automations: Automation[];
+}
+export interface SettingsResponse {
+  settings: Settings;
+}
+export interface SaveDraftResponse {
+  draftId: Id;
+  savedAt: Iso;
+}
+export interface SendMessageResponse {
+  messageId: Id;
+  undoToken: string;
+  undoSeconds: number;
+}
+export interface SyncResponse {
+  sync: SyncState;
+}
+export interface DiscoverAccountResponse {
+  ok: boolean;
+  server?: string;
+  signInMethod?: Account['signInMethod'];
+  error?: string;
+}
+export interface SignInResponse {
+  account: Account;
+  sync: SyncState;
+}
+export interface ConnectMockResponse {
+  status: 'ok';
+  inboxId: string;
+  encrypted: boolean;
+  serverVersion: string;
+}
+export interface OnboardingCompleteResponse {
+  onboarding: OnboardingState;
+}
+
+/** Responses keyed by op, used by the typed client and mock. */
+export interface MailResponseMap {
+  ping: { status: 'ok' };
+  bootstrap: BootstrapResponse;
+  list_conversations: ListConversationsResponse;
+  get_conversation: GetConversationResponse;
+  get_message: GetMessageResponse;
+  mark_read: WriteResponse;
+  mark_unread: WriteResponse;
+  toggle_flag: WriteResponse;
+  archive_messages: WriteResponse;
+  delete_messages: WriteResponse;
+  move_messages: WriteResponse;
+  categorize_messages: WriteResponse;
+  search: SearchResponse;
+  resolve_recipients: PeopleResponse;
+  list_people: PeopleResponse;
+  search_people: PeopleResponse;
+  list_calendar_events: CalendarEventsResponse;
+  save_calendar_event: { event: CalendarEvent };
+  delete_calendar_event: { deleted: true };
+  respond_to_meeting: GetMessageResponse;
+  list_tasks: TasksResponse;
+  save_task: { task: Task };
+  toggle_task: { task: Task };
+  agent_threads: AgentThreadsResponse;
+  agent_thread: AgentThreadResponse;
+  agent_send: AgentSendResponse;
+  agent_new_thread: AgentThreadResponse;
+  agent_stop: { stopped: true };
+  activity_list: ActivityResponse;
+  list_automations: AutomationsResponse;
+  set_automation_enabled: { automation: Automation };
+  update_settings: SettingsResponse;
+  save_draft: SaveDraftResponse;
+  send_message: SendMessageResponse;
+  sync_action: SyncResponse;
+  discover_account: DiscoverAccountResponse;
+  connect_mock: ConnectMockResponse;
+  sign_in: SignInResponse;
+  onboarding_complete: OnboardingCompleteResponse;
+  simulate: { sync: SyncState; banners: Banner[] };
+}
+
+export interface PendingApprovals {
+  approvals: Approval[];
+  approval: Approval | null;
+  index: number;
+  pendingCount: number;
+}
+
+export interface ApprovalDecisionResult {
+  status: 'approved' | 'denied' | 'expired' | 'stale';
+  approval: Approval | null;
+  next: PendingApprovals;
+}

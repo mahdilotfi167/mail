@@ -1,0 +1,96 @@
+name: Release artifacts
+
+# Builds unsigned desktop packages on every release tag and on demand.
+# It uploads workflow artifacts only: it does not create a GitHub release,
+# sign anything, or publish an updater feed. Signing and publishing are later
+# delivery steps with their own credentials and approval.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  NODE_VERSION: "24"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            platform: ubuntu-22.04
+            args: ""
+          - name: windows-x86_64
+            platform: windows-latest
+            args: ""
+          - name: macos-arm64
+            platform: macos-latest
+            args: ""
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xdg-utils
+
+      - id: toolchain
+        name: Read pinned toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml 2>/dev/null | head -1)
+          echo "channel=${channel:-stable}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Build desktop UI
+        run: npm run build:ui --workspace apps/desktop/ui
+
+      - name: Build desktop app
+        working-directory: apps/desktop
+        run: npx --no-install tauri build ${{ matrix.args }}
+
+      # Tauri writes bundles under src-tauri/target when the app crate is its
+      # own workspace, or under the repository target directory when it is a
+      # member of the root workspace. Upload whichever exists.
+      - name: Upload unsigned bundles
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            apps/desktop/src-tauri/target/release/bundle/**/*
+            target/release/bundle/**/*

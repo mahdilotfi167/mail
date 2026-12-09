@@ -1,0 +1,1485 @@
+//! Typed presentation models and EWS/store-to-UI mapping.
+//!
+//! The shapes here mirror `apps/desktop/CONTRACT.md` and the TypeScript types in
+//! `apps/desktop/ui/src/api/types.ts`. They are deliberately separate from the
+//! native `mail-agent-store` and `mail-agent-ews` records: the store is
+//! header-sized and account-agnostic, while the UI contract is camelCase and
+//! includes display-only fields.
+//!
+//! This module is the only place that should decide how a native record becomes
+//! a UI value. Wiring code should call these functions and serialize the result;
+//! it should not build the contract structs by hand.
+//!
+//! # Current gaps
+//!
+//! These are honest gaps in the native APIs available at the time of writing,
+//! not permission to invent values:
+//!
+//! - Neither `ItemRecord` nor the EWS `Item` carries a flag/star state, a
+//!   meeting marker, or calendar start/end fields. Those mappings therefore
+//!   default to `false`/`None`. Add the fields to the DTOs when the source
+//!   records grow them; no UI shape change is needed.
+//! - EWS `ItemBody` is raw HTML. Sanitize it with `mail-agent-sanitize` before
+//!   handing it to [`message_from_ews`] when the caller wants `mode: paper`.
+//   `mode: paper` itself only says the UI may render rich HTML in its sandboxed
+//!   frame.
+//! - Account ids are supplied by the caller because neither store rows nor EWS
+//!   values know which account connection produced them.
+//! - Calendar event responses are not available from the current EWS value
+//!   types. [`CalendarEvent`] is defined now so the EWS author can fill it in
+//!   without changing the IPC shape; only calendar folders and contacts have
+//!   mappings below. An EWS `Contact` item likewise exposes no structured
+//!   title/company/email fields in `Item`, so contact DTOs are built from
+//!   `Mailbox`/`Participant` values.
+//!
+//! # Names
+//!
+//! Exported mapping names follow the source: `from_store` for
+//! `mail-agent-store` records and `from_ews` for `mail-agent-ews` values. The
+//! response envelopes match the TypeScript names in the UI API.
+
+use std::collections::HashSet;
+
+use mail_agent_ews as ews;
+use mail_agent_store as store;
+use serde::{Deserialize, Serialize};
+
+/// Opaque native identifier, serialized as a string.
+pub type Id = String;
+/// ISO 8601 timestamp, serialized as a string.
+pub type Iso = String;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FolderKind {
+    Inbox,
+    Drafts,
+    Sent,
+    Archive,
+    Deleted,
+    Junk,
+    Outbox,
+    Custom,
+}
+
+impl FolderKind {
+    /// Resolve an EWS distinguished folder id such as `inbox` or `sentitems`.
+    ///
+    /// A folder's own `FolderId` does not retain its distinguished name, so the
+    /// sync/wiring layer must remember which well-known folders it requested.
+    pub fn from_distinguished_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "inbox" => Some(Self::Inbox),
+            "drafts" => Some(Self::Drafts),
+            "sentitems" | "sent" => Some(Self::Sent),
+            "archive" => Some(Self::Archive),
+            "deleteditems" | "deleted" => Some(Self::Deleted),
+            "junkemail" | "junk" => Some(Self::Junk),
+            "outbox" => Some(Self::Outbox),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CategoryColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Teal,
+    Blue,
+    Purple,
+    Pink,
+    Gray,
+    Brown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKind {
+    File,
+    Image,
+    Calendar,
+    Document,
+    Archive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MailBodyMode {
+    Text,
+    Adaptive,
+    Paper,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Importance {
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TriageLabel {
+    NeedsReply,
+    Fyi,
+    Newsletter,
+    Notification,
+    Vip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MeetingResponse {
+    NeedsAction,
+    Accepted,
+    Tentative,
+    Declined,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Folder {
+    pub id: Id,
+    pub account_id: Id,
+    pub parent_id: Option<Id>,
+    pub name: String,
+    pub kind: FolderKind,
+    pub unread: u32,
+    pub total: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Contact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Id>,
+    pub name: String,
+    pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    pub id: Id,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    pub kind: AttachmentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dangerous: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationSummary {
+    pub id: Id,
+    pub account_id: Id,
+    pub folder_id: Id,
+    pub subject: String,
+    pub participants: Vec<Contact>,
+    pub preview: String,
+    pub received_at: Iso,
+    pub unread_count: u32,
+    pub message_count: u32,
+    pub has_attachments: bool,
+    pub flagged: bool,
+    pub categories: Vec<CategoryColor>,
+    pub importance: Importance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_triage: Option<TriageLabel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailBody {
+    pub mode: MailBodyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Meeting {
+    pub id: Id,
+    pub title: String,
+    pub start: Iso,
+    pub end: Iso,
+    pub time_zone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    pub organizer: Contact,
+    pub attendees: Vec<Contact>,
+    pub my_response: MeetingResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailMessage {
+    pub id: Id,
+    pub conversation_id: Id,
+    pub account_id: Id,
+    pub folder_id: Id,
+    pub from: Contact,
+    pub to: Vec<Contact>,
+    pub cc: Vec<Contact>,
+    pub bcc: Vec<Contact>,
+    pub subject: String,
+    pub preview: String,
+    pub received_at: Iso,
+    pub unread: bool,
+    pub flagged: bool,
+    pub categories: Vec<CategoryColor>,
+    pub importance: Importance,
+    pub body: MailBody,
+    pub attachments: Vec<Attachment>,
+    pub external_sender: bool,
+    pub remote_content: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting: Option<Meeting>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Calendar {
+    pub id: Id,
+    pub name: String,
+    pub color: CategoryColor,
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarEvent {
+    pub id: Id,
+    pub calendar_id: Id,
+    pub title: String,
+    pub start: Iso,
+    pub end: Iso,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_day: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attendees: Option<Vec<Contact>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<MeetingResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tentative: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListConversationsResponse {
+    pub items: Vec<ConversationSummary>,
+    pub total: u64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetConversationResponse {
+    pub summary: ConversationSummary,
+    pub messages: Vec<MailMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetMessageResponse {
+    pub message: MailMessage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub items: Vec<ConversationSummary>,
+    pub total: u64,
+    pub server_searched: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeopleResponse {
+    pub people: Vec<Contact>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarEventsResponse {
+    pub events: Vec<CalendarEvent>,
+}
+
+// ---------------------------------------------------------------------------
+// Folder and calendar mappings
+// ---------------------------------------------------------------------------
+
+/// Map a store folder row.
+///
+/// `kind` is supplied by the hierarchy/sync layer: the store keeps the Exchange
+/// folder id, not the distinguished name used to request it.
+pub fn folder_from_store(
+    record: &store::FolderRecord,
+    account_id: &str,
+    kind: FolderKind,
+) -> Folder {
+    let id = record.id.clone();
+    Folder {
+        name: non_empty(&record.display_name)
+            .map(str::to_owned)
+            .unwrap_or_else(|| id.clone()),
+        id,
+        account_id: account_id.to_owned(),
+        parent_id: record.parent_id.clone(),
+        kind,
+        unread: clamp_count(record.unread_count),
+        total: clamp_count(record.total_count),
+        pinned: None,
+    }
+}
+
+/// Map an EWS folder value.
+pub fn folder_from_ews(folder: &ews::Folder, account_id: &str, kind: FolderKind) -> Folder {
+    let id = folder.id.as_str().to_owned();
+    Folder {
+        name: folder
+            .display_name
+            .as_deref()
+            .and_then(non_empty)
+            .map(str::to_owned)
+            .unwrap_or_else(|| id.clone()),
+        id,
+        account_id: account_id.to_owned(),
+        parent_id: folder
+            .parent_id
+            .as_ref()
+            .map(|parent| parent.as_str().to_owned()),
+        kind,
+        unread: folder.unread_count.unwrap_or(0),
+        total: folder.total_count.unwrap_or(0),
+        pinned: None,
+    }
+}
+
+/// Map a store folder that represents a calendar collection.
+pub fn calendar_from_store_folder(record: &store::FolderRecord, color: CategoryColor) -> Calendar {
+    let id = record.id.clone();
+    Calendar {
+        name: non_empty(&record.display_name)
+            .map(str::to_owned)
+            .unwrap_or_else(|| id.clone()),
+        id,
+        color,
+        visible: !record.is_deleted,
+        primary: None,
+    }
+}
+
+/// Map an EWS calendar folder value.
+pub fn calendar_from_ews_folder(folder: &ews::Folder, color: CategoryColor) -> Calendar {
+    let id = folder.id.as_str().to_owned();
+    Calendar {
+        name: folder
+            .display_name
+            .as_deref()
+            .and_then(non_empty)
+            .map(str::to_owned)
+            .unwrap_or_else(|| id.clone()),
+        id,
+        color,
+        visible: true,
+        primary: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contact mappings
+// ---------------------------------------------------------------------------
+
+pub fn contact_from_store(participant: &store::Participant) -> Contact {
+    contact(participant.name.as_deref(), &participant.address)
+}
+
+pub fn contact_from_ews(mailbox: &ews::Mailbox) -> Contact {
+    contact(
+        mailbox.name.as_deref(),
+        mailbox.address.as_deref().unwrap_or(""),
+    )
+}
+
+fn contact(name: Option<&str>, email: &str) -> Contact {
+    let email = email.trim().to_owned();
+    let name = name
+        .and_then(non_empty)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if email.is_empty() {
+                "Unknown".to_owned()
+            } else {
+                email.clone()
+            }
+        });
+    Contact {
+        id: None,
+        name,
+        email,
+        title: None,
+        company: None,
+        external: None,
+        directory: None,
+    }
+}
+
+/// Whether a sender is outside the account's own mail domain.
+///
+/// This is only a domain comparison. Corporate alias domains and shared
+/// addresses need configuration the native APIs do not expose yet.
+pub fn is_external_sender(sender_email: &str, account_email: &str) -> bool {
+    match (mail_domain(sender_email), mail_domain(account_email)) {
+        (Some(sender), Some(account)) => !sender.eq_ignore_ascii_case(account),
+        _ => false,
+    }
+}
+
+fn mail_domain(email: &str) -> Option<&str> {
+    let (_, domain) = email.rsplit_once('@')?;
+    let domain = domain.trim();
+    (!domain.is_empty()).then_some(domain)
+}
+
+// ---------------------------------------------------------------------------
+// Conversation summaries
+// ---------------------------------------------------------------------------
+
+pub fn conversation_summary_from_store_item(
+    item: &store::ItemRecord,
+    account_id: &str,
+) -> ConversationSummary {
+    ConversationSummary {
+        id: conversation_id(&item.conversation_id, &item.id),
+        account_id: account_id.to_owned(),
+        folder_id: item.folder_id.clone(),
+        subject: item.subject.clone(),
+        participants: participants_from_store_item(item),
+        preview: item.preview.clone().unwrap_or_default(),
+        received_at: received_at_from_store(item),
+        unread_count: if item.is_read { 0 } else { 1 },
+        message_count: 1,
+        has_attachments: item.has_attachments,
+        flagged: false,
+        categories: category_colors(&item.categories),
+        importance: importance_from_label(item.importance.as_deref()),
+        draft: Some(item.is_draft),
+        meeting: None,
+        ai_triage: None,
+    }
+}
+
+/// Aggregate a conversation's store rows into one summary.
+///
+/// The newest row supplies the subject, preview, folder and received time;
+/// participants, unread count, attachments, categories and importance are
+/// combined across all rows. Store rows do not carry flags or meeting state, so
+/// those stay `false`/`None`.
+pub fn conversation_summary_from_store_items(
+    items: &[store::ItemRecord],
+    account_id: &str,
+) -> Option<ConversationSummary> {
+    let latest = items
+        .iter()
+        .max_by_key(|item| item.received_at.or(item.sent_at).unwrap_or(i64::MIN))?;
+    let subject = non_empty(&latest.subject)
+        .map(str::to_owned)
+        .or_else(|| first_non_empty(items.iter().rev().map(|item| item.subject.as_str())))
+        .unwrap_or_default();
+    let preview = latest
+        .preview
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            first_non_empty(
+                items
+                    .iter()
+                    .rev()
+                    .filter_map(|item| item.preview.as_deref()),
+            )
+            .unwrap_or_default()
+        });
+    Some(ConversationSummary {
+        id: conversation_id(&latest.conversation_id, &latest.id),
+        account_id: account_id.to_owned(),
+        folder_id: latest.folder_id.clone(),
+        subject,
+        participants: participants_from_store_items(items),
+        preview,
+        received_at: received_at_from_store(latest),
+        unread_count: count_u32(items.iter().filter(|item| !item.is_read).count()),
+        message_count: count_u32(items.len()),
+        has_attachments: items.iter().any(|item| item.has_attachments),
+        flagged: false,
+        categories: category_colors_from_store_items(items),
+        importance: max_importance(items.iter().map(|item| item.importance.as_deref())),
+        draft: Some(items.iter().any(|item| item.is_draft)),
+        meeting: None,
+        ai_triage: None,
+    })
+}
+
+pub fn conversation_summary_from_ews_item(
+    item: &ews::Item,
+    account_id: &str,
+    folder_id: &str,
+) -> ConversationSummary {
+    ConversationSummary {
+        id: conversation_id(&item.conversation_id, item.id.as_str()),
+        account_id: account_id.to_owned(),
+        folder_id: folder_id.to_owned(),
+        subject: item.subject.clone().unwrap_or_default(),
+        participants: participants_from_ews_item(item),
+        preview: ews_preview(item),
+        received_at: item
+            .received_at
+            .clone()
+            .or_else(|| item.sent_at.clone())
+            .unwrap_or_default(),
+        unread_count: if item.is_read == Some(false) { 1 } else { 0 },
+        message_count: 1,
+        has_attachments: item.has_attachments.unwrap_or(false),
+        flagged: false,
+        categories: category_colors(&item.categories),
+        importance: importance_from_label(item.importance.as_deref()),
+        draft: None,
+        meeting: None,
+        ai_triage: None,
+    }
+}
+
+/// Aggregate EWS item headers into one summary.
+///
+/// Rows are assumed to be real messages for one conversation. `received_at`
+/// values are compared as strings, which is correct for the normalized ISO
+/// timestamps the EWS client returns.
+pub fn conversation_summary_from_ews_items(
+    items: &[ews::Item],
+    account_id: &str,
+    folder_id: &str,
+) -> Option<ConversationSummary> {
+    let latest = items.iter().max_by_key(|item| {
+        item.received_at
+            .clone()
+            .or_else(|| item.sent_at.clone())
+            .unwrap_or_default()
+    })?;
+    let subject = latest
+        .subject
+        .as_deref()
+        .and_then(non_empty)
+        .map(str::to_owned)
+        .or_else(|| {
+            first_non_empty(
+                items
+                    .iter()
+                    .rev()
+                    .filter_map(|item| item.subject.as_deref()),
+            )
+        })
+        .unwrap_or_default();
+    let preview = latest
+        .body_preview
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            first_non_empty(
+                items
+                    .iter()
+                    .rev()
+                    .filter_map(|item| item.body_preview.as_deref()),
+            )
+            .unwrap_or_default()
+        });
+    Some(ConversationSummary {
+        id: conversation_id(&latest.conversation_id, latest.id.as_str()),
+        account_id: account_id.to_owned(),
+        folder_id: folder_id.to_owned(),
+        subject,
+        participants: participants_from_ews_items(items),
+        preview,
+        received_at: latest
+            .received_at
+            .clone()
+            .or_else(|| latest.sent_at.clone())
+            .unwrap_or_default(),
+        unread_count: count_u32(
+            items
+                .iter()
+                .filter(|item| item.is_read == Some(false))
+                .count(),
+        ),
+        message_count: count_u32(items.len()),
+        has_attachments: items
+            .iter()
+            .any(|item| item.has_attachments.unwrap_or(false)),
+        flagged: false,
+        categories: category_colors_from_ews_items(items),
+        importance: max_importance(items.iter().map(|item| item.importance.as_deref())),
+        draft: None,
+        meeting: None,
+        ai_triage: None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Message detail
+// ---------------------------------------------------------------------------
+
+pub fn message_from_store(
+    item: &store::ItemRecord,
+    body: Option<&store::MessageBody>,
+    attachments: &[store::AttachmentRecord],
+    account_id: &str,
+    account_email: Option<&str>,
+) -> MailMessage {
+    let body = body_from_store(body);
+    let from = item
+        .sender
+        .as_ref()
+        .map(contact_from_store)
+        .unwrap_or_else(unknown_sender);
+    let preview = item
+        .preview
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| body_preview(&body));
+    let external_sender = account_email
+        .map(|account| is_external_sender(&from.email, account))
+        .unwrap_or(false);
+    MailMessage {
+        id: item.id.clone(),
+        conversation_id: conversation_id(&item.conversation_id, &item.id),
+        account_id: account_id.to_owned(),
+        folder_id: item.folder_id.clone(),
+        from,
+        to: item.to.iter().map(contact_from_store).collect(),
+        cc: item.cc.iter().map(contact_from_store).collect(),
+        bcc: item.bcc.iter().map(contact_from_store).collect(),
+        subject: item.subject.clone(),
+        preview,
+        received_at: received_at_from_store(item),
+        unread: !item.is_read,
+        flagged: false,
+        categories: category_colors(&item.categories),
+        importance: importance_from_label(item.importance.as_deref()),
+        body: body.clone(),
+        attachments: attachments_from_store(attachments),
+        external_sender,
+        remote_content: body.html.as_deref().is_some_and(html_has_remote_content),
+        draft: Some(item.is_draft),
+        meeting: None,
+    }
+}
+
+/// Map an EWS item detail.
+///
+/// Sanitize `item.body` before calling this when it is HTML; this module does
+/// not parse or clean mail HTML.
+pub fn message_from_ews(
+    item: &ews::Item,
+    account_id: &str,
+    folder_id: &str,
+    account_email: Option<&str>,
+) -> MailMessage {
+    let body = body_from_ews(item.body.as_ref());
+    let from = item
+        .from
+        .as_ref()
+        .map(contact_from_ews)
+        .unwrap_or_else(unknown_sender);
+    let preview = item
+        .body_preview
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| body_preview(&body));
+    let external_sender = account_email
+        .map(|account| is_external_sender(&from.email, account))
+        .unwrap_or(false);
+    MailMessage {
+        id: item.id.as_str().to_owned(),
+        conversation_id: conversation_id(&item.conversation_id, item.id.as_str()),
+        account_id: account_id.to_owned(),
+        folder_id: folder_id.to_owned(),
+        from,
+        to: item.to.iter().map(contact_from_ews).collect(),
+        cc: item.cc.iter().map(contact_from_ews).collect(),
+        bcc: item.bcc.iter().map(contact_from_ews).collect(),
+        subject: item.subject.clone().unwrap_or_default(),
+        preview,
+        received_at: item
+            .received_at
+            .clone()
+            .or_else(|| item.sent_at.clone())
+            .unwrap_or_default(),
+        unread: item.is_read == Some(false),
+        flagged: false,
+        categories: category_colors(&item.categories),
+        importance: importance_from_label(item.importance.as_deref()),
+        body: body.clone(),
+        attachments: item.attachments.iter().map(attachment_from_ews).collect(),
+        external_sender,
+        remote_content: body.html.as_deref().is_some_and(html_has_remote_content),
+        draft: None,
+        meeting: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attachments
+// ---------------------------------------------------------------------------
+
+pub fn attachments_from_store(records: &[store::AttachmentRecord]) -> Vec<Attachment> {
+    records.iter().map(attachment_from_store).collect()
+}
+
+pub fn attachment_from_store(record: &store::AttachmentRecord) -> Attachment {
+    let name = non_empty(&record.name)
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Attachment".to_owned());
+    let mime = record
+        .content_type
+        .as_deref()
+        .and_then(non_empty)
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    Attachment {
+        id: record.id.clone(),
+        name: name.clone(),
+        size: non_negative_size(record.size_bytes),
+        kind: attachment_kind(&mime, &name),
+        mime,
+        dangerous: dangerous_attachment(&name).then_some(true),
+    }
+}
+
+pub fn attachment_from_ews(attachment: &ews::Attachment) -> Attachment {
+    let name = attachment
+        .name
+        .as_deref()
+        .and_then(non_empty)
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Attachment".to_owned());
+    let mime = attachment
+        .content_type
+        .as_deref()
+        .and_then(non_empty)
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    Attachment {
+        id: attachment.id.as_str().to_owned(),
+        name: name.clone(),
+        size: attachment.size.unwrap_or(0),
+        kind: attachment_kind(&mime, &name),
+        mime,
+        dangerous: dangerous_attachment(&name).then_some(true),
+    }
+}
+
+/// Classify an attachment from its MIME type, falling back to its filename.
+pub fn attachment_kind(mime: &str, name: &str) -> AttachmentKind {
+    let mime = mime.to_ascii_lowercase();
+    let extension = file_extension(name);
+    if mime.starts_with("image/")
+        || matches!(
+            extension.as_deref(),
+            Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "heic" | "tif" | "tiff")
+        )
+    {
+        AttachmentKind::Image
+    } else if mime.contains("calendar") || extension.as_deref() == Some("ics") {
+        AttachmentKind::Calendar
+    } else if mime.contains("zip")
+        || mime.contains("rar")
+        || mime.contains("7z")
+        || mime.contains("tar")
+        || mime.contains("gzip")
+        || matches!(
+            extension.as_deref(),
+            Some("zip" | "rar" | "7z" | "tar" | "gz")
+        )
+    {
+        AttachmentKind::Archive
+    } else if mime.starts_with("text/")
+        || mime.contains("pdf")
+        || mime.contains("word")
+        || mime.contains("document")
+        || mime.contains("sheet")
+        || mime.contains("presentation")
+        || matches!(
+            extension.as_deref(),
+            Some(
+                "pdf"
+                    | "doc"
+                    | "docx"
+                    | "odt"
+                    | "rtf"
+                    | "xls"
+                    | "xlsx"
+                    | "ods"
+                    | "ppt"
+                    | "pptx"
+                    | "odp"
+                    | "txt"
+                    | "csv"
+            )
+        )
+    {
+        AttachmentKind::Document
+    } else {
+        AttachmentKind::File
+    }
+}
+
+/// Conservative executable/script extension check for the UI warning badge.
+pub fn dangerous_attachment(name: &str) -> bool {
+    matches!(
+        file_extension(name).as_deref(),
+        Some(
+            "ade"
+                | "adp"
+                | "app"
+                | "bat"
+                | "cmd"
+                | "com"
+                | "cpl"
+                | "exe"
+                | "gadget"
+                | "hta"
+                | "inf"
+                | "ins"
+                | "isp"
+                | "iso"
+                | "jar"
+                | "js"
+                | "jse"
+                | "lnk"
+                | "mde"
+                | "msc"
+                | "msi"
+                | "msp"
+                | "mst"
+                | "pif"
+                | "ps1"
+                | "reg"
+                | "scr"
+                | "sct"
+                | "shb"
+                | "sys"
+                | "vb"
+                | "vbe"
+                | "vbs"
+                | "wsf"
+                | "wsh"
+        )
+    )
+}
+
+fn file_extension(name: &str) -> Option<String> {
+    let (_, extension) = name.rsplit_once('.')?;
+    let extension = extension.trim();
+    (!extension.is_empty()).then(|| extension.to_ascii_lowercase())
+}
+
+fn non_negative_size(size: Option<i64>) -> u64 {
+    size.filter(|value| *value > 0)
+        .and_then(|value| u64::try_from(value).ok())
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Shared mapping helpers
+// ---------------------------------------------------------------------------
+
+/// Map EWS/store labels such as `High`, `Normal` and `Low`.
+pub fn importance_from_label(label: Option<&str>) -> Importance {
+    match label
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "high" => Importance::High,
+        "low" => Importance::Low,
+        _ => Importance::Normal,
+    }
+}
+
+/// Map native category labels to the UI palette.
+///
+/// Known palette names match directly. Other labels get a stable palette color
+/// so the same category keeps its color across sessions until the category
+/// settings screen owns the mapping.
+pub fn category_color(category: &str) -> CategoryColor {
+    match category.trim().to_ascii_lowercase().as_str() {
+        "red" => CategoryColor::Red,
+        "orange" => CategoryColor::Orange,
+        "yellow" => CategoryColor::Yellow,
+        "green" => CategoryColor::Green,
+        "teal" => CategoryColor::Teal,
+        "blue" => CategoryColor::Blue,
+        "purple" => CategoryColor::Purple,
+        "pink" => CategoryColor::Pink,
+        "gray" | "grey" => CategoryColor::Gray,
+        "brown" => CategoryColor::Brown,
+        _ => {
+            const PALETTE: [CategoryColor; 10] = [
+                CategoryColor::Red,
+                CategoryColor::Orange,
+                CategoryColor::Yellow,
+                CategoryColor::Green,
+                CategoryColor::Teal,
+                CategoryColor::Blue,
+                CategoryColor::Purple,
+                CategoryColor::Pink,
+                CategoryColor::Gray,
+                CategoryColor::Brown,
+            ];
+            PALETTE[stable_hash(category) as usize % PALETTE.len()]
+        }
+    }
+}
+
+pub fn category_colors(categories: &[String]) -> Vec<CategoryColor> {
+    let mut colors = Vec::new();
+    let mut seen = HashSet::new();
+    for category in categories {
+        let color = category_color(category);
+        if seen.insert(color) {
+            colors.push(color);
+        }
+    }
+    colors
+}
+
+fn category_colors_from_store_items(items: &[store::ItemRecord]) -> Vec<CategoryColor> {
+    let mut colors = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        for color in category_colors(&item.categories) {
+            if seen.insert(color) {
+                colors.push(color);
+            }
+        }
+    }
+    colors
+}
+
+fn category_colors_from_ews_items(items: &[ews::Item]) -> Vec<CategoryColor> {
+    let mut colors = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        for color in category_colors(&item.categories) {
+            if seen.insert(color) {
+                colors.push(color);
+            }
+        }
+    }
+    colors
+}
+
+fn stable_hash(value: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Convert UNIX milliseconds to the contract's UTC ISO 8601 form.
+pub fn iso8601_from_unix_millis(millis: i64) -> String {
+    let seconds = millis.div_euclid(1_000);
+    let milliseconds = millis.rem_euclid(1_000);
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milliseconds:03}Z")
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let days = days_since_epoch + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    (
+        year + i64::from(month <= 2),
+        u32::try_from(month).unwrap_or(1),
+        u32::try_from(day).unwrap_or(1),
+    )
+}
+
+fn conversation_id(conversation_id: &Option<String>, item_id: &str) -> String {
+    conversation_id
+        .as_deref()
+        .and_then(non_empty)
+        .unwrap_or(item_id)
+        .to_owned()
+}
+
+fn received_at_from_store(item: &store::ItemRecord) -> Iso {
+    iso8601_from_unix_millis(item.received_at.or(item.sent_at).unwrap_or(0))
+}
+
+fn participants_from_store_item(item: &store::ItemRecord) -> Vec<Contact> {
+    let mut contacts = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(sender) = &item.sender {
+        push_contact(&mut contacts, &mut seen, contact_from_store(sender));
+    }
+    for participant in item.to.iter().chain(item.cc.iter()) {
+        push_contact(&mut contacts, &mut seen, contact_from_store(participant));
+    }
+    contacts
+}
+
+fn participants_from_store_items(items: &[store::ItemRecord]) -> Vec<Contact> {
+    let mut contacts = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        if let Some(sender) = &item.sender {
+            push_contact(&mut contacts, &mut seen, contact_from_store(sender));
+        }
+        for participant in item.to.iter().chain(item.cc.iter()) {
+            push_contact(&mut contacts, &mut seen, contact_from_store(participant));
+        }
+    }
+    contacts
+}
+
+fn participants_from_ews_item(item: &ews::Item) -> Vec<Contact> {
+    let mut contacts = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(sender) = &item.from {
+        push_contact(&mut contacts, &mut seen, contact_from_ews(sender));
+    }
+    for mailbox in item.to.iter().chain(item.cc.iter()) {
+        push_contact(&mut contacts, &mut seen, contact_from_ews(mailbox));
+    }
+    contacts
+}
+
+fn participants_from_ews_items(items: &[ews::Item]) -> Vec<Contact> {
+    let mut contacts = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        if let Some(sender) = &item.from {
+            push_contact(&mut contacts, &mut seen, contact_from_ews(sender));
+        }
+        for mailbox in item.to.iter().chain(item.cc.iter()) {
+            push_contact(&mut contacts, &mut seen, contact_from_ews(mailbox));
+        }
+    }
+    contacts
+}
+
+fn push_contact(contacts: &mut Vec<Contact>, seen: &mut HashSet<String>, contact: Contact) {
+    let key = if contact.email.trim().is_empty() {
+        contact.name.to_ascii_lowercase()
+    } else {
+        contact.email.to_ascii_lowercase()
+    };
+    if seen.insert(key) {
+        contacts.push(contact);
+    }
+}
+
+fn unknown_sender() -> Contact {
+    Contact {
+        id: None,
+        name: "Unknown sender".to_owned(),
+        email: String::new(),
+        title: None,
+        company: None,
+        external: None,
+        directory: None,
+    }
+}
+
+fn body_from_store(body: Option<&store::MessageBody>) -> MailBody {
+    let Some(body) = body else {
+        return MailBody {
+            mode: MailBodyMode::Text,
+            text: None,
+            html: None,
+        };
+    };
+    let has_html = body
+        .html
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty());
+    MailBody {
+        mode: if has_html {
+            MailBodyMode::Paper
+        } else {
+            MailBodyMode::Text
+        },
+        text: body.text.clone(),
+        html: body.html.clone(),
+    }
+}
+
+fn body_from_ews(body: Option<&ews::ItemBody>) -> MailBody {
+    let Some(body) = body else {
+        return MailBody {
+            mode: MailBodyMode::Text,
+            text: None,
+            html: None,
+        };
+    };
+    match body.kind {
+        ews::BodyType::Html if !body.value.trim().is_empty() => MailBody {
+            mode: MailBodyMode::Paper,
+            text: None,
+            html: Some(body.value.clone()),
+        },
+        ews::BodyType::Html => MailBody {
+            mode: MailBodyMode::Paper,
+            text: None,
+            html: None,
+        },
+        ews::BodyType::Text => MailBody {
+            mode: MailBodyMode::Text,
+            text: Some(body.value.clone()),
+            html: None,
+        },
+    }
+}
+
+fn body_preview(body: &MailBody) -> String {
+    body.text
+        .as_deref()
+        .map(|text| preview_from_text(text, 180))
+        .unwrap_or_default()
+}
+
+fn preview_from_text(text: &str, limit: usize) -> String {
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = compact.chars();
+    let mut preview = chars.by_ref().take(limit).collect::<String>();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    preview
+}
+
+fn ews_preview(item: &ews::Item) -> String {
+    item.body_preview
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            item.body
+                .as_ref()
+                .filter(|body| body.kind == ews::BodyType::Text)
+                .map(|body| preview_from_text(&body.value, 180))
+        })
+        .unwrap_or_default()
+}
+
+fn html_has_remote_content(html: &str) -> bool {
+    let html = html.to_ascii_lowercase();
+    [
+        "src=\"http",
+        "src='http",
+        "src=http",
+        "url(http",
+        "url(\"http",
+        "url('http",
+        "background=\"http",
+        "background='http",
+    ]
+    .iter()
+    .any(|needle| html.contains(needle))
+}
+
+fn max_importance<'a>(labels: impl Iterator<Item = Option<&'a str>>) -> Importance {
+    labels
+        .map(importance_from_label)
+        .max_by_key(|importance| importance_rank(*importance))
+        .unwrap_or_default()
+}
+
+fn importance_rank(importance: Importance) -> u8 {
+    match importance {
+        Importance::Low => 0,
+        Importance::Normal => 1,
+        Importance::High => 2,
+    }
+}
+
+fn first_non_empty<'a>(values: impl Iterator<Item = &'a str>) -> Option<String> {
+    values
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn non_empty(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty()).then_some(value)
+}
+
+fn clamp_count(value: i64) -> u32 {
+    u32::try_from(value.max(0)).unwrap_or(u32::MAX)
+}
+
+fn count_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn participant(name: &str, address: &str) -> store::Participant {
+        store::Participant {
+            name: Some(name.to_owned()),
+            address: address.to_owned(),
+        }
+    }
+
+    fn item(conversation: &str, id: &str) -> store::ItemRecord {
+        store::ItemRecord {
+            id: id.to_owned(),
+            folder_id: "folder-1".to_owned(),
+            conversation_id: Some(conversation.to_owned()),
+            subject: "Subject".to_owned(),
+            sender: Some(participant("Mina", "mina@example.com")),
+            to: vec![participant("Omid", "omid@example.com")],
+            received_at: Some(1_704_067_200_000),
+            is_read: false,
+            is_draft: false,
+            has_attachments: false,
+            importance: Some("Normal".to_owned()),
+            categories: vec!["Project".to_owned()],
+            preview: Some("Hello".to_owned()),
+            ..store::ItemRecord::default()
+        }
+    }
+
+    #[test]
+    fn contract_field_names_are_camel_case() {
+        let folder = Folder {
+            id: "f1".to_owned(),
+            account_id: "a1".to_owned(),
+            parent_id: None,
+            name: "Inbox".to_owned(),
+            kind: FolderKind::Inbox,
+            unread: 1,
+            total: 2,
+            pinned: None,
+        };
+        let value = serde_json::to_value(folder).unwrap();
+        assert_eq!(value["accountId"], "a1");
+        assert!(value.get("account_id").is_none());
+        assert!(value.get("parentId").unwrap().is_null());
+        assert_eq!(value["kind"], "inbox");
+    }
+
+    #[test]
+    fn maps_store_message_detail() {
+        let item = item("conv-1", "msg-1");
+        let body = store::MessageBody {
+            item_id: "msg-1".to_owned(),
+            html: Some("<img src=\"https://tracker.example/pixel\">".to_owned()),
+            text: Some("Hello there".to_owned()),
+            fetched_at: 0,
+        };
+        let attachments = [store::AttachmentRecord {
+            id: "att-1".to_owned(),
+            item_id: "msg-1".to_owned(),
+            name: "photo.png".to_owned(),
+            content_type: Some("image/png".to_owned()),
+            size_bytes: Some(42),
+            ..store::AttachmentRecord::default()
+        }];
+        let message = message_from_store(
+            &item,
+            Some(&body),
+            &attachments,
+            "acct-1",
+            Some("mina@example.com"),
+        );
+        assert_eq!(message.conversation_id, "conv-1");
+        assert_eq!(message.from.email, "mina@example.com");
+        assert!(!message.external_sender);
+        assert_eq!(message.body.mode, MailBodyMode::Paper);
+        assert!(message.remote_content);
+        assert_eq!(message.attachments[0].kind, AttachmentKind::Image);
+    }
+
+    #[test]
+    fn maps_ews_message_detail() {
+        let mailbox = ews::Mailbox::named("Sara Nowak", "s.nowak@contoso.com");
+        let item = ews::Item {
+            id: ews::ItemId::new("ews-1"),
+            kind: ews::ItemKind::Message,
+            subject: Some("Quarterly report".to_owned()),
+            body: Some(ews::ItemBody::html("<p>See attached</p>")),
+            body_preview: Some("See attached".to_owned()),
+            from: Some(mailbox.clone()),
+            to: vec![ews::Mailbox::new("mina@example.com")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            received_at: Some("2026-12-09T00:00:00.000Z".to_owned()),
+            sent_at: None,
+            is_read: Some(false),
+            has_attachments: Some(true),
+            importance: Some("High".to_owned()),
+            item_class: None,
+            conversation_id: Some("conv-2".to_owned()),
+            categories: vec!["Travel".to_owned()],
+            start: None,
+            end: None,
+            is_all_day: None,
+            location: None,
+            reminder_minutes: None,
+            required_attendees: vec![],
+            optional_attendees: vec![],
+            attachments: vec![ews::Attachment {
+                id: ews::AttachmentId::new("att-2"),
+                name: Some("report.pdf".to_owned()),
+                content_type: Some("application/pdf".to_owned()),
+                size: Some(1024),
+                is_inline: false,
+                content_id: None,
+                content: None,
+            }],
+        };
+        let message = message_from_ews(&item, "acct-1", "folder-2", Some("mina@example.com"));
+        assert_eq!(message.body.mode, MailBodyMode::Paper);
+        assert_eq!(message.importance, Importance::High);
+        assert!(message.external_sender);
+        assert!(message.unread);
+        assert_eq!(message.attachments[0].kind, AttachmentKind::Document);
+    }
+
+    #[test]
+    fn aggregates_store_conversation() {
+        let mut first = item("conv-1", "msg-1");
+        first.is_read = true;
+        first.subject = "Earlier".to_owned();
+        first.received_at = Some(1_700_000_000_000);
+        let mut second = item("conv-1", "msg-2");
+        second.subject = "Latest".to_owned();
+        second.received_at = Some(1_704_067_200_000);
+        second.has_attachments = true;
+        second.importance = Some("High".to_owned());
+        second.categories.push("Travel".to_owned());
+        second.to.push(participant("Mina", "MINA@example.com"));
+        let summary = conversation_summary_from_store_items(&[first, second], "acct-1").unwrap();
+        assert_eq!(summary.subject, "Latest");
+        assert_eq!(summary.message_count, 2);
+        assert_eq!(summary.unread_count, 1);
+        assert!(summary.has_attachments);
+        assert_eq!(summary.importance, Importance::High);
+        assert_eq!(summary.participants.len(), 2);
+        assert_eq!(summary.categories.len(), 2);
+    }
+
+    #[test]
+    fn maps_folder_kinds_and_calendar_folders() {
+        assert_eq!(
+            FolderKind::from_distinguished_id("sentitems"),
+            Some(FolderKind::Sent)
+        );
+        assert_eq!(
+            FolderKind::from_distinguished_id("junkemail"),
+            Some(FolderKind::Junk)
+        );
+        assert_eq!(FolderKind::from_distinguished_id("msgfolderroot"), None);
+        let folder = ews::Folder {
+            id: ews::FolderId::new("cal-1"),
+            display_name: Some("Work".to_owned()),
+            folder_class: Some("IPF.Appointment".to_owned()),
+            ..ews::Folder::default()
+        };
+        let calendar = calendar_from_ews_folder(&folder, CategoryColor::Blue);
+        assert_eq!(calendar.name, "Work");
+        assert!(calendar.visible);
+    }
+
+    #[test]
+    fn formats_unix_milliseconds_as_utc_iso() {
+        assert_eq!(iso8601_from_unix_millis(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            iso8601_from_unix_millis(1_704_067_200_000),
+            "2024-01-01T00:00:00.000Z"
+        );
+        assert_eq!(
+            iso8601_from_unix_millis(1_704_067_199_999),
+            "2023-12-31T23:59:59.999Z"
+        );
+    }
+
+    #[test]
+    fn classifies_attachments_and_executables() {
+        assert_eq!(
+            attachment_kind("application/pdf", "report.pdf"),
+            AttachmentKind::Document
+        );
+        assert_eq!(
+            attachment_kind("application/zip", "archive.bin"),
+            AttachmentKind::Archive
+        );
+        assert_eq!(
+            attachment_kind("application/octet-stream", "invite.ics"),
+            AttachmentKind::Calendar
+        );
+        assert!(dangerous_attachment("setup.EXE"));
+        assert!(!dangerous_attachment("report.pdf"));
+    }
+}

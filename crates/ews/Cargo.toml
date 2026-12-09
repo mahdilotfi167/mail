@@ -1,0 +1,23 @@
+[package]
+name = "mail-agent-ews"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+description = "Typed EWS SOAP client for the Mail Agent platform"
+
+[dependencies]
+base64 = "0.22"
+quick-xml = "0.42"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+sspi = { version = "0.23.1", default-features = false }
+thiserror = "2"
+time = "=0.3.55"
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "time"] }
+url = "2"
+zeroize = "1.9"
+
+[dev-dependencies]
+mock-exchange = { path = "../../tools/mock-exchange" }
+tokio = { version = "1.54", features = ["full"] }

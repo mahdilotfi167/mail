@@ -1,0 +1,1522 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use rusqlite::types::{Type, Value};
+use rusqlite::{
+    Connection, DEFAULT_NAME, OptionalExtension, Row, Transaction, params, params_from_iter,
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value as JsonValue;
+use uuid::Uuid;
+
+use crate::migrations;
+use crate::model::{AttachmentRecord, FolderRecord, ItemRecord, MessageBody, Participant};
+use crate::normalize::{fts_expression, normalize_for_search};
+use crate::outbox::{
+    ConflictDraft, ConflictRecord, ConflictResolution, ConflictStatus, EnqueueOutcome, OutboxDraft,
+    OutboxEntry, OutboxStatus,
+};
+use crate::search::{DEFAULT_SEARCH_LIMIT, SearchHit, SearchQuery, SearchResult};
+use crate::sync::{SyncBatch, SyncChange, SyncCursor, SyncOutcome, SyncScope};
+use crate::{StoreError, StoreKey, StoreResult};
+
+const FOLDER_COLUMNS: &str = "id, parent_id, display_name, folder_class, change_key, \
+    unread_count, total_count, last_synced_at, is_deleted, sort_order";
+
+const ITEM_COLUMNS: &str = "i.id, i.folder_id, i.conversation_id, i.subject, i.sender_name, \
+    i.sender_address, i.to_json, i.cc_json, i.bcc_json, i.received_at, i.sent_at, i.is_read, \
+    i.is_draft, i.has_attachments, i.importance, i.categories_json, i.change_key, i.preview, \
+    i.size_bytes";
+
+const ITEM_COLUMN_COUNT: usize = 19;
+
+const ATTACHMENT_COLUMNS: &str = "id, item_id, name, content_type, size_bytes, is_inline, \
+    content_id, content_hash, cache_path";
+
+const OUTBOX_COLUMNS: &str = "id, kind, payload, status, attempts, max_attempts, \
+    next_attempt_at, last_error, dedupe_key, target_item_id, created_at, updated_at, claimed_at, \
+    completed_at";
+
+const CONFLICT_COLUMNS: &str = "id, outbox_id, item_id, kind, base_change_key, local_change_key, \
+    remote_change_key, local_payload, remote_payload, status, resolution, resolution_payload, \
+    created_at, resolved_at";
+
+/// Hard upper bound for [`Store::list_conversation_items`]. A conversation view
+/// is a bounded read; callers that need more should page through search instead
+/// of loading an unbounded thread.
+pub const MAX_CONVERSATION_ITEMS: u32 = 500;
+
+/// An encrypted, migrated store for one account.
+///
+/// The connection is kept behind a mutex, making `Store` `Send + Sync`. This
+/// deliberately serializes access through one SQLite connection; it is the right
+/// trade-off for a desktop app with one sync worker and a UI reader, and it keeps
+/// SQLCipher keying and transactions straightforward.
+pub struct Store {
+    connection: Mutex<Connection>,
+    path: Option<PathBuf>,
+}
+
+impl Store {
+    /// Open (or create) an encrypted database and run pending migrations.
+    pub fn open(path: impl AsRef<Path>, key: &StoreKey) -> StoreResult<Self> {
+        if key.is_empty() {
+            return Err(StoreError::EmptyKey);
+        }
+
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut connection = Connection::open(path)?;
+        configure_connection(&connection, key)?;
+        migrations::migrate(&mut connection)?;
+
+        Ok(Self {
+            connection: Mutex::new(connection),
+            path: Some(path.to_path_buf()),
+        })
+    }
+
+    /// Open an in-memory encrypted database. Useful for tests and short-lived
+    /// workers; nothing is durable across process exits.
+    pub fn open_in_memory(key: &StoreKey) -> StoreResult<Self> {
+        if key.is_empty() {
+            return Err(StoreError::EmptyKey);
+        }
+
+        let mut connection = Connection::open_in_memory()?;
+        configure_connection(&connection, key)?;
+        migrations::migrate(&mut connection)?;
+
+        Ok(Self {
+            connection: Mutex::new(connection),
+            path: None,
+        })
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn schema_version(&self) -> StoreResult<i64> {
+        let connection = self.lock()?;
+        Ok(connection.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn integrity_check(&self) -> StoreResult<String> {
+        let connection = self.lock()?;
+        Ok(connection.query_row("PRAGMA integrity_check", [], |row| row.get(0))?)
+    }
+
+    /// SQLCipher version, or `None` when the pinned build does not return it.
+    pub fn cipher_version(&self) -> StoreResult<Option<String>> {
+        let connection = self.lock()?;
+        Ok(connection
+            .query_row("PRAGMA cipher_version", [], |row| row.get(0))
+            .optional()?)
+    }
+
+    /// Checkpoint and truncate the WAL. Safe to call on an in-memory database.
+    pub fn checkpoint(&self) -> StoreResult<()> {
+        let connection = self.lock()?;
+        connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    fn lock(&self) -> StoreResult<MutexGuard<'_, Connection>> {
+        self.connection.lock().map_err(|_| StoreError::LockPoisoned)
+    }
+
+    // ---------------------------------------------------------------------
+    // Folders
+    // ---------------------------------------------------------------------
+
+    pub fn upsert_folder(&self, folder: &FolderRecord) -> StoreResult<()> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        upsert_folder_tx(&transaction, folder)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_folders(&self, folders: &[FolderRecord]) -> StoreResult<()> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        for folder in folders {
+            upsert_folder_tx(&transaction, folder)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn get_folder(&self, id: &str) -> StoreResult<Option<FolderRecord>> {
+        let connection = self.lock()?;
+        let sql = format!("SELECT {FOLDER_COLUMNS} FROM folders WHERE id = ?1");
+        Ok(connection
+            .query_row(&sql, [id], |row| row_to_folder(row, 0))
+            .optional()?)
+    }
+
+    pub fn list_folders(&self) -> StoreResult<Vec<FolderRecord>> {
+        let connection = self.lock()?;
+        let sql = format!(
+            "SELECT {FOLDER_COLUMNS} FROM folders WHERE is_deleted = 0 \
+             ORDER BY sort_order, display_name, id"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([], |row| row_to_folder(row, 0))?;
+        let mut folders = Vec::new();
+        for row in rows {
+            folders.push(row?);
+        }
+        Ok(folders)
+    }
+
+    /// Delete a folder and the items cached in it. Child folders are left for
+    /// the sync batch to delete explicitly.
+    pub fn delete_folder(&self, id: &str) -> StoreResult<bool> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let (_, folder_deleted) = delete_folder_tx(&transaction, id)?;
+        transaction.commit()?;
+        Ok(folder_deleted)
+    }
+
+    // ---------------------------------------------------------------------
+    // Items, bodies and attachments
+    // ---------------------------------------------------------------------
+
+    pub fn upsert_item(&self, item: &ItemRecord) -> StoreResult<()> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        upsert_item_tx(&transaction, item)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_items(&self, items: &[ItemRecord]) -> StoreResult<()> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        for item in items {
+            upsert_item_tx(&transaction, item)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn get_item(&self, id: &str) -> StoreResult<Option<ItemRecord>> {
+        let connection = self.lock()?;
+        let sql = format!("SELECT {ITEM_COLUMNS} FROM items i WHERE i.id = ?1");
+        Ok(connection
+            .query_row(&sql, [id], |row| row_to_item(row, 0))
+            .optional()?)
+    }
+
+    pub fn get_item_change_key(&self, id: &str) -> StoreResult<Option<String>> {
+        let connection = self.lock()?;
+        Ok(connection
+            .query_row("SELECT change_key FROM items WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten())
+    }
+
+    pub fn list_items_in_folder(
+        &self,
+        folder_id: &str,
+        limit: u32,
+        offset: u32,
+    ) -> StoreResult<Vec<ItemRecord>> {
+        let connection = self.lock()?;
+        let limit = normalise_limit(limit);
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM items i \
+             WHERE i.folder_id = ?1 AND i.is_deleted = 0 \
+             ORDER BY i.received_at DESC, i.id ASC LIMIT ?2 OFFSET ?3"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(params![folder_id, limit as i64, offset as i64], |row| {
+            row_to_item(row, 0)
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn list_recent_items(&self, limit: u32) -> StoreResult<Vec<ItemRecord>> {
+        let connection = self.lock()?;
+        let limit = normalise_limit(limit);
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM items i WHERE i.is_deleted = 0 \
+             ORDER BY i.received_at DESC, i.id ASC LIMIT ?1"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(params![limit as i64], |row| row_to_item(row, 0))?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    /// List up to [`MAX_CONVERSATION_ITEMS`] items for a true conversation id,
+    /// oldest first.
+    ///
+    /// If no item has that conversation id, `id` is accepted as an item-id
+    /// fallback only when the matching item has no real conversation id
+    /// (`NULL`, empty or whitespace). This keeps a draft or local-only item
+    /// reachable by id without treating an item id as a conversation alias when
+    /// the item already belongs to a real thread.
+    pub fn list_conversation_items(&self, id: &str) -> StoreResult<Vec<ItemRecord>> {
+        if id.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let connection = self.lock()?;
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM items i \
+             WHERE i.conversation_id = ?1 AND i.is_deleted = 0 \
+             ORDER BY i.received_at ASC, i.id ASC LIMIT ?2"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(params![id, MAX_CONVERSATION_ITEMS as i64], |row| {
+            row_to_item(row, 0)
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+
+        if !items.is_empty() {
+            return Ok(items);
+        }
+
+        // Only a conversation-less item may be addressed by its item id.
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM items i \
+             WHERE i.id = ?1 AND i.is_deleted = 0 \
+             AND (i.conversation_id IS NULL OR TRIM(i.conversation_id) = '') \
+             LIMIT 1"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([id], |row| row_to_item(row, 0))?;
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn delete_item(&self, id: &str) -> StoreResult<bool> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let removed = delete_item_tx(&transaction, id)?;
+        transaction.commit()?;
+        Ok(removed)
+    }
+
+    /// Insert or replace a body and rebuild the item's FTS row.
+    pub fn put_body(&self, body: &MessageBody) -> StoreResult<()> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        put_body_tx(&transaction, body)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn get_body(&self, item_id: &str) -> StoreResult<Option<MessageBody>> {
+        let connection = self.lock()?;
+        Ok(connection
+            .query_row(
+                "SELECT item_id, html, text, fetched_at FROM bodies WHERE item_id = ?1",
+                [item_id],
+                row_to_body,
+            )
+            .optional()?)
+    }
+
+    /// Replace all attachment metadata for an item and rebuild its FTS row.
+    pub fn replace_attachments(
+        &self,
+        item_id: &str,
+        attachments: &[AttachmentRecord],
+    ) -> StoreResult<()> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        replace_attachments_tx(&transaction, item_id, attachments)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn list_attachments(&self, item_id: &str) -> StoreResult<Vec<AttachmentRecord>> {
+        let connection = self.lock()?;
+        let sql = format!(
+            "SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE item_id = ?1 ORDER BY name, id"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([item_id], |row| row_to_attachment(row, 0))?;
+        let mut attachments = Vec::new();
+        for row in rows {
+            attachments.push(row?);
+        }
+        Ok(attachments)
+    }
+
+    // ---------------------------------------------------------------------
+    // Search
+    // ---------------------------------------------------------------------
+
+    /// Search normalized FTS content with optional folder/unread/attachment
+    /// filters. Empty text becomes a filtered listing ordered by received time.
+    pub fn search(&self, query: &SearchQuery) -> StoreResult<SearchResult> {
+        let connection = self.lock()?;
+        let limit = normalise_limit(query.limit);
+        let offset = query.offset;
+        let wants_text = !query.text.trim().is_empty();
+        let expression = fts_expression(&query.text);
+
+        if wants_text && expression.is_none() {
+            return Ok(SearchResult {
+                hits: Vec::new(),
+                total: 0,
+                limit,
+                offset,
+            });
+        }
+
+        let mut values: Vec<Value> = Vec::new();
+        let mut clauses = vec!["i.is_deleted = 0".to_string()];
+
+        if let Some(expression) = &expression {
+            values.push(Value::Text(expression.clone()));
+            clauses.push("item_fts MATCH ?".to_string());
+        }
+
+        if let Some(folder_id) = &query.folder_id {
+            values.push(Value::Text(folder_id.clone()));
+            clauses.push("i.folder_id = ?".to_string());
+        }
+
+        if query.unread_only {
+            clauses.push("i.is_read = 0".to_string());
+        }
+
+        if let Some(has_attachments) = query.has_attachments {
+            clauses.push(format!(
+                "i.has_attachments = {}",
+                if has_attachments { 1 } else { 0 }
+            ));
+        }
+
+        if let Some(received_after) = query.received_after {
+            values.push(Value::Integer(received_after));
+            clauses.push("i.received_at >= ?".to_string());
+        }
+
+        if let Some(received_before) = query.received_before {
+            values.push(Value::Integer(received_before));
+            clauses.push("i.received_at <= ?".to_string());
+        }
+
+        let from_sql = if expression.is_some() {
+            "FROM item_fts JOIN items i ON i.rowid = item_fts.rowid"
+        } else {
+            "FROM items i"
+        };
+        let where_sql = clauses.join(" AND ");
+
+        let count_sql = format!("SELECT COUNT(*) {from_sql} WHERE {where_sql}");
+        let total: i64 =
+            connection.query_row(&count_sql, params_from_iter(values.clone()), |row| {
+                row.get(0)
+            })?;
+
+        let rank_sql = if expression.is_some() {
+            "bm25(item_fts)"
+        } else {
+            "NULL"
+        };
+        let order_sql = if expression.is_some() {
+            "rank ASC, i.received_at DESC, i.id ASC"
+        } else {
+            "i.received_at DESC, i.id ASC"
+        };
+        let select_sql = format!(
+            "SELECT {ITEM_COLUMNS}, {rank_sql} AS rank {from_sql} \
+             WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?"
+        );
+
+        let mut select_values = values;
+        select_values.push(Value::Integer(limit as i64));
+        select_values.push(Value::Integer(offset as i64));
+
+        let mut statement = connection.prepare(&select_sql)?;
+        let rows = statement.query_map(params_from_iter(select_values), |row| {
+            Ok(SearchHit {
+                item: row_to_item(row, 0)?,
+                rank: row.get::<_, Option<f64>>(ITEM_COLUMN_COUNT)?,
+            })
+        })?;
+
+        let mut hits = Vec::new();
+        for row in rows {
+            hits.push(row?);
+        }
+
+        Ok(SearchResult {
+            hits,
+            total: total.max(0) as u64,
+            limit,
+            offset,
+        })
+    }
+
+    // ---------------------------------------------------------------------
+    // Sync cursors and batches
+    // ---------------------------------------------------------------------
+
+    pub fn get_sync_cursor(&self, scope: &SyncScope) -> StoreResult<Option<SyncCursor>> {
+        let connection = self.lock()?;
+        let (kind, scope_id) = (scope.kind(), scope.scope_id());
+        Ok(connection
+            .query_row(
+                "SELECT state, updated_at FROM sync_state WHERE kind = ?1 AND scope_id = ?2",
+                params![kind, scope_id],
+                |row| {
+                    Ok(SyncCursor {
+                        scope: scope.clone(),
+                        state: row.get(0)?,
+                        updated_at: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn set_sync_cursor(
+        &self,
+        scope: &SyncScope,
+        state: &str,
+        now: i64,
+    ) -> StoreResult<SyncCursor> {
+        if state.trim().is_empty() {
+            return Err(StoreError::InvalidSyncBatch(
+                "sync state must not be empty".to_string(),
+            ));
+        }
+
+        let connection = self.lock()?;
+        let (kind, scope_id) = (scope.kind(), scope.scope_id());
+        connection.execute(
+            "INSERT INTO sync_state (kind, scope_id, state, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(kind, scope_id) DO UPDATE SET state = excluded.state, \
+             updated_at = excluded.updated_at",
+            params![kind, scope_id, state, now],
+        )?;
+
+        Ok(SyncCursor {
+            scope: scope.clone(),
+            state: state.to_string(),
+            updated_at: now,
+        })
+    }
+
+    pub fn clear_sync_cursor(&self, scope: &SyncScope) -> StoreResult<bool> {
+        let connection = self.lock()?;
+        let (kind, scope_id) = (scope.kind(), scope.scope_id());
+        Ok(connection.execute(
+            "DELETE FROM sync_state WHERE kind = ?1 AND scope_id = ?2",
+            params![kind, scope_id],
+        )? > 0)
+    }
+
+    /// Drop every cursor. Use after `ErrorInvalidSyncStateData`; the next sync
+    /// performs a full enumeration for every scope.
+    pub fn clear_all_sync_cursors(&self) -> StoreResult<usize> {
+        let connection = self.lock()?;
+        Ok(connection.execute("DELETE FROM sync_state", [])?)
+    }
+
+    /// Apply all changes and the next cursor in one transaction.
+    ///
+    /// The cursor is compared with `batch.expected_state` before any change is
+    /// written. A mismatch returns [`StoreError::SyncCursorConflict`] and leaves
+    /// both the cursor and the rows untouched.
+    pub fn apply_sync_batch(&self, batch: &SyncBatch) -> StoreResult<SyncOutcome> {
+        if batch.next_state.trim().is_empty() {
+            return Err(StoreError::InvalidSyncBatch(
+                "next sync state must not be empty".to_string(),
+            ));
+        }
+
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let (kind, scope_id) = (batch.scope.kind(), batch.scope.scope_id());
+
+        let current: Option<String> = transaction
+            .query_row(
+                "SELECT state FROM sync_state WHERE kind = ?1 AND scope_id = ?2",
+                params![kind, scope_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if current != batch.expected_state {
+            return Err(StoreError::SyncCursorConflict {
+                scope: batch.scope.label(),
+                expected: batch.expected_state.clone(),
+                found: current,
+            });
+        }
+
+        let mut outcome = SyncOutcome {
+            scope: batch.scope.clone(),
+            next_state: batch.next_state.clone(),
+            upserted_items: 0,
+            deleted_items: 0,
+            upserted_folders: 0,
+            deleted_folders: 0,
+        };
+
+        for change in &batch.changes {
+            match change {
+                SyncChange::ItemUpserted { item } => {
+                    upsert_item_tx(&transaction, item)?;
+                    outcome.upserted_items += 1;
+                }
+                SyncChange::ItemDeleted { item_id } => {
+                    if delete_item_tx(&transaction, item_id)? {
+                        outcome.deleted_items += 1;
+                    }
+                }
+                SyncChange::FolderUpserted { folder } => {
+                    upsert_folder_tx(&transaction, folder)?;
+                    outcome.upserted_folders += 1;
+                }
+                SyncChange::FolderDeleted { folder_id } => {
+                    let (_, deleted) = delete_folder_tx(&transaction, folder_id)?;
+                    if deleted {
+                        outcome.deleted_folders += 1;
+                    }
+                }
+            }
+        }
+
+        let now = crate::now_millis();
+        transaction.execute(
+            "INSERT INTO sync_state (kind, scope_id, state, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(kind, scope_id) DO UPDATE SET state = excluded.state, \
+             updated_at = excluded.updated_at",
+            params![kind, scope_id, batch.next_state, now],
+        )?;
+        transaction.commit()?;
+
+        Ok(outcome)
+    }
+
+    // ---------------------------------------------------------------------
+    // Outbox
+    // ---------------------------------------------------------------------
+
+    /// Enqueue a durable write. A matching `dedupe_key` returns the existing row
+    /// with `created = false`.
+    pub fn enqueue_outbox(&self, draft: &OutboxDraft, now: i64) -> StoreResult<EnqueueOutcome> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+
+        if let Some(dedupe_key) = &draft.dedupe_key {
+            let existing_id: Option<String> = transaction
+                .query_row(
+                    "SELECT id FROM outbox WHERE dedupe_key = ?1",
+                    [dedupe_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(existing_id) = existing_id {
+                let entry = get_outbox_tx(&transaction, &existing_id)?
+                    .ok_or_else(|| StoreError::OutboxNotFound(existing_id))?;
+                return Ok(EnqueueOutcome {
+                    entry,
+                    created: false,
+                });
+            }
+        }
+
+        let id = draft
+            .id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let max_attempts = draft.max_attempts.max(1);
+        let payload = serde_json::to_string(&draft.payload)?;
+        let next_attempt_at = draft.not_before.unwrap_or(now);
+
+        transaction.execute(
+            "INSERT INTO outbox \
+             (id, kind, payload, status, attempts, max_attempts, next_attempt_at, last_error, \
+              dedupe_key, target_item_id, created_at, updated_at, claimed_at, completed_at) \
+             VALUES (?1, ?2, ?3, 'pending', 0, ?4, ?5, NULL, ?6, ?7, ?8, ?8, NULL, NULL)",
+            params![
+                id,
+                draft.kind,
+                payload,
+                max_attempts as i64,
+                next_attempt_at,
+                draft.dedupe_key,
+                draft.target_item_id,
+                now
+            ],
+        )?;
+
+        let entry = get_outbox_tx(&transaction, &id)?
+            .ok_or_else(|| StoreError::OutboxNotFound(id.clone()))?;
+        transaction.commit()?;
+        Ok(EnqueueOutcome {
+            entry,
+            created: true,
+        })
+    }
+
+    pub fn get_outbox(&self, id: &str) -> StoreResult<Option<OutboxEntry>> {
+        let connection = self.lock()?;
+        get_outbox_conn(&connection, id)
+    }
+
+    pub fn list_outbox(
+        &self,
+        status: Option<OutboxStatus>,
+        limit: u32,
+    ) -> StoreResult<Vec<OutboxEntry>> {
+        let connection = self.lock()?;
+        let limit = normalise_limit(limit);
+        let (sql, values) = if let Some(status) = status {
+            (
+                format!(
+                    "SELECT {OUTBOX_COLUMNS} FROM outbox WHERE status = ?1 \
+                     ORDER BY created_at, id LIMIT ?2"
+                ),
+                vec![
+                    Value::Text(status.as_str().to_string()),
+                    Value::Integer(limit as i64),
+                ],
+            )
+        } else {
+            (
+                format!("SELECT {OUTBOX_COLUMNS} FROM outbox ORDER BY created_at, id LIMIT ?1"),
+                vec![Value::Integer(limit as i64)],
+            )
+        };
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(values), row_to_outbox)?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
+    /// Atomically move due pending rows to `in_flight` and return them. Each
+    /// claimed row has `attempts` incremented exactly once.
+    pub fn claim_due_outbox(&self, now: i64, limit: u32) -> StoreResult<Vec<OutboxEntry>> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let limit = normalise_limit(limit);
+
+        let ids: Vec<String> = {
+            let mut statement = transaction.prepare(
+                "SELECT id FROM outbox WHERE status = 'pending' AND next_attempt_at <= ?1 \
+                 ORDER BY next_attempt_at, created_at, id LIMIT ?2",
+            )?;
+            let rows = statement.query_map(params![now, limit as i64], |row| row.get(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+
+        let mut claimed = Vec::new();
+        for id in ids {
+            let changed = transaction.execute(
+                "UPDATE outbox SET status = 'in_flight', attempts = attempts + 1, \
+                 claimed_at = ?1, updated_at = ?1 WHERE id = ?2 AND status = 'pending'",
+                params![now, id],
+            )?;
+            if changed == 1
+                && let Some(entry) = get_outbox_tx(&transaction, &id)?
+            {
+                claimed.push(entry);
+            }
+        }
+
+        transaction.commit()?;
+        Ok(claimed)
+    }
+
+    pub fn complete_outbox(&self, id: &str, now: i64) -> StoreResult<OutboxEntry> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let entry = get_outbox_tx(&transaction, id)?
+            .ok_or_else(|| StoreError::OutboxNotFound(id.to_string()))?;
+
+        if entry.status == OutboxStatus::Done {
+            transaction.commit()?;
+            return Ok(entry);
+        }
+        require_status(
+            id,
+            entry.status,
+            OutboxStatus::Done,
+            &[OutboxStatus::InFlight, OutboxStatus::AwaitingConflict],
+        )?;
+
+        transaction.execute(
+            "UPDATE outbox SET status = 'done', claimed_at = NULL, completed_at = ?1, \
+             updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        let updated = get_outbox_tx(&transaction, id)?
+            .ok_or_else(|| StoreError::OutboxNotFound(id.to_string()))?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+
+    /// Record a failure. `retry_at` schedules another attempt while the entry is
+    /// under `max_attempts`; otherwise the entry becomes `failed`.
+    pub fn fail_outbox(
+        &self,
+        id: &str,
+        error: &str,
+        retry_at: Option<i64>,
+        now: i64,
+    ) -> StoreResult<OutboxEntry> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let entry = get_outbox_tx(&transaction, id)?
+            .ok_or_else(|| StoreError::OutboxNotFound(id.to_string()))?;
+
+        if entry.status != OutboxStatus::InFlight {
+            return Err(StoreError::InvalidOutboxTransition {
+                id: id.to_string(),
+                from: entry.status.as_str().to_string(),
+                to: "failed_or_pending".to_string(),
+            });
+        }
+
+        let retry = retry_at.filter(|_| entry.attempts < entry.max_attempts);
+        let (status, next_attempt_at) = match retry {
+            Some(retry_at) => (OutboxStatus::Pending, retry_at),
+            None => (OutboxStatus::Failed, now),
+        };
+
+        transaction.execute(
+            "UPDATE outbox SET status = ?1, last_error = ?2, next_attempt_at = ?3, \
+             claimed_at = NULL, updated_at = ?4 WHERE id = ?5",
+            params![status.as_str(), error, next_attempt_at, now, id],
+        )?;
+        let updated = get_outbox_tx(&transaction, id)?
+            .ok_or_else(|| StoreError::OutboxNotFound(id.to_string()))?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+
+    pub fn cancel_outbox(&self, id: &str, now: i64) -> StoreResult<OutboxEntry> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let entry = get_outbox_tx(&transaction, id)?
+            .ok_or_else(|| StoreError::OutboxNotFound(id.to_string()))?;
+
+        if entry.status == OutboxStatus::Cancelled {
+            transaction.commit()?;
+            return Ok(entry);
+        }
+        require_status(
+            id,
+            entry.status,
+            OutboxStatus::Cancelled,
+            &[
+                OutboxStatus::Pending,
+                OutboxStatus::InFlight,
+                OutboxStatus::AwaitingConflict,
+                OutboxStatus::Failed,
+            ],
+        )?;
+
+        transaction.execute(
+            "UPDATE outbox SET status = 'cancelled', claimed_at = NULL, updated_at = ?1 \
+             WHERE id = ?2",
+            params![now, id],
+        )?;
+        let updated = get_outbox_tx(&transaction, id)?
+            .ok_or_else(|| StoreError::OutboxNotFound(id.to_string()))?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+
+    /// Put a failed or conflict-parked operation back in the pending queue.
+    pub fn requeue_outbox(&self, id: &str, now: i64) -> StoreResult<OutboxEntry> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let entry = get_outbox_tx(&transaction, id)?
+            .ok_or_else(|| StoreError::OutboxNotFound(id.to_string()))?;
+
+        if entry.status == OutboxStatus::Pending {
+            transaction.commit()?;
+            return Ok(entry);
+        }
+        require_status(
+            id,
+            entry.status,
+            OutboxStatus::Pending,
+            &[OutboxStatus::Failed, OutboxStatus::AwaitingConflict],
+        )?;
+
+        transaction.execute(
+            "UPDATE outbox SET status = 'pending', attempts = 0, next_attempt_at = ?1, \
+             claimed_at = NULL, last_error = NULL, completed_at = NULL, updated_at = ?1 \
+             WHERE id = ?2",
+            params![now, id],
+        )?;
+        let updated = get_outbox_tx(&transaction, id)?
+            .ok_or_else(|| StoreError::OutboxNotFound(id.to_string()))?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+
+    /// Return operations abandoned in `in_flight` by a crash or shutdown to the
+    /// pending queue. `older_than` is the oldest claim time to recover.
+    pub fn requeue_stale_outbox(&self, older_than: i64, now: i64) -> StoreResult<usize> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE outbox SET status = 'pending', next_attempt_at = ?1, claimed_at = NULL, \
+             updated_at = ?1 WHERE status = 'in_flight' \
+             AND (claimed_at IS NULL OR claimed_at < ?2)",
+            params![now, older_than],
+        )?;
+        transaction.commit()?;
+        Ok(changed)
+    }
+
+    pub fn mark_outbox_conflict(&self, id: &str, now: i64) -> StoreResult<OutboxEntry> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let entry = get_outbox_tx(&transaction, id)?
+            .ok_or_else(|| StoreError::OutboxNotFound(id.to_string()))?;
+
+        if entry.status == OutboxStatus::AwaitingConflict {
+            transaction.commit()?;
+            return Ok(entry);
+        }
+        if entry.status != OutboxStatus::InFlight {
+            return Err(StoreError::InvalidOutboxTransition {
+                id: id.to_string(),
+                from: entry.status.as_str().to_string(),
+                to: "awaiting_conflict".to_string(),
+            });
+        }
+
+        transaction.execute(
+            "UPDATE outbox SET status = 'awaiting_conflict', updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        let updated = get_outbox_tx(&transaction, id)?
+            .ok_or_else(|| StoreError::OutboxNotFound(id.to_string()))?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+
+    // ---------------------------------------------------------------------
+    // Conflicts
+    // ---------------------------------------------------------------------
+
+    /// Persist a conflict and park its outbox row in `awaiting_conflict`.
+    pub fn record_conflict(&self, draft: &ConflictDraft, now: i64) -> StoreResult<ConflictRecord> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+
+        if let Some(outbox_id) = &draft.outbox_id {
+            let entry = get_outbox_tx(&transaction, outbox_id)?
+                .ok_or_else(|| StoreError::OutboxNotFound(outbox_id.clone()))?;
+            if entry.status != OutboxStatus::InFlight
+                && entry.status != OutboxStatus::AwaitingConflict
+            {
+                return Err(StoreError::InvalidOutboxTransition {
+                    id: outbox_id.clone(),
+                    from: entry.status.as_str().to_string(),
+                    to: "awaiting_conflict".to_string(),
+                });
+            }
+            transaction.execute(
+                "UPDATE outbox SET status = 'awaiting_conflict', updated_at = ?1 WHERE id = ?2",
+                params![now, outbox_id],
+            )?;
+        }
+
+        let id = draft
+            .id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        transaction.execute(
+            "INSERT INTO conflicts \
+             (id, outbox_id, item_id, kind, base_change_key, local_change_key, \
+              remote_change_key, local_payload, remote_payload, status, resolution, \
+              resolution_payload, created_at, resolved_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', NULL, NULL, ?10, NULL)",
+            params![
+                id,
+                draft.outbox_id,
+                draft.item_id,
+                draft.kind,
+                draft.base_change_key,
+                draft.local_change_key,
+                draft.remote_change_key,
+                serde_json::to_string(&draft.local_payload)?,
+                serde_json::to_string(&draft.remote_payload)?,
+                now
+            ],
+        )?;
+
+        let conflict = get_conflict_tx(&transaction, &id)?
+            .ok_or_else(|| StoreError::ConflictNotFound(id.clone()))?;
+        transaction.commit()?;
+        Ok(conflict)
+    }
+
+    pub fn get_conflict(&self, id: &str) -> StoreResult<Option<ConflictRecord>> {
+        let connection = self.lock()?;
+        get_conflict_conn(&connection, id)
+    }
+
+    pub fn list_conflicts(
+        &self,
+        status: Option<ConflictStatus>,
+        limit: u32,
+    ) -> StoreResult<Vec<ConflictRecord>> {
+        let connection = self.lock()?;
+        let limit = normalise_limit(limit);
+        let (sql, values) = if let Some(status) = status {
+            (
+                format!(
+                    "SELECT {CONFLICT_COLUMNS} FROM conflicts WHERE status = ?1 \
+                     ORDER BY created_at, id LIMIT ?2"
+                ),
+                vec![
+                    Value::Text(status.as_str().to_string()),
+                    Value::Integer(limit as i64),
+                ],
+            )
+        } else {
+            (
+                format!(
+                    "SELECT {CONFLICT_COLUMNS} FROM conflicts ORDER BY created_at, id LIMIT ?1"
+                ),
+                vec![Value::Integer(limit as i64)],
+            )
+        };
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(values), row_to_conflict)?;
+        let mut conflicts = Vec::new();
+        for row in rows {
+            conflicts.push(row?);
+        }
+        Ok(conflicts)
+    }
+
+    /// Resolve an open conflict. When `requeue_outbox` is true the linked outbox
+    /// row returns to `pending` so the caller can retry with the chosen result.
+    pub fn resolve_conflict(
+        &self,
+        id: &str,
+        resolution: ConflictResolution,
+        resolution_payload: Option<JsonValue>,
+        requeue_outbox: bool,
+        now: i64,
+    ) -> StoreResult<ConflictRecord> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let conflict = get_conflict_tx(&transaction, id)?
+            .ok_or_else(|| StoreError::ConflictNotFound(id.to_string()))?;
+
+        if conflict.status == ConflictStatus::Resolved {
+            transaction.commit()?;
+            return Ok(conflict);
+        }
+
+        let payload = match &resolution_payload {
+            Some(value) => Some(serde_json::to_string(value)?),
+            None => None,
+        };
+        transaction.execute(
+            "UPDATE conflicts SET status = 'resolved', resolution = ?1, \
+             resolution_payload = ?2, resolved_at = ?3 WHERE id = ?4",
+            params![resolution.as_str(), payload, now, id],
+        )?;
+
+        if requeue_outbox && let Some(outbox_id) = &conflict.outbox_id {
+            transaction.execute(
+                "UPDATE outbox SET status = 'pending', next_attempt_at = ?1, \
+                 claimed_at = NULL, last_error = NULL, updated_at = ?1 \
+                 WHERE id = ?2 AND status = 'awaiting_conflict'",
+                params![now, outbox_id],
+            )?;
+        }
+
+        let updated = get_conflict_tx(&transaction, id)?
+            .ok_or_else(|| StoreError::ConflictNotFound(id.to_string()))?;
+        transaction.commit()?;
+        Ok(updated)
+    }
+}
+
+fn configure_connection(connection: &Connection, key: &StoreKey) -> StoreResult<()> {
+    connection.key(DEFAULT_NAME, key.as_bytes(), false)?;
+    // Force a read before migrations so a wrong or missing key fails here.
+    connection.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    connection.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA secure_delete = ON;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(())
+}
+
+fn normalise_limit(limit: u32) -> u32 {
+    if limit == 0 {
+        DEFAULT_SEARCH_LIMIT
+    } else {
+        limit.min(1_000)
+    }
+}
+
+fn require_status(
+    id: &str,
+    from: OutboxStatus,
+    to: OutboxStatus,
+    allowed: &[OutboxStatus],
+) -> StoreResult<()> {
+    if allowed.contains(&from) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidOutboxTransition {
+            id: id.to_string(),
+            from: from.as_str().to_string(),
+            to: to.as_str().to_string(),
+        })
+    }
+}
+
+fn upsert_folder_tx(transaction: &Transaction<'_>, folder: &FolderRecord) -> StoreResult<()> {
+    transaction.execute(
+        "INSERT INTO folders \
+         (id, parent_id, display_name, folder_class, change_key, unread_count, total_count, \
+          last_synced_at, is_deleted, sort_order) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+         ON CONFLICT(id) DO UPDATE SET parent_id = excluded.parent_id, \
+          display_name = excluded.display_name, folder_class = excluded.folder_class, \
+          change_key = excluded.change_key, unread_count = excluded.unread_count, \
+          total_count = excluded.total_count, last_synced_at = excluded.last_synced_at, \
+          is_deleted = excluded.is_deleted, sort_order = excluded.sort_order",
+        params![
+            folder.id,
+            folder.parent_id,
+            folder.display_name,
+            folder.folder_class,
+            folder.change_key,
+            folder.unread_count,
+            folder.total_count,
+            folder.last_synced_at,
+            folder.is_deleted as i64,
+            folder.sort_order
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_item_tx(transaction: &Transaction<'_>, item: &ItemRecord) -> StoreResult<()> {
+    let (sender_name, sender_address) = match &item.sender {
+        Some(participant) => (participant.name.clone(), Some(participant.address.clone())),
+        None => (None, None),
+    };
+    transaction.execute(
+        "INSERT INTO items \
+         (id, folder_id, conversation_id, subject, sender_name, sender_address, to_json, \
+          cc_json, bcc_json, received_at, sent_at, is_read, is_draft, has_attachments, \
+          importance, categories_json, change_key, preview, size_bytes, is_deleted) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+          ?17, ?18, ?19, 0) \
+         ON CONFLICT(id) DO UPDATE SET folder_id = excluded.folder_id, \
+          conversation_id = excluded.conversation_id, subject = excluded.subject, \
+          sender_name = excluded.sender_name, sender_address = excluded.sender_address, \
+          to_json = excluded.to_json, cc_json = excluded.cc_json, bcc_json = excluded.bcc_json, \
+          received_at = excluded.received_at, sent_at = excluded.sent_at, \
+          is_read = excluded.is_read, is_draft = excluded.is_draft, \
+          has_attachments = excluded.has_attachments, importance = excluded.importance, \
+          categories_json = excluded.categories_json, change_key = excluded.change_key, \
+          preview = excluded.preview, size_bytes = excluded.size_bytes, is_deleted = 0",
+        params![
+            item.id,
+            item.folder_id,
+            item.conversation_id,
+            item.subject,
+            sender_name,
+            sender_address,
+            serde_json::to_string(&item.to)?,
+            serde_json::to_string(&item.cc)?,
+            serde_json::to_string(&item.bcc)?,
+            item.received_at,
+            item.sent_at,
+            item.is_read as i64,
+            item.is_draft as i64,
+            item.has_attachments as i64,
+            item.importance,
+            serde_json::to_string(&item.categories)?,
+            item.change_key,
+            item.preview,
+            item.size_bytes
+        ],
+    )?;
+    rebuild_fts_tx(transaction, &item.id)?;
+    Ok(())
+}
+
+/// Rebuild the FTS row from the current item, body and attachment metadata. The
+/// caller supplies normalized text only to FTS5; display text stays in `items`
+/// and `bodies`.
+fn rebuild_fts_tx(transaction: &Transaction<'_>, item_id: &str) -> StoreResult<()> {
+    let row = transaction
+        .query_row(
+            "SELECT rowid, subject, sender_name, sender_address, to_json, cc_json, bcc_json \
+             FROM items WHERE id = ?1",
+            [item_id],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((rowid, subject, sender_name, sender_address, to_json, cc_json, bcc_json)) = row
+    else {
+        return Ok(());
+    };
+
+    let body_text: String = transaction
+        .query_row(
+            "SELECT text FROM bodies WHERE item_id = ?1",
+            [item_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .unwrap_or_default();
+
+    let attachment_text: String = {
+        let mut statement =
+            transaction.prepare("SELECT name FROM attachments WHERE item_id = ?1 ORDER BY name")?;
+        let rows = statement.query_map([item_id], |row| row.get::<_, String>(0))?;
+        let mut text = String::new();
+        for row in rows {
+            text.push_str(&row?);
+            text.push(' ');
+        }
+        text
+    };
+
+    let mut participants = String::new();
+    append_participant(
+        &mut participants,
+        sender_name.as_deref(),
+        sender_address.as_deref(),
+    );
+    for json in [&to_json, &cc_json, &bcc_json] {
+        let list: Vec<Participant> = serde_json::from_str(json)?;
+        for participant in list {
+            append_participant(
+                &mut participants,
+                participant.name.as_deref(),
+                Some(&participant.address),
+            );
+        }
+    }
+
+    transaction.execute("DELETE FROM item_fts WHERE rowid = ?1", [rowid])?;
+    transaction.execute(
+        "INSERT INTO item_fts (rowid, subject, participants, body_text, attachment_text) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            rowid,
+            normalize_for_search(&subject),
+            normalize_for_search(&participants),
+            normalize_for_search(&body_text),
+            normalize_for_search(&attachment_text)
+        ],
+    )?;
+    Ok(())
+}
+
+fn append_participant(output: &mut String, name: Option<&str>, address: Option<&str>) {
+    if let Some(name) = name
+        && !name.is_empty()
+    {
+        output.push_str(name);
+        output.push(' ');
+    }
+    if let Some(address) = address
+        && !address.is_empty()
+    {
+        output.push_str(address);
+        output.push(' ');
+    }
+}
+
+fn put_body_tx(transaction: &Transaction<'_>, body: &MessageBody) -> StoreResult<()> {
+    transaction.execute(
+        "INSERT INTO bodies (item_id, html, text, fetched_at) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(item_id) DO UPDATE SET html = excluded.html, text = excluded.text, \
+         fetched_at = excluded.fetched_at",
+        params![body.item_id, body.html, body.text, body.fetched_at],
+    )?;
+    rebuild_fts_tx(transaction, &body.item_id)?;
+    Ok(())
+}
+
+fn replace_attachments_tx(
+    transaction: &Transaction<'_>,
+    item_id: &str,
+    attachments: &[AttachmentRecord],
+) -> StoreResult<()> {
+    transaction.execute("DELETE FROM attachments WHERE item_id = ?1", [item_id])?;
+    for attachment in attachments {
+        transaction.execute(
+            "INSERT INTO attachments \
+             (id, item_id, name, content_type, size_bytes, is_inline, content_id, \
+              content_hash, cache_path) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                attachment.id,
+                item_id,
+                attachment.name,
+                attachment.content_type,
+                attachment.size_bytes,
+                attachment.is_inline as i64,
+                attachment.content_id,
+                attachment.content_hash,
+                attachment.cache_path
+            ],
+        )?;
+    }
+    rebuild_fts_tx(transaction, item_id)?;
+    Ok(())
+}
+
+fn delete_item_tx(transaction: &Transaction<'_>, item_id: &str) -> StoreResult<bool> {
+    let rowid: Option<i64> = transaction
+        .query_row("SELECT rowid FROM items WHERE id = ?1", [item_id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+
+    if let Some(rowid) = rowid {
+        transaction.execute("DELETE FROM item_fts WHERE rowid = ?1", [rowid])?;
+    }
+
+    Ok(transaction.execute("DELETE FROM items WHERE id = ?1", [item_id])? > 0)
+}
+
+fn delete_folder_tx(transaction: &Transaction<'_>, folder_id: &str) -> StoreResult<(u32, bool)> {
+    transaction.execute(
+        "DELETE FROM item_fts WHERE rowid IN \
+         (SELECT rowid FROM items WHERE folder_id = ?1)",
+        [folder_id],
+    )?;
+    let deleted_items =
+        transaction.execute("DELETE FROM items WHERE folder_id = ?1", [folder_id])?;
+    let deleted_folder = transaction.execute("DELETE FROM folders WHERE id = ?1", [folder_id])?;
+    transaction.execute(
+        "DELETE FROM sync_state WHERE kind = 'folder' AND scope_id = ?1",
+        [folder_id],
+    )?;
+    Ok((deleted_items as u32, deleted_folder > 0))
+}
+
+fn row_to_folder(row: &Row<'_>, base: usize) -> rusqlite::Result<FolderRecord> {
+    Ok(FolderRecord {
+        id: row.get(base)?,
+        parent_id: row.get(base + 1)?,
+        display_name: row.get(base + 2)?,
+        folder_class: row.get(base + 3)?,
+        change_key: row.get(base + 4)?,
+        unread_count: row.get(base + 5)?,
+        total_count: row.get(base + 6)?,
+        last_synced_at: row.get(base + 7)?,
+        is_deleted: row.get::<_, i64>(base + 8)? != 0,
+        sort_order: row.get(base + 9)?,
+    })
+}
+
+fn row_to_item(row: &Row<'_>, base: usize) -> rusqlite::Result<ItemRecord> {
+    let sender_name: Option<String> = row.get(base + 4)?;
+    let sender_address: Option<String> = row.get(base + 5)?;
+    let sender = sender_address.map(|address| Participant {
+        name: sender_name,
+        address,
+    });
+
+    Ok(ItemRecord {
+        id: row.get(base)?,
+        folder_id: row.get(base + 1)?,
+        conversation_id: row.get(base + 2)?,
+        subject: row.get(base + 3)?,
+        sender,
+        to: json_column(row, base + 6)?,
+        cc: json_column(row, base + 7)?,
+        bcc: json_column(row, base + 8)?,
+        received_at: row.get(base + 9)?,
+        sent_at: row.get(base + 10)?,
+        is_read: row.get::<_, i64>(base + 11)? != 0,
+        is_draft: row.get::<_, i64>(base + 12)? != 0,
+        has_attachments: row.get::<_, i64>(base + 13)? != 0,
+        importance: row.get(base + 14)?,
+        categories: json_column(row, base + 15)?,
+        change_key: row.get(base + 16)?,
+        preview: row.get(base + 17)?,
+        size_bytes: row.get(base + 18)?,
+    })
+}
+
+fn row_to_body(row: &Row<'_>) -> rusqlite::Result<MessageBody> {
+    Ok(MessageBody {
+        item_id: row.get(0)?,
+        html: row.get(1)?,
+        text: row.get(2)?,
+        fetched_at: row.get(3)?,
+    })
+}
+
+fn row_to_attachment(row: &Row<'_>, base: usize) -> rusqlite::Result<AttachmentRecord> {
+    Ok(AttachmentRecord {
+        id: row.get(base)?,
+        item_id: row.get(base + 1)?,
+        name: row.get(base + 2)?,
+        content_type: row.get(base + 3)?,
+        size_bytes: row.get(base + 4)?,
+        is_inline: row.get::<_, i64>(base + 5)? != 0,
+        content_id: row.get(base + 6)?,
+        content_hash: row.get(base + 7)?,
+        cache_path: row.get(base + 8)?,
+    })
+}
+
+fn row_to_outbox(row: &Row<'_>) -> rusqlite::Result<OutboxEntry> {
+    let status_text: String = row.get(3)?;
+    let status = OutboxStatus::parse(&status_text).map_err(|error| conversion_error(3, error))?;
+    Ok(OutboxEntry {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        payload: json_column(row, 2)?,
+        status,
+        attempts: row.get::<_, i64>(4)? as u32,
+        max_attempts: row.get::<_, i64>(5)? as u32,
+        next_attempt_at: row.get(6)?,
+        last_error: row.get(7)?,
+        dedupe_key: row.get(8)?,
+        target_item_id: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+        claimed_at: row.get(12)?,
+        completed_at: row.get(13)?,
+    })
+}
+
+fn row_to_conflict(row: &Row<'_>) -> rusqlite::Result<ConflictRecord> {
+    let status_text: String = row.get(9)?;
+    let status = ConflictStatus::parse(&status_text).map_err(|error| conversion_error(9, error))?;
+    let resolution = match row.get::<_, Option<String>>(10)? {
+        Some(value) => {
+            Some(ConflictResolution::parse(&value).map_err(|error| conversion_error(10, error))?)
+        }
+        None => None,
+    };
+    let resolution_payload = match row.get::<_, Option<String>>(11)? {
+        Some(value) => {
+            Some(serde_json::from_str(&value).map_err(|error| conversion_error(11, error))?)
+        }
+        None => None,
+    };
+    Ok(ConflictRecord {
+        id: row.get(0)?,
+        outbox_id: row.get(1)?,
+        item_id: row.get(2)?,
+        kind: row.get(3)?,
+        base_change_key: row.get(4)?,
+        local_change_key: row.get(5)?,
+        remote_change_key: row.get(6)?,
+        local_payload: json_column(row, 7)?,
+        remote_payload: json_column(row, 8)?,
+        status,
+        resolution,
+        resolution_payload,
+        created_at: row.get(12)?,
+        resolved_at: row.get(13)?,
+    })
+}
+
+fn json_column<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
+    let value: String = row.get(index)?;
+    serde_json::from_str(&value).map_err(|error| conversion_error(index, error))
+}
+
+fn conversion_error<E>(index: usize, error: E) -> rusqlite::Error
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    rusqlite::Error::FromSqlConversionFailure(index, Type::Text, Box::new(error))
+}
+
+fn get_outbox_conn(connection: &Connection, id: &str) -> StoreResult<Option<OutboxEntry>> {
+    let sql = format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE id = ?1");
+    Ok(connection.query_row(&sql, [id], row_to_outbox).optional()?)
+}
+
+fn get_outbox_tx(transaction: &Transaction<'_>, id: &str) -> StoreResult<Option<OutboxEntry>> {
+    let sql = format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE id = ?1");
+    Ok(transaction
+        .query_row(&sql, [id], row_to_outbox)
+        .optional()?)
+}
+
+fn get_conflict_conn(connection: &Connection, id: &str) -> StoreResult<Option<ConflictRecord>> {
+    let sql = format!("SELECT {CONFLICT_COLUMNS} FROM conflicts WHERE id = ?1");
+    Ok(connection
+        .query_row(&sql, [id], row_to_conflict)
+        .optional()?)
+}
+
+fn get_conflict_tx(transaction: &Transaction<'_>, id: &str) -> StoreResult<Option<ConflictRecord>> {
+    let sql = format!("SELECT {CONFLICT_COLUMNS} FROM conflicts WHERE id = ?1");
+    Ok(transaction
+        .query_row(&sql, [id], row_to_conflict)
+        .optional()?)
+}

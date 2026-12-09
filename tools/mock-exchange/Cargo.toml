@@ -1,0 +1,20 @@
+[package]
+name = "mock-exchange"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+description = "Stateful synthetic EWS SOAP Exchange server for Mail Agent tests"
+
+[dependencies]
+axum = "0.8"
+base64 = "0.22"
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sspi = { version = "0.23.1", default-features = false }
+thiserror = "2"
+time = "=0.3.55"
+tokio = { version = "1.54", features = ["full"] }
+tracing = "0.1"
+url = "2"

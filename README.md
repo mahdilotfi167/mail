@@ -45,7 +45,7 @@ npm ci
 npm run check
 ```
 
-`npm run check` type-checks, runs the unit tests, and builds the extension into `dist/`. In `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked**, and select `dist/`. Click the toolbar icon to open the side panel, or open **Extension options** from its details page.
+`npm run check` type-checks, runs the unit tests, and builds the extension into `legacy/extension/dist/`. In `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked**, and select `legacy/extension/dist/`. Click the toolbar icon to open the side panel, or open **Extension options** from its details page.
 
 For a browser smoke test with a local OpenAI-compatible test server and mocked Outlook traffic, run `npx playwright install chromium` followed by `npm run test:ai`. To use an existing compatible Chromium build, set `CHROMIUM_EXECUTABLE` to its executable path. The smoke test uses no real mailbox, provider account, or keys.
 
@@ -53,10 +53,10 @@ To try the agent against a private mailbox export without Exchange, run `npm run
 
 `npm run dev` watches both Vite builds. Reload the extension in Chrome after changes. Use `npm run build` for a clean build.
 
-The design tokens live in [`src/styles/tokens.css`](src/styles/tokens.css), and the UI strings live in [`src/i18n/dictionary.ts`](src/i18n/dictionary.ts).
+The design tokens live in [`legacy/extension/src/styles/tokens.css`](legacy/extension/src/styles/tokens.css), and the UI strings live in [`legacy/extension/src/i18n/dictionary.ts`](legacy/extension/src/i18n/dictionary.ts).
 
 ## OWA protocol evidence
 
-The [first S1 capture](docs/owa-s1-capture.md) and [second capture report](docs/owa-s1-follow-up.md) document observed request formats, response paths, and what still needs a live check. The [sanitized fixtures](tests/fixtures/owa/) are for offline tests, not for replaying requests against OWA.
+The [first S1 capture](docs/owa-s1-capture.md) and [second capture report](docs/owa-s1-follow-up.md) document observed request formats, response paths, and what still needs a live check. The [sanitized fixtures](legacy/extension/tests/fixtures/owa/) are for offline tests, not for replaying requests against OWA.
 
 See [mailbox integration and live verification](docs/owa-mailbox-integration.md) for what is implemented, what was inferred, and what to verify when Exchange is reachable.

@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Mail, calendar, people, tasks, agent and settings. Opens windows through Rust commands; cannot decide approvals.",
+  "windows": ["main", "composer", "message-*"],
+  "permissions": [
+    "core:default",
+    "window-state:default"
+  ]
+}

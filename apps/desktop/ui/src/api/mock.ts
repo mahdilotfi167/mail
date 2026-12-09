@@ -1,0 +1,665 @@
+/**
+ * Browser/dev implementation of the native contract in CONTRACT.md.
+ *
+ * This is the executable reference for the shapes the real runtime returns.
+ * It seeds deterministic synthetic mail only; no dump/ or real mailbox content.
+ */
+import {
+  accounts,
+  activity,
+  agentState,
+  agentThreads,
+  automations,
+  banners as initialBanners,
+  calendarEvents,
+  calendars,
+  categories,
+  contacts,
+  createConversationIndex,
+  folders,
+  generatedConversation,
+  iso,
+  now,
+  people,
+  pendingApproval,
+  settings as initialSettings,
+  sync as initialSync,
+  tasks as initialTasks,
+} from './mock-data';
+import type {
+  AgentMessage,
+  AgentThread,
+  Approval,
+  ApprovalDecisionResult,
+  Banner,
+  BootstrapResponse,
+  CalendarEvent,
+  ComposerDraft,
+  Contact,
+  ConversationSummary,
+  MailMessage,
+  MailRequest,
+  MailResponseMap,
+  PendingApprovals,
+  Settings,
+  SyncState,
+  Task,
+} from './types';
+
+const APPROVAL_DECISION_KEY = 'mailagent:mock-approval-decision:v1';
+const SETTINGS_KEY = 'mailagent:mock-settings:v1';
+
+type ConversationRecord = { summary: ConversationSummary; messages: MailMessage[] };
+type ResponseFor<K extends MailRequest['op']> = MailResponseMap[K];
+
+const weekday = (date: Date) => date.getUTCDay();
+
+function normalize(input: string): string {
+  return input
+    .toLocaleLowerCase()
+    .replace(/[يى]/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[\u200C\u200D\u200E\u200F]/g, ' ')
+    .replace(/[۰-۹]/g, (digit) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(digit)))
+    .replace(/[٠-٩]/g, (digit) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(digit)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseSearch(query: string) {
+  const filters: { from?: string; to?: string; subject?: string; unread?: boolean; flagged?: boolean; attachment?: boolean; folder?: string } = {};
+  let text = query;
+  for (const token of query.match(/(?:[^\s"]+|"[^"]*")+/g) ?? []) {
+    const [rawKey = '', ...rest] = token.split(':');
+    const value = rest.join(':').replace(/^"|"$/g, '');
+    if (!rest.length || !value) continue;
+    const key = rawKey.toLowerCase();
+    if (key === 'from') filters.from = value;
+    else if (key === 'to') filters.to = value;
+    else if (key === 'subject') filters.subject = value;
+    else if (key === 'folder') filters.folder = value;
+    else if (key === 'is' && value === 'unread') filters.unread = true;
+    else if (key === 'is' && value === 'flagged') filters.flagged = true;
+    else if (key === 'has' && value === 'attachment') filters.attachment = true;
+    else continue;
+    text = text.replace(token, ' ');
+  }
+  return { filters, text: text.trim() };
+}
+
+class MockRuntime {
+  private index = createConversationIndex();
+  private settings: Settings = this.readSettings();
+  private sync: SyncState = { ...initialSync };
+  private banners: Banner[] = [...initialBanners];
+  private tasks: Task[] = initialTasks.map((task) => ({ ...task }));
+  private events: CalendarEvent[] = calendarEvents();
+  private threads: AgentThread[] = agentThreads.map((thread) => structuredClone(thread));
+  private activeThreadId = 'thread-1';
+  private approvals: Approval[] = [{ ...structuredClone(pendingApproval), expiresAt: iso(Date.now() + 15 * 60_000) }];
+  private automations = automations.map((automation) => ({ ...automation }));
+  private nextId = 1;
+  private undo = new Map<string, () => void>();
+
+  private readSettings(): Settings {
+    try {
+      const stored = localStorage.getItem(SETTINGS_KEY) ?? localStorage.getItem('mailagent:settings:v1');
+      if (stored) return { ...initialSettings, ...(JSON.parse(stored) as Partial<Settings>) };
+    } catch {
+      /* ignore */
+    }
+    return { ...initialSettings };
+  }
+
+  private saveSettings(next: Settings) {
+    this.settings = next;
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private find(id: string): ConversationRecord | undefined {
+    return this.index.get(id);
+  }
+
+  private summaryOf(id: string): ConversationSummary {
+    const record = this.find(id);
+    if (record) return record.summary;
+    const generated = generatedConversation(this.nextId++);
+    this.index.set(generated.summary.id, generated);
+    return generated.summary;
+  }
+
+  private updateSummaries(ids: string[], update: (summary: ConversationSummary) => void) {
+    for (const id of ids) {
+      const record = this.find(id);
+      if (!record) continue;
+      update(record.summary);
+      if (record.summary.messageCount === 0) continue;
+      for (const message of record.messages) updateMessageFromSummary(message, record.summary);
+    }
+  }
+
+  private syncFolderCounts() {
+    for (const folder of folders) {
+      const records = [...this.index.values()].filter((record) => record.summary.folderId === folder.id);
+      folder.total = Math.max(folder.total, records.length);
+    }
+  }
+
+  private conversationsFor(folderId: string): ConversationSummary[] {
+    const records = [...this.index.values()]
+      .filter((record) => record.summary.folderId === folderId)
+      .map((record) => record.summary);
+    const seen = new Set(records.map((item) => item.id));
+    // The generated index is deterministic but new folders can be empty; add
+    // the pre-generated tail on demand so every folder has content.
+    if (records.length < 3) {
+      for (let offset = 0; records.length + offset < 12; offset += 1) {
+        const generated = generatedConversation(10_000 + folderId.length + offset);
+        generated.summary.folderId = folderId;
+        generated.summary.accountId = folderId.endsWith('-2') ? 'acc-2' : 'acc-1';
+        if (!seen.has(generated.summary.id)) {
+          this.index.set(generated.summary.id, generated);
+          records.push(generated.summary);
+          seen.add(generated.summary.id);
+        }
+      }
+    }
+    return records;
+  }
+
+  private pending(): PendingApprovals {
+    let decision: { id: string; decision: 'approved' | 'denied' } | null = null;
+    try {
+      const stored = localStorage.getItem(APPROVAL_DECISION_KEY);
+      decision = stored ? (JSON.parse(stored) as { id: string; decision: 'approved' | 'denied' }) : null;
+    } catch {
+      /* ignore */
+    }
+    const approvals = this.approvals.filter((approval) => !decision || decision.id !== approval.id);
+    return {
+      approvals,
+      approval: approvals[0] ?? null,
+      index: 0,
+      pendingCount: approvals.length,
+    };
+  }
+
+  async dispatch(request: MailRequest): Promise<unknown> {
+    switch (request.op) {
+      case 'ping':
+        return { status: 'ok' };
+
+      case 'bootstrap': {
+        const accountId = 'accountId' in request ? request.accountId : undefined;
+        const account = accounts.find((item) => item.id === accountId) ?? accounts[0]!;
+        const pendingApprovals = this.pending();
+        const response: BootstrapResponse = {
+          accounts: accounts.map((item) => ({ ...item, unread: item.id === account.id ? Math.max(item.unread, 14) : item.unread })),
+          folders: folders.map((folder) => ({ ...folder })),
+          categories,
+          calendars,
+          settings: this.settings,
+          sync: this.sync,
+          onboarding: { complete: localStorage.getItem('mailagent:onboarding:v1') !== 'pending', step: 5 },
+          agent: {
+            threads: this.threads,
+            activeThread: this.threads.find((thread) => thread.id === this.activeThreadId),
+            approval: pendingApprovals.approval ?? undefined,
+          },
+          tasks: this.tasks,
+          banners: this.banners,
+        };
+        return response;
+      }
+
+      case 'list_conversations': {
+        const filter = request.filter ?? {};
+        let items = this.conversationsFor(request.folderId);
+        if (request.accountId) items = items.filter((item) => item.accountId === request.accountId);
+        if (request.focused === 'focused') items = items.filter((item) => item.aiTriage === 'needs-reply' || item.aiTriage === 'vip');
+        if (request.focused === 'other') items = items.filter((item) => item.aiTriage !== 'needs-reply' && item.aiTriage !== 'vip');
+        if (filter.unread) items = items.filter((item) => item.unreadCount > 0);
+        if (filter.flagged) items = items.filter((item) => item.flagged);
+        if (filter.hasAttachments) items = items.filter((item) => item.hasAttachments);
+        if (filter.toMe) items = items.filter((item) => item.participants.some((person) => person.email === 'mina@bluteam.ir'));
+        if (filter.mentionsMe) items = items.filter((item) => normalize(item.preview).includes('mina') || normalize(item.subject).includes('mina'));
+        if (request.query) {
+          const query = normalize(request.query);
+          items = items.filter(
+            (item) =>
+              normalize(item.subject).includes(query) ||
+              normalize(item.preview).includes(query) ||
+              item.participants.some((person) => normalize(person.name).includes(query) || normalize(person.email).includes(query)),
+          );
+        }
+        const sort = request.sort ?? 'date-desc';
+        items = [...items].sort((a, b) => {
+          if (sort === 'date-asc') return Date.parse(a.receivedAt) - Date.parse(b.receivedAt);
+          if (sort === 'sender') return a.participants[0]!.name.localeCompare(b.participants[0]!.name);
+          if (sort === 'subject') return a.subject.localeCompare(b.subject);
+          if (sort === 'size') return Number(b.hasAttachments) - Number(a.hasAttachments);
+          return Date.parse(b.receivedAt) - Date.parse(a.receivedAt);
+        });
+        const offset = request.offset ?? 0;
+        const limit = request.limit ?? 50;
+        return { items: items.slice(offset, offset + limit), total: items.length, hasMore: offset + limit < items.length };
+      }
+
+      case 'get_conversation': {
+        const record = this.find(request.conversationId);
+        if (!record) throw new Error('The conversation is no longer available.');
+        return { summary: record.summary, messages: record.messages.map((item) => ({ ...item })) };
+      }
+
+      case 'get_message': {
+        for (const record of this.index.values()) {
+          const message = record.messages.find((item) => item.id === request.messageId);
+          if (message) return { message: { ...message } };
+        }
+        throw new Error('The message is no longer available.');
+      }
+
+      case 'mark_read':
+      case 'mark_unread': {
+        const read = request.op === 'mark_read';
+        this.updateSummaries(request.ids, (summary) => {
+          summary.unreadCount = read ? 0 : Math.max(1, summary.unreadCount);
+        });
+        return { updated: request.ids.length };
+      }
+
+      case 'toggle_flag': {
+        const ids = request.ids;
+        let flagged = false;
+        this.updateSummaries(ids, (summary) => {
+          summary.flagged = request.value ?? !summary.flagged;
+          flagged = summary.flagged;
+        });
+        return { updated: ids.length, flagged };
+      }
+
+      case 'archive_messages':
+      case 'delete_messages':
+      case 'move_messages': {
+        const target = request.op === 'archive_messages' ? 'f-archive' : request.op === 'delete_messages' ? 'f-deleted' : request.folderId;
+        const previous = request.ids.map((id) => ({ id, folderId: this.summaryOf(id).folderId }));
+        this.updateSummaries(request.ids, (summary) => {
+          summary.folderId = target;
+        });
+        const token = `undo-${this.nextId++}`;
+        this.undo.set(token, () => {
+          for (const item of previous) {
+            this.updateSummaries([item.id], (summary) => {
+              summary.folderId = item.folderId;
+            });
+          }
+        });
+        return { updated: request.ids.length, undoToken: token };
+      }
+
+      case 'categorize_messages': {
+        this.updateSummaries(request.ids, (summary) => {
+          const next = new Set(summary.categories);
+          for (const color of request.remove ?? []) next.delete(color);
+          for (const color of request.add ?? []) next.add(color);
+          summary.categories = [...next];
+        });
+        return { updated: request.ids.length };
+      }
+
+      case 'search': {
+        const { filters, text } = parseSearch(request.query);
+        const query = normalize(text);
+        const all = [...this.index.values()].map((record) => record.summary);
+        const items = all
+          .filter((item) => {
+            if (filters.unread && item.unreadCount === 0) return false;
+            if (filters.flagged && !item.flagged) return false;
+            if (filters.attachment && !item.hasAttachments) return false;
+            if (filters.folder && !item.folderId.includes(filters.folder)) return false;
+            if (filters.subject && !normalize(item.subject).includes(normalize(filters.subject))) return false;
+            if (filters.from && !item.participants.some((person) => normalize(person.name).includes(normalize(filters.from!)) || normalize(person.email).includes(normalize(filters.from!)))) return false;
+            if (filters.to && !normalize(item.participants.map((person) => person.email).join(' ')).includes(normalize(filters.to))) return false;
+            if (!query) return true;
+            return (
+              normalize(item.subject).includes(query) ||
+              normalize(item.preview).includes(query) ||
+              item.participants.some((person) => normalize(person.name).includes(query) || normalize(person.email).includes(query))
+            );
+          })
+          .sort((a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt))
+          .slice(0, request.limit ?? 50);
+        return { items, total: items.length, serverSearched: Boolean(request.server) };
+      }
+
+      case 'resolve_recipients':
+      case 'list_people':
+      case 'search_people': {
+        const query = 'query' in request ? request.query ?? '' : '';
+        const normalized = normalize(query);
+        const result = query
+          ? people.filter((person) => normalize(`${person.name} ${person.email} ${person.company ?? ''}`).includes(normalized))
+          : people;
+        return { people: result };
+      }
+
+      case 'list_calendar_events': {
+        const start = Date.parse(request.start);
+        const end = Date.parse(request.end);
+        return { events: this.events.filter((event) => Date.parse(event.end) > start && Date.parse(event.start) < end) };
+      }
+
+      case 'save_calendar_event': {
+        const event: CalendarEvent = {
+          ...request.event,
+          id: request.event.id ?? `e-${Date.now()}-${this.nextId++}`,
+        };
+        this.events = [...this.events.filter((item) => item.id !== event.id), event].sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+        return { event };
+      }
+
+      case 'delete_calendar_event': {
+        this.events = this.events.filter((event) => event.id !== request.eventId);
+        return { deleted: true };
+      }
+
+      case 'respond_to_meeting': {
+        const record = this.find(Array.from(this.index.values()).find((item) => item.messages.some((message) => message.id === request.messageId))?.summary.id ?? '');
+        if (!record) throw new Error('The meeting invitation is no longer available.');
+        record.messages = record.messages.map((message) =>
+          message.id === request.messageId && message.meeting
+            ? { ...message, meeting: { ...message.meeting, myResponse: request.response } }
+            : message,
+        );
+        const event = this.events.find((item) => item.id === 'e-3');
+        if (event) event.response = request.response;
+        return { message: { ...record.messages.find((message) => message.id === request.messageId)! } };
+      }
+
+      case 'list_tasks':
+        return { tasks: this.tasks };
+
+      case 'save_task': {
+        const task: Task = { ...request.task, id: request.task.id ?? `t-${this.nextId++}` };
+        this.tasks = [...this.tasks.filter((item) => item.id !== task.id), task];
+        return { task };
+      }
+
+      case 'toggle_task': {
+        this.tasks = this.tasks.map((task) => (task.id === request.id ? { ...task, done: request.done } : task));
+        return { task: this.tasks.find((task) => task.id === request.id)! };
+      }
+
+      case 'agent_threads':
+        return { threads: this.threads };
+
+      case 'agent_thread':
+        return { thread: this.threads.find((thread) => thread.id === request.threadId) ?? this.threads[0]! };
+
+      case 'agent_new_thread': {
+        const thread: AgentThread = {
+          id: `thread-${this.nextId++}`,
+          title: 'New chat',
+          updatedAt: iso(Date.now()),
+          messages: [],
+        };
+        this.threads = [thread, ...this.threads];
+        this.activeThreadId = thread.id;
+        return { thread };
+      }
+
+      case 'agent_send': {
+        let thread = this.threads.find((item) => item.id === request.threadId) ?? this.threads.find((item) => item.id === this.activeThreadId);
+        if (!thread) {
+          thread = { id: `thread-${this.nextId++}`, title: 'New chat', updatedAt: iso(Date.now()), messages: [] };
+          this.threads = [thread, ...this.threads];
+        }
+        this.activeThreadId = thread.id;
+        const userMessage: AgentMessage = {
+          id: `am-${this.nextId++}`,
+          role: 'user',
+          createdAt: iso(Date.now()),
+          text: request.text,
+          parts: [{ type: 'text', text: request.text }],
+        };
+        const wantsDraft = /draft|reply|پاسخ|پیش‌نویس/i.test(request.text);
+        const assistant: AgentMessage = {
+          id: `am-${this.nextId++}`,
+          role: 'assistant',
+          createdAt: iso(Date.now()),
+          parts: [
+            {
+              type: 'reasoning',
+              text: 'I should check the attached context, then answer from the local index. Any write needs the approval window.',
+              durationMs: 3100,
+            },
+            {
+              type: 'tool',
+              tool: {
+                id: `tool-${this.nextId++}`,
+                name: 'search_mail',
+                label: 'Searched your mail',
+                summary: 'local index · 8 results',
+                status: 'completed',
+                input: [{ label: 'Query', value: request.text }],
+                output: [{ label: 'Results', value: '8 matching messages' }],
+              },
+            },
+            {
+              type: 'text',
+              text: wantsDraft
+                ? 'I can prepare that reply. I will show the exact draft in the approval window before anything is saved.'
+                : 'Here is what I found. The budget thread is the most relevant: Sara asks two questions and needs an answer by Thursday. The Atlas review and the Contoso invoice are the other items that need action.',
+            },
+            ...(wantsDraft ? ([{ type: 'approval', approvalId: this.pending().approval?.id ?? 'approval-1' }] as const) : []),
+          ],
+        };
+        thread.messages = [...thread.messages, userMessage, assistant];
+        thread.title = thread.title === 'New chat' ? request.text.slice(0, 42) : thread.title;
+        thread.updatedAt = iso(Date.now());
+        return { thread, pendingApproval: this.pending().approval ?? undefined };
+      }
+
+      case 'agent_stop':
+        return { stopped: true };
+
+      case 'activity_list':
+        return {
+          entries: activity.filter((entry) => (!request.source || entry.source.includes(request.source)) && (!request.decision || entry.decision === request.decision)),
+        };
+
+      case 'list_automations':
+        return { automations: this.automations };
+
+      case 'set_automation_enabled': {
+        this.automations = this.automations.map((automation) =>
+          automation.id === request.id ? { ...automation, enabled: request.enabled } : automation,
+        );
+        return { automation: this.automations.find((automation) => automation.id === request.id)! };
+      }
+
+      case 'update_settings': {
+        const next = { ...this.settings, ...request.patch };
+        this.saveSettings(next);
+        return { settings: next };
+      }
+
+      case 'save_draft': {
+        const draftId = request.draft.id ?? `draft-${this.nextId++}`;
+        const record: ConversationRecord = {
+          summary: {
+            id: `c-${draftId}`,
+            accountId: request.draft.accountId,
+            folderId: 'f-drafts',
+            subject: request.draft.subject || '(no subject)',
+            participants: [contacts.mina, ...request.draft.to],
+            preview: request.draft.body.slice(0, 140),
+            receivedAt: iso(Date.now()),
+            unreadCount: 0,
+            messageCount: 1,
+            hasAttachments: request.draft.attachments.length > 0,
+            flagged: false,
+            categories: [],
+            importance: 'normal',
+            draft: true,
+          },
+          messages: [
+            {
+              id: draftId,
+              conversationId: `c-${draftId}`,
+              accountId: request.draft.accountId,
+              folderId: 'f-drafts',
+              from: contacts.mina,
+              to: request.draft.to,
+              cc: request.draft.cc,
+              bcc: request.draft.bcc,
+              subject: request.draft.subject,
+              preview: request.draft.body.slice(0, 140),
+              receivedAt: iso(Date.now()),
+              unread: false,
+              flagged: false,
+              categories: [],
+              importance: 'normal',
+              body: { mode: 'text', text: request.draft.body },
+              attachments: request.draft.attachments,
+              externalSender: false,
+              remoteContent: false,
+              draft: true,
+            },
+          ],
+        };
+        this.index.set(record.summary.id, record);
+        return { draftId, savedAt: iso(Date.now()) };
+      }
+
+      case 'send_message': {
+        const messageId = `sent-${this.nextId++}`;
+        const token = `undo-${this.nextId++}`;
+        this.undo.set(token, () => {});
+        return { messageId, undoToken: token, undoSeconds: this.settings.undoSeconds };
+      }
+
+      case 'sync_action': {
+        if (request.action === 'now') {
+          this.sync = { status: 'syncing', message: 'Syncing…', progress: { done: 0, total: 1200 } };
+          setTimeout(() => {
+            this.sync = { status: 'idle', message: 'Up to date', lastSyncedAt: iso(Date.now()) };
+          }, 1400);
+        } else if (request.action === 'pause') {
+          this.sync = { status: 'paused', message: 'Sync paused' };
+        } else {
+          this.sync = { status: 'idle', message: 'Up to date', lastSyncedAt: iso(Date.now()) };
+        }
+        return { sync: this.sync };
+      }
+
+      case 'discover_account': {
+        const email = request.email.trim();
+        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+          return { ok: false, error: 'Enter a complete email address.' };
+        }
+        if (/fail|invalid/i.test(email)) {
+          return { ok: false, error: "We couldn't find your server automatically." };
+        }
+        return {
+          ok: true,
+          server: `https://mail.${email.split('@')[1]}/EWS/Exchange.asmx`,
+          signInMethod: 'negotiate',
+        };
+      }
+
+      case 'sign_in': {
+        const account = { ...accounts[0]!, email: request.email, server: request.server, signInMethod: request.method };
+        return {
+          account,
+          sync: { status: 'syncing', message: 'Getting your folders…', progress: { done: 0, total: 3200 } },
+        };
+      }
+
+      case 'connect_mock': {
+        this.sync = { status: 'syncing', message: 'Getting your folders…', progress: { done: 0, total: 1204 } };
+        return { status: 'ok', inboxId: 'f-inbox', encrypted: true, serverVersion: 'Exchange2016' };
+      }
+
+      case 'onboarding_complete': {
+        try {
+          localStorage.setItem('mailagent:onboarding:v1', 'complete');
+        } catch {
+          /* ignore */
+        }
+        if (request.aiMode) this.saveSettings({ ...this.settings, aiMode: request.aiMode });
+        return { onboarding: { complete: true, step: 5 } };
+      }
+
+      case 'simulate': {
+        if (typeof request.state.offline === 'boolean') {
+          this.sync = request.state.offline
+            ? { status: 'offline', message: 'Offline · last synced 10:42', lastSyncedAt: iso(now.getTime() - 2 * 60_000) }
+            : { status: 'idle', message: 'Up to date', lastSyncedAt: iso(Date.now()) };
+        }
+        if (request.state.sync) this.sync = request.state.sync;
+        this.banners = request.state.banners ?? (request.state.offline ? [...initialBanners, { id: 'offline', kind: 'offline', message: "You're offline. Changes will be sent when you're back." }] : initialBanners);
+        return { sync: this.sync, banners: this.banners };
+      }
+
+      default:
+        throw new Error('Unsupported mailbox command.');
+    }
+  }
+
+  async approvalList(): Promise<PendingApprovals> {
+    return this.pending();
+  }
+
+  async approvalDecide(approvalId: string, decision: 'approve' | 'deny'): Promise<ApprovalDecisionResult> {
+    const approval = this.approvals.find((item) => item.id === approvalId) ?? null;
+    if (!approval) return { status: 'expired', approval: null, next: this.pending() };
+    try {
+      localStorage.setItem(APPROVAL_DECISION_KEY, JSON.stringify({ id: approvalId, decision: decision === 'approve' ? 'approved' : 'denied' }));
+    } catch {
+      /* ignore */
+    }
+    this.approvals = this.approvals.filter((item) => item.id !== approvalId);
+    const next = this.pending();
+    return { status: decision === 'approve' ? 'approved' : 'denied', approval: next.approval, next };
+  }
+
+  resetApproval() {
+    try {
+      localStorage.removeItem(APPROVAL_DECISION_KEY);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+let runtime: MockRuntime | null = null;
+export function mockRuntime(): MockRuntime {
+  runtime ??= new MockRuntime();
+  return runtime;
+}
+
+export function resetMockRuntime(): void {
+  runtime = null;
+}
+
+export async function mockDispatch<K extends MailRequest['op']>(
+  request: Extract<MailRequest, { op: K }>,
+): Promise<MailResponseMap[K]> {
+  return mockRuntime().dispatch(request) as Promise<MailResponseMap[K]>;
+}
+
+export function updateMessageFromSummary(message: MailMessage, summary: ConversationSummary) {
+  message.unread = summary.unreadCount > 0 && message.unread;
+  message.flagged = summary.flagged;
+  message.categories = summary.categories;
+  message.folderId = summary.folderId;
+}
+
+export type MockRuntimeType = MockRuntime;
+export type { ComposerDraft, Contact, AgentThread };
