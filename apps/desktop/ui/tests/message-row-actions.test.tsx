@@ -16,7 +16,8 @@ const item = {
   subject: 'Re: a long subject that runs under the hover actions',
   participants: [{ name: 'Parham Damavandi', email: 'p@example.test' }],
   preview: 'preview',
-  receivedAt: '2026-12-09T08:00:00Z',
+  // The row shows a clock time only for today, so the fixture must be today.
+  receivedAt: new Date().toISOString(),
   unreadCount: 0,
   messageCount: 2,
   hasAttachments: true,
@@ -165,7 +166,7 @@ describe('message row hover actions: compact layout', () => {
     const time = [...cell.children].find((child) => child !== strip)!;
     expect(classesOf(time)).toContain('group-hover/row:hidden');
     expect(classes).toContain('group-hover/row:opacity-100');
-    expect(cell.textContent).toContain('AM');
+    expect(cell.textContent).toMatch(/\d{1,2}:\d{2}\s?(AM|PM)/);
   });
 
   it('is a sibling of the subject column, not inside it', () => {

@@ -1,6 +1,10 @@
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
+/// The web inspector is for development only. Release builds never open it,
+/// even if a `devtools` Cargo feature is switched on by mistake.
+pub const DEVTOOLS: bool = cfg!(debug_assertions);
+
 const COMPOSER: &str = "composer";
 const APPROVAL: &str = "approval";
 
@@ -36,6 +40,7 @@ pub async fn open_composer_window(
         return Ok(());
     }
     let window = WebviewWindowBuilder::new(&app, COMPOSER, WebviewUrl::App("index.html".into()))
+        .devtools(DEVTOOLS)
         .title("New message — Mail Agent")
         .inner_size(width.unwrap_or(760.0), height.unwrap_or(700.0))
         .min_inner_size(560.0, 480.0)
@@ -73,6 +78,7 @@ pub async fn open_message_window(
         return Ok(());
     }
     let window = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
+        .devtools(DEVTOOLS)
         .title("Message — Mail Agent")
         .inner_size(980.0, 760.0)
         .min_inner_size(720.0, 520.0)
@@ -98,6 +104,7 @@ pub async fn open_approval_window(app: AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let window = WebviewWindowBuilder::new(&app, APPROVAL, WebviewUrl::App("approval.html".into()))
+        .devtools(DEVTOOLS)
         .title("Approval required — Mail Agent")
         .inner_size(560.0, 720.0)
         .min_inner_size(560.0, 480.0)

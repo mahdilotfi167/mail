@@ -24,6 +24,7 @@ import { AttachmentList } from './attachment-list';
 import { MailContent } from './content/mail-content';
 import { MeetingCard } from './meeting-card';
 import { QuotedHistory, RecipientDetails, RecipientLine } from './quoted-history';
+import { ForwardedStrip } from './forwarded-strip';
 import { RecipientChip } from './recipient-chip';
 
 export interface MessageCardProps {
@@ -242,6 +243,13 @@ export function MessageCard({
 
           {message.meeting ? <div className="mt-3"><MeetingCard meeting={message.meeting} message={message} onResponded={() => onToast(t('Send response now'))} /></div> : null}
 
+          {message.content.forwarded ? (
+            <div className="mt-3"><ForwardedStrip headers={message.content.forwarded} /></div>
+          ) : null}
+
+          {message.content.forwarded && !message.content.html && !message.content.text ? (
+            <p className="mt-3 text-sm text-content-default-secondary">{t('No message text')}</p>
+          ) : (
           <div className="mt-3">
             <MailContent
               accountId={accountId}
@@ -258,6 +266,7 @@ export function MessageCard({
               onSelectionAsk={onSelectionAsk}
             />
           </div>
+          )}
 
           <QuotedHistory
             quoted={message.content.quoted}

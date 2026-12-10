@@ -7,7 +7,10 @@ import { AppProvider } from '@/app/app-context';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { AppShell } from '@/components/shell/app-shell';
 import { GlobalShortcuts } from '@/components/shell/global-shortcuts';
+import { installNativeMenuGuard } from '@/lib/native-menu';
 import '@/styles/index.css';
+
+installNativeMenuGuard();
 
 const params = new URLSearchParams(window.location.search);
 if (!window.location.hash) {

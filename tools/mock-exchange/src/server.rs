@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use roxmltree::{Document, Node};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::oneshot;
 use url::Url;
 
@@ -109,11 +110,15 @@ impl MockExchange {
             Seed::Synthetic => Mailbox::seeded(),
             Seed::Empty => Mailbox::empty(),
         };
+        Self::with_mailbox(config.auth, mailbox)
+    }
+
+    fn with_mailbox(auth: AuthMode, mailbox: Mailbox) -> Self {
         Self {
             inner: Arc::new(Inner {
                 mailbox: Mutex::new(mailbox),
                 ntlm: Mutex::new(HashMap::new()),
-                auth: config.auth,
+                auth,
                 stats: Mutex::new(Stats::default()),
                 behavior: Mutex::new(Behavior::default()),
                 requests: AtomicU64::new(0),
@@ -196,10 +201,29 @@ pub struct MockServer {
 impl MockServer {
     pub async fn start(config: MockConfig) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(&config.listen).await?;
+        Self::serve(listener, MockExchange::new(config))
+    }
+
+    /// Serve a private mailbox snapshot on loopback. Writes affect memory only.
+    pub async fn start_dump(config: MockConfig, root: &std::path::Path) -> std::io::Result<Self> {
+        if !config
+            .listen
+            .parse::<SocketAddr>()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+        {
+            return Err(std::io::Error::other(
+                "dump mode requires a numeric loopback listen address",
+            ));
+        }
+        let listener = tokio::net::TcpListener::bind(&config.listen).await?;
+        let mailbox = crate::dump::load(root)?;
+        Self::serve(listener, MockExchange::with_mailbox(config.auth, mailbox))
+    }
+
+    fn serve(listener: tokio::net::TcpListener, exchange: MockExchange) -> std::io::Result<Self> {
         let address = listener.local_addr()?;
         let endpoint =
             Url::parse(&format!("http://{address}/EWS/Exchange.asmx")).expect("mock endpoint URL");
-        let exchange = MockExchange::new(config);
         let app = Router::new()
             .route("/EWS/Exchange.asmx", post(ews_handler))
             .route("/health", get(|| async { "ok" }))
@@ -599,7 +623,11 @@ fn get_attachment(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String, Mo
             .attachments
             .get(&id)
             .ok_or_else(|| ModelError::not_found("attachment"))?;
-        attachments.push(soap::attachment_xml(attachment, true));
+        let bytes = attachment
+            .content
+            .read()
+            .map_err(|_| ModelError::not_found("attachment content"))?;
+        attachments.push(soap::attachment_xml(attachment, Some(&bytes)));
     }
     Ok(format!(
         "<m:Attachments>{}</m:Attachments>",
@@ -667,30 +695,41 @@ fn sync_folder_items(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String,
         Some(state) => mailbox.parse_sync_state(&folder, state)?,
         None => 0,
     };
-    let (base_shape, body_type) = shape(request);
+    let (base_shape, _) = shape(request);
+    let max = child_text(request, "MaxChangesReturned")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(512)
+        .clamp(1, 512);
     let mut changes = Vec::new();
-    for entry in mailbox.item_journal.iter().skip(start) {
+    let mut next = mailbox.item_journal.len();
+    for (index, entry) in mailbox.item_journal.iter().enumerate().skip(start) {
         if entry.folder != folder {
             continue;
+        }
+        if changes.len() == max {
+            next = index;
+            break;
         }
         match entry.kind {
             JournalKind::Create => {
                 if let Some(item) = mailbox.items.get(&entry.item_id)
                     && !item.deleted
+                    && item.folder == folder
                 {
                     changes.push(format!(
                         "<t:Create>{}</t:Create>",
-                        soap::item_xml(mailbox, item, &base_shape, &body_type)
+                        soap::sync_item_xml(mailbox, item, &base_shape)
                     ));
                 }
             }
             JournalKind::Update => {
                 if let Some(item) = mailbox.items.get(&entry.item_id)
                     && !item.deleted
+                    && item.folder == folder
                 {
                     changes.push(format!(
                         "<t:Update>{}</t:Update>",
-                        soap::item_xml(mailbox, item, &base_shape, &body_type)
+                        soap::sync_item_xml(mailbox, item, &base_shape)
                     ));
                 }
             }
@@ -702,9 +741,10 @@ fn sync_folder_items(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String,
             }
         }
     }
-    let next = mailbox.sync_state(&folder, mailbox.item_journal.len());
+    let includes_last = next == mailbox.item_journal.len();
+    let next = mailbox.sync_state(&folder, next);
     Ok(format!(
-        r#"<m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>true</m:IncludesLastItemInRange><m:Changes>{}</m:Changes>"#,
+        r#"<m:SyncState>{}</m:SyncState><m:IncludesLastItemInRange>{includes_last}</m:IncludesLastItemInRange><m:Changes>{}</m:Changes>"#,
         soap::escape(&next),
         changes.join("")
     ))
@@ -1057,6 +1097,9 @@ fn update_item(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, M
         if let Some(body) = body_value {
             item.body = body;
             item.body_type = body_type.clone().unwrap_or_else(|| "Text".to_owned());
+            item.body_preview = None;
+            item.unique_body = None;
+            item.unique_body_type = None;
         }
         if let Some(is_read) = is_read {
             item.is_read = is_read;
@@ -1164,7 +1207,7 @@ fn create_attachment(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<Str
     let attachment = mailbox.add_attachment(&parent, &name, &content_type, content, is_inline)?;
     Ok(format!(
         "<m:Attachments>{}</m:Attachments>",
-        soap::attachment_xml(&attachment, false)
+        soap::attachment_xml(&attachment, None)
     ))
 }
 
@@ -1553,16 +1596,16 @@ fn page(request: Node<'_, '_>) -> (usize, usize) {
 
 #[derive(Debug)]
 struct CalendarViewRequest {
-    start: String,
-    end: String,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
     max_entries: u32,
 }
 
 fn calendar_view(request: Node<'_, '_>) -> Option<CalendarViewRequest> {
     let view = find_descendant(request, "CalendarView")?;
     Some(CalendarViewRequest {
-        start: attr(view, "StartDate")?.to_owned(),
-        end: attr(view, "EndDate")?.to_owned(),
+        start: OffsetDateTime::parse(attr(view, "StartDate")?, &Rfc3339).ok()?,
+        end: OffsetDateTime::parse(attr(view, "EndDate")?, &Rfc3339).ok()?,
         max_entries: attr(view, "MaxEntriesReturned")
             .and_then(|value| value.parse().ok())
             .unwrap_or(50),
@@ -1574,9 +1617,13 @@ fn overlaps(item: &ItemRecord, view: &CalendarViewRequest) -> bool {
         return false;
     };
     let end = item.end.as_deref().unwrap_or(start);
-    // Synthetic fixtures use normalized ISO-8601 UTC values, so byte order is
-    // chronological. The overlap is half-open: [view.start, view.end).
-    start < view.end.as_str() && end > view.start.as_str()
+    let (Ok(start), Ok(end)) = (
+        OffsetDateTime::parse(start, &Rfc3339),
+        OffsetDateTime::parse(end, &Rfc3339),
+    ) else {
+        return false;
+    };
+    start < view.end && end > view.start
 }
 
 fn shape(request: Node<'_, '_>) -> (String, String) {

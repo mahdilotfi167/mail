@@ -1,6 +1,7 @@
 //! Synthetic mailbox state for the mock Exchange server.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 #[derive(Debug, Clone)]
 pub struct FolderRecord {
@@ -16,9 +17,31 @@ pub struct AttachmentRecord {
     pub parent_id: String,
     pub name: String,
     pub content_type: String,
-    pub content: Vec<u8>,
+    pub content: AttachmentContent,
     pub is_inline: bool,
     pub content_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AttachmentContent {
+    InMemory(Vec<u8>),
+    DumpFile(crate::dump::DumpFile),
+}
+
+impl AttachmentContent {
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::InMemory(bytes) => bytes.len() as u64,
+            Self::DumpFile(file) => file.size(),
+        }
+    }
+
+    pub fn read(&self) -> io::Result<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            Self::InMemory(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
+            Self::DumpFile(file) => Ok(std::borrow::Cow::Owned(file.read()?)),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -29,8 +52,10 @@ pub struct ItemRecord {
     pub subject: String,
     pub body: String,
     pub body_type: String,
+    pub body_preview: Option<String>,
     /// The unique part of a reply, when the fixture models one.
     pub unique_body: Option<String>,
+    pub unique_body_type: Option<String>,
     pub from: Option<(Option<String>, String)>,
     pub reply_to: Vec<(Option<String>, String)>,
     pub to: Vec<(Option<String>, String)>,
@@ -160,6 +185,13 @@ impl Mailbox {
     }
 
     pub fn seeded() -> Self {
+        let mut mailbox = Self::with_standard_folders();
+        mailbox.create_folder_record(Some("msgfolderroot"), "Projects", "IPF.Note");
+
+        Self::seed_synthetic(mailbox)
+    }
+
+    pub(crate) fn with_standard_folders() -> Self {
         let mut mailbox = Self::empty();
         for (id, parent, name, class) in [
             (
@@ -197,8 +229,10 @@ impl Mailbox {
                 },
             );
         }
-        mailbox.create_folder_record(Some("msgfolderroot"), "Projects", "IPF.Note");
+        mailbox
+    }
 
+    fn seed_synthetic(mut mailbox: Self) -> Self {
         let inbox_messages = [
             (
                 "Sara Ahmadi",
@@ -262,7 +296,7 @@ impl Mailbox {
                 parent_id: parent.clone(),
                 name: "logo.png".to_owned(),
                 content_type: "image/png".to_owned(),
-                content: b"\x89PNG\r\n\x1a\nfake-logo".to_vec(),
+                content: AttachmentContent::InMemory(b"\x89PNG\r\n\x1a\nfake-logo".to_vec()),
                 is_inline: true,
                 content_id: Some("logo@1x".to_owned()),
             };
@@ -379,7 +413,7 @@ impl Mailbox {
                 parent_id: parent.clone(),
                 name: "policy.txt".to_owned(),
                 content_type: "text/plain".to_owned(),
-                content: b"Change your password.".to_vec(),
+                content: AttachmentContent::InMemory(b"Change your password.".to_vec()),
                 is_inline: false,
                 content_id: None,
             };
@@ -419,9 +453,14 @@ impl Mailbox {
     }
 
     fn next_item_id(&mut self) -> String {
-        let value = self.next_item;
-        self.next_item += 1;
-        format!("item-{value}")
+        loop {
+            let value = self.next_item;
+            self.next_item += 1;
+            let id = format!("item-{value}");
+            if !self.items.contains_key(&id) {
+                return id;
+            }
+        }
     }
 
     fn next_folder_id(&mut self) -> String {
@@ -434,6 +473,20 @@ impl Mailbox {
         let value = self.next_attachment;
         self.next_attachment += 1;
         format!("att-{value}")
+    }
+
+    pub(crate) fn insert_attachment(
+        &mut self,
+        mut attachment: AttachmentRecord,
+    ) -> AttachmentRecord {
+        attachment.id = self.next_attachment_id();
+        if let Some(item) = self.items.get_mut(&attachment.parent_id) {
+            item.attachments.push(attachment.id.clone());
+            item.has_attachments = true;
+        }
+        self.attachments
+            .insert(attachment.id.clone(), attachment.clone());
+        attachment
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -458,7 +511,9 @@ impl Mailbox {
             subject: subject.to_owned(),
             body: body.to_owned(),
             body_type: body_type.to_owned(),
+            body_preview: None,
             unique_body: None,
+            unique_body_type: None,
             from: Some((from_name, from_address.to_owned())),
             reply_to: Vec::new(),
             to: Vec::new(),
@@ -513,22 +568,15 @@ impl Mailbox {
         if !self.items.contains_key(parent) {
             return Err(ModelError::not_found("item"));
         }
-        let attachment = AttachmentRecord {
-            id: self.next_attachment_id(),
+        Ok(self.insert_attachment(AttachmentRecord {
+            id: String::new(),
             parent_id: parent.to_owned(),
             name: name.to_owned(),
             content_type: content_type.to_owned(),
-            content,
+            content: AttachmentContent::InMemory(content),
             is_inline,
             content_id: None,
-        };
-        self.attachments
-            .insert(attachment.id.clone(), attachment.clone());
-        if let Some(item) = self.items.get_mut(parent) {
-            item.attachments.push(attachment.id.clone());
-            item.has_attachments = true;
-        }
-        Ok(attachment)
+        }))
     }
 
     pub fn allocate_rule_id(&mut self) -> String {

@@ -1,0 +1,5 @@
+{
+  "schema": "outlook-ai.mailbox-dump/1",
+  "mail_folders": [{"path": "Inbox/Builds"}, {"path": "Inbox"}, {"path": "Sent Items"}],
+  "calendar_folders": [{"path": "Calendar"}]
+}

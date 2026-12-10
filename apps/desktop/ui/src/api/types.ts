@@ -95,6 +95,8 @@ export interface MailContent {
   split: 'server' | 'heuristic' | 'none';
   /** Quoted history below the unique part, newest first. */
   quoted: QuotedMessage[];
+  /** Original headers when this message is a forward that opened with them. */
+  forwarded?: QuotedMessage['headers'];
 }
 
 export interface QuotedMessage {

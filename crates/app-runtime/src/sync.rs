@@ -329,6 +329,9 @@ impl<'a> SyncEngine<'a> {
             .filter(|text| !text.trim().is_empty())
         {
             header.preview = Some(presentation::preview_from_text(unique, 180));
+        } else if let Some(subject) = presentation::forwarded_subject(body.parts_json.as_deref()) {
+            // A forward with nothing written in it: show what was forwarded.
+            header.preview = Some(presentation::preview_from_text(&subject, 180));
         }
         let attachments: Vec<AttachmentRecord> =
             item.attachments.iter().map(attachment_record).collect();
@@ -699,6 +702,7 @@ fn details_body(item_id: &str, item: &Item) -> Option<MessageBody> {
                 presentation::StoredMailParts {
                     split: "none".to_owned(),
                     quoted: Vec::new(),
+                    forwarded: None,
                 }
             } else {
                 presentation::StoredMailParts {
@@ -708,6 +712,7 @@ fn details_body(item_id: &str, item: &Item) -> Option<MessageBody> {
                         text: quoted_text,
                         headers: presentation::StoredQuotedHeaders::default(),
                     }],
+                    forwarded: None,
                 }
             };
             Some(MessageBody {

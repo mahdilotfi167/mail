@@ -41,6 +41,13 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 restore.restore_session().await;
             });
+            // Windows declared with `"create": false` are built here so the
+            // inspector switch applies to them as it does to the others.
+            for config in app.config().app.windows.iter().filter(|config| !config.create) {
+                tauri::WebviewWindowBuilder::from_config(app, config)?
+                    .devtools(commands::windows::DEVTOOLS)
+                    .build()?;
+            }
             #[cfg(desktop)]
             tray::create(app.handle())?;
             Ok(())

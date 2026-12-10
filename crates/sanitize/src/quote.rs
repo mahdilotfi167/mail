@@ -486,6 +486,235 @@ fn split_children(
     false
 }
 
+/// A forward whose own header block opens the message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ForwardedStrip {
+    /// Headers parsed from the first leading block.
+    pub headers: QuotedHeaders,
+    /// Further header blocks that directly followed it with no text between.
+    /// They are older messages of the chain whose text is not in this body.
+    pub more: Vec<QuotedHeaders>,
+    /// Raw HTML without those blocks, their separator lines and leading
+    /// blanks. It can be empty: a forward with nothing written in it.
+    pub html: String,
+}
+
+/// How many leading header blocks are removed from one message.
+const MAX_LEADING_BLOCKS: usize = 8;
+
+/// How many header-block candidates are inspected.
+const MAX_STRIP_CANDIDATES: usize = 24;
+
+/// Removes the header blocks that open a forwarded message, so the reader can
+/// show them as UI. Only a block with nothing before it qualifies, which
+/// leaves replies and the quoted history alone. `None` when the message does
+/// not open with a header block.
+pub fn strip_leading_header(input: &str) -> Option<ForwardedStrip> {
+    let (first, mut html) = strip_one_leading_header(input)?;
+    let mut more = Vec::new();
+    while more.len() + 1 < MAX_LEADING_BLOCKS {
+        let Some((headers, rest)) = strip_one_leading_header(&html) else {
+            break;
+        };
+        more.push(headers);
+        html = rest;
+    }
+    Some(ForwardedStrip {
+        headers: first,
+        more,
+        html,
+    })
+}
+
+fn strip_one_leading_header(input: &str) -> Option<(QuotedHeaders, String)> {
+    let mut bytes = input.as_bytes();
+    let dom = parse_document(RcDom::default(), Default::default())
+        .from_utf8()
+        .read_from(&mut bytes)
+        .ok()?;
+    let body = find_body(&dom.document)?;
+
+    let mut candidates: Vec<Handle> = Vec::new();
+    for (_, node) in find_markers(&body).into_iter().take(MAX_STRIP_CANDIDATES) {
+        if !matches!(node.data, NodeData::Element { .. }) {
+            continue;
+        }
+        if text_before(&body, &node).trim().is_empty() {
+            let is_rule = matches!(&node.data, NodeData::Element { name, .. } if &*name.local == "hr");
+            if is_rule {
+                // Outlook sometimes puts the header lines in a bare `<font>`
+                // right after the rule, so the block is the next sibling.
+                if let Some(next) = following_header_sibling(&node) {
+                    candidates.push(next);
+                }
+                continue;
+            }
+            let text = html_to_plain_text(&serialize_node(&node));
+            if starts_with_header_block(&without_leading_separators(&text)) {
+                candidates.push(node);
+            }
+        }
+    }
+    // The innermost block is the header itself; its wrappers also match.
+    let target = candidates
+        .iter()
+        .find(|node| {
+            !candidates
+                .iter()
+                .any(|other| !std::rc::Rc::ptr_eq(other, node) && subtree_contains(node, other))
+        })?
+        .clone();
+
+    let headers = parse_headers(&html_to_plain_text(&serialize_node(&target)));
+    if headers.is_empty() {
+        return None;
+    }
+    let target = widest_wrapper(&body, target);
+
+    remove_with_separator(&target)?;
+    trim_leading_blank(&body);
+
+    let mut out = Vec::new();
+    for child in body.children.borrow().iter() {
+        serialize_into(&mut out, child);
+    }
+    let html = string_from(out);
+    // The rest can be empty. A forward with nothing written in it is still a
+    // forward, and its header belongs in the UI, not in the content.
+    let html = if has_letters(&html_to_plain_text(&html))
+        || body.children.borrow().iter().any(|child| !is_blank(child))
+    {
+        html
+    } else {
+        String::new()
+    };
+    Some((headers, html))
+}
+
+/// Climbs from the header lines to the outermost element that holds nothing
+/// else, so no empty wrapper is left behind.
+fn widest_wrapper(body: &Handle, node: Handle) -> Handle {
+    let mut current = node;
+    loop {
+        let Some(parent) = parent_of(&current) else { break };
+        if std::rc::Rc::ptr_eq(&parent, body) {
+            break;
+        }
+        let only_content = parent
+            .children
+            .borrow()
+            .iter()
+            .all(|child| std::rc::Rc::ptr_eq(child, &current) || is_blank(child));
+        if !only_content {
+            break;
+        }
+        current = parent;
+    }
+    current
+}
+
+/// The first of the next few siblings that opens a header block.
+fn following_header_sibling(node: &Handle) -> Option<Handle> {
+    let parent = parent_of(node)?;
+    let siblings = parent.children.borrow();
+    let index = siblings
+        .iter()
+        .position(|child| std::rc::Rc::ptr_eq(child, node))?;
+    siblings
+        .iter()
+        .skip(index + 1)
+        .take(3)
+        .find(|sibling| {
+            matches!(sibling.data, NodeData::Element { .. })
+                && starts_with_header_block(&html_to_plain_text(&serialize_node(sibling)))
+        })
+        .cloned()
+}
+
+/// Drops separator lines such as `________` or `-----Original Message-----`
+/// that some clients put in the same block, just above the header lines.
+fn without_leading_separators(text: &str) -> String {
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.peek() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let is_rule = !trimmed.is_empty()
+            && trimmed
+                .chars()
+                .all(|c| matches!(c, '_' | '-' | '=' | '*' | '\u{2014}' | ' '));
+        let is_label = lower.contains("original message") || lower.contains("forwarded message");
+        if trimmed.is_empty() || is_rule || is_label {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Removes `node` and the `<hr>` separators directly before it.
+fn remove_with_separator(node: &Handle) -> Option<()> {
+    let parent = parent_of(node)?;
+    let mut children = parent.children.borrow_mut();
+    let mut index = children
+        .iter()
+        .position(|child| std::rc::Rc::ptr_eq(child, node))?;
+    children.remove(index);
+    while index > 0 {
+        let previous = children[index - 1].clone();
+        let is_hr = matches!(&previous.data, NodeData::Element { name, .. } if &*name.local == "hr");
+        let is_space = matches!(&previous.data, NodeData::Text { contents } if contents.borrow().trim().is_empty());
+        if is_hr || is_space {
+            children.remove(index - 1);
+            index -= 1;
+        } else {
+            break;
+        }
+    }
+    Some(())
+}
+
+fn is_blank(node: &Handle) -> bool {
+    match &node.data {
+        NodeData::Text { contents } => contents.borrow().trim().is_empty(),
+        NodeData::Element { name, .. } => {
+            let tag: &str = name.local.as_ref();
+            if matches!(tag, "style" | "head" | "script" | "title" | "meta" | "link") {
+                return true;
+            }
+            if matches!(
+                tag,
+                "img" | "table" | "hr" | "svg" | "video" | "iframe" | "object" | "embed" | "input"
+            ) {
+                return false;
+            }
+            node.children.borrow().iter().all(is_blank)
+        }
+        _ => true,
+    }
+}
+
+/// Drops empty paragraphs, line breaks and wrappers from the start.
+fn trim_leading_blank(node: &Handle) {
+    loop {
+        let first = node.children.borrow().first().cloned();
+        let Some(first) = first else { break };
+        if is_blank(&first) {
+            node.children.borrow_mut().remove(0);
+            continue;
+        }
+        if let NodeData::Element { name, .. } = &first.data
+            && matches!(
+                &*name.local,
+                "div" | "p" | "span" | "font" | "section" | "center"
+            )
+        {
+            trim_leading_blank(&first);
+        }
+        break;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Header parsing
 // ---------------------------------------------------------------------------
@@ -960,3 +1189,4 @@ mod tests {
         assert!(split_quoted_html("<p>Just a message.</p>").is_none());
     }
 }
+

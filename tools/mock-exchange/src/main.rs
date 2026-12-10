@@ -9,6 +9,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut ntlm = false;
     let mut none = false;
     let mut seed = Seed::Synthetic;
+    let mut dump = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -17,19 +18,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--user" => user = args.next().unwrap_or_else(|| user.clone()),
             "--password" => password = args.next().unwrap_or_else(|| password.clone()),
             "--ntlm" => ntlm = true,
-            "--none" => none = true,
+            "--none" | "--no-auth" => none = true,
             "--empty" => seed = Seed::Empty,
+            "--dump" => {
+                dump = Some(std::path::PathBuf::from(
+                    args.next().ok_or("--dump requires a directory")?,
+                ))
+            }
             "--help" | "-h" => {
                 println!(
-                    "mock-exchange — synthetic EWS SOAP server\n\n\
+                    "mock-exchange — local EWS SOAP server\n\n\
                      USAGE: mock-exchange [OPTIONS]\n\n\
                      OPTIONS:\n\
                        --listen ADDR    bind address (default 127.0.0.1:8080)\n\
                        --user USER      Basic/NTLM user (default mock, or MOCK_EXCHANGE_USER)\n\
                        --password PASS  Basic/NTLM password (default mock, or MOCK_EXCHANGE_PASSWORD)\n\
                        --ntlm           require NTLM instead of Basic\n\
-                       --none           disable authentication (tests only)\n\
+                       --none, --no-auth  disable authentication (loopback only)\n\
                        --empty          start with no seed data\n\
+                       --dump DIR       serve a mailbox dump (loopback only)\n\
                        -h, --help       show this help\n\n\
                      Endpoint: http://<listen>/EWS/Exchange.asmx\n\
                      No real Exchange server or credentials are used."
@@ -51,6 +58,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("--none requires a numeric loopback listen address".into());
     }
 
+    if dump.is_some() && seed == Seed::Empty {
+        return Err("--dump and --empty cannot be combined".into());
+    }
     let auth = if none {
         AuthMode::None
     } else if ntlm {
@@ -64,7 +74,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             password: password.clone(),
         }
     };
-    let server = MockServer::start(MockConfig { listen, auth, seed }).await?;
+    let config = MockConfig { listen, auth, seed };
+    let server = match dump {
+        Some(root) => MockServer::start_dump(config, &root).await?,
+        None => MockServer::start(config).await?,
+    };
     let endpoint = server.endpoint().clone();
     println!("mock-exchange listening on {endpoint}");
     if none {

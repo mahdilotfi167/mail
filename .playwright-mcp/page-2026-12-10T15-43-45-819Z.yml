@@ -1,0 +1,18 @@
+- generic [ref=e4]:
+  - generic [ref=e5]:
+    - generic [ref=e10]: Mail Agent
+    - generic [ref=e11]: Step ⁨2⁩ of ⁨5⁩
+  - generic [ref=e27]:
+    - heading "Add your account" [level=1] [ref=e28]
+    - paragraph [ref=e29]: Choose how this app should connect.
+    - group "Connection type" [ref=e31]:
+      - button "Production Exchange" [ref=e32] [cursor=pointer]
+      - button "Local mock" [pressed] [ref=e33] [cursor=pointer]
+    - generic [ref=e34]:
+      - generic [ref=e35]:
+        - text: Local demo server
+        - generic [ref=e40]: Dev
+      - paragraph [ref=e41]: Connect to a local Exchange mock for a native smoke test.
+      - button "Connect demo" [ref=e42] [cursor=pointer]
+  - contentinfo [ref=e24]:
+    - button "Back" [ref=e43] [cursor=pointer]

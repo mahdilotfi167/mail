@@ -223,6 +223,8 @@ export const fa: Record<string, string> = {
   'Earlier messages': 'پیام‌های پیشین',
   '{count} earlier messages': '{count} پیام پیشین',
   '{count} earlier message': '{count} پیام پیشین',
+  'Forwarded message': 'پیام ارجاع‌شده',
+  'No message text': 'این پیام متنی ندارد',
   'Show quoted text': 'نمایش متن نقل‌شده',
   'Hide quoted text': 'پنهان کردن متن نقل‌شده',
   'Pictures in this message are hidden to protect your privacy.':

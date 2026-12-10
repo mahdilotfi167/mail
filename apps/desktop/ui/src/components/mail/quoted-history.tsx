@@ -75,6 +75,9 @@ export function QuotedHistory({
                   <div className="mb-1 text-2xs text-content-default-secondary">{t('Subject')}: {bdi(headers.subject)}</div>
                 ) : null}
                 <div className="opacity-90">
+                  {!part.html && !part.text ? (
+                    <p className="text-2xs text-content-default-secondary">{t('No message text')}</p>
+                  ) : null}
                   {part.html || part.text ? (
                     <MailContent
                       accountId={accountId}

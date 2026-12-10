@@ -8,6 +8,7 @@
     "build": "tauri build --features app-runtime",
     "package:linux": "bash scripts/package-linux.sh",
     "smoke:native": "bash scripts/native-smoke.sh",
-    "check:config": "tauri info"
+    "check:config": "tauri info",
+    "check:devtools": "node scripts/check-no-devtools.mjs"
   }
 }

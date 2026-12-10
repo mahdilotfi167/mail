@@ -50,7 +50,25 @@ pub fn error(action: &str, code: &str, message: &str) -> String {
     )
 }
 
-pub fn item_xml(mailbox: &Mailbox, item: &ItemRecord, base_shape: &str, body_type: &str) -> String {
+pub fn item_xml(
+    mailbox: &Mailbox,
+    item: &ItemRecord,
+    base_shape: &str,
+    _body_type: &str,
+) -> String {
+    render_item(mailbox, item, base_shape, true)
+}
+
+pub fn sync_item_xml(mailbox: &Mailbox, item: &ItemRecord, base_shape: &str) -> String {
+    render_item(mailbox, item, base_shape, false)
+}
+
+fn render_item(
+    mailbox: &Mailbox,
+    item: &ItemRecord,
+    base_shape: &str,
+    include_body: bool,
+) -> String {
     let element = match item.kind.as_str() {
         "CalendarItem" => "CalendarItem",
         "Contact" => "Contact",
@@ -65,33 +83,36 @@ pub fn item_xml(mailbox: &Mailbox, item: &ItemRecord, base_shape: &str, body_typ
     }
 
     xml.push_str(&format!("<t:Subject>{}</t:Subject>", escape(&item.subject)));
-    if base_shape == "AllProperties" {
-        xml.push_str(&format!(
-            "<t:Body BodyType=\"{}\">{}</t:Body>",
-            escape(&item.body_type),
-            escape(&item.body)
-        ));
-        xml.push_str(&format!(
-            "<t:BodyPreview>{}</t:BodyPreview>",
-            escape(&plain_preview(&item.body))
-        ));
-    } else if body_type == "HTML" || base_shape != "IdOnly" {
+    if include_body {
         xml.push_str(&format!(
             "<t:Body BodyType=\"{}\">{}</t:Body>",
             escape(&item.body_type),
             escape(&item.body)
         ));
     }
+    let preview = item
+        .body_preview
+        .clone()
+        .unwrap_or_else(|| plain_preview(&item.body));
+    xml.push_str(&format!(
+        "<t:BodyPreview>{}</t:BodyPreview>",
+        escape(&preview)
+    ));
 
-    if let Some(unique) = &item.unique_body {
+    if include_body && let Some(unique) = &item.unique_body {
         xml.push_str(&format!(
             "<t:UniqueBody BodyType=\"{}\">{}</t:UniqueBody>",
-            escape(&item.body_type),
+            escape(item.unique_body_type.as_deref().unwrap_or(&item.body_type)),
             escape(unique)
         ));
     }
     if let Some((name, address)) = &item.from {
-        xml.push_str(&mailbox_wrapper("From", name.as_deref(), address));
+        let wrapper = if item.kind == "CalendarItem" {
+            "Organizer"
+        } else {
+            "From"
+        };
+        xml.push_str(&mailbox_wrapper(wrapper, name.as_deref(), address));
     }
     xml.push_str(&mailboxes_xml("ReplyTo", &item.reply_to));
     xml.push_str(&mailboxes_xml("ToRecipients", &item.to));
@@ -161,11 +182,11 @@ pub fn item_xml(mailbox: &Mailbox, item: &ItemRecord, base_shape: &str, body_typ
             "<t:ReminderIsSet>true</t:ReminderIsSet><t:ReminderMinutesBeforeStart>{minutes}</t:ReminderMinutesBeforeStart>"
         ));
     }
-    if !item.attachments.is_empty() {
+    if include_body && !item.attachments.is_empty() {
         let mut attachments = String::from("<t:Attachments>");
         for id in &item.attachments {
             if let Some(attachment) = mailbox.attachments.get(id) {
-                attachments.push_str(&attachment_xml(attachment, false));
+                attachments.push_str(&attachment_xml(attachment, None));
             }
         }
         attachments.push_str("</t:Attachments>");
@@ -205,13 +226,13 @@ pub fn folder_xml(folder: &FolderRecord, mailbox: &Mailbox) -> String {
     )
 }
 
-pub fn attachment_xml(attachment: &AttachmentRecord, include_content: bool) -> String {
+pub fn attachment_xml(attachment: &AttachmentRecord, content: Option<&[u8]>) -> String {
     let mut xml = format!(
         r#"<t:FileAttachment><t:AttachmentId Id="{}"/><t:Name>{}</t:Name><t:ContentType>{}</t:ContentType><t:Size>{}</t:Size><t:IsInline>{}</t:IsInline>"#,
         escape(&attachment.id),
         escape(&attachment.name),
         escape(&attachment.content_type),
-        attachment.content.len(),
+        attachment.content.size(),
         attachment.is_inline
     );
     if let Some(content_id) = &attachment.content_id {
@@ -220,10 +241,10 @@ pub fn attachment_xml(attachment: &AttachmentRecord, include_content: bool) -> S
             escape(content_id)
         ));
     }
-    if include_content {
+    if let Some(content) = content {
         xml.push_str(&format!(
             "<t:Content>{}</t:Content>",
-            BASE64.encode(&attachment.content)
+            BASE64.encode(content)
         ));
     }
     xml.push_str("</t:FileAttachment>");
@@ -276,10 +297,22 @@ fn plain_preview(html: &str) -> String {
 }
 
 pub fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            '\t'
+            | '\n'
+            | '\r'
+            | '\u{20}'..='\u{D7FF}'
+            | '\u{E000}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{10FFFF}' => escaped.push(ch),
+            _ => {}
+        }
+    }
+    escaped
 }

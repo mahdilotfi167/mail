@@ -235,6 +235,10 @@ pub struct MailContent {
     pub split: ContentSplit,
     #[serde(default)]
     pub quoted: Vec<QuotedMessage>,
+    /// The original message's headers when this message is a forward whose
+    /// body opened with them. Shown as UI, not as content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded: Option<QuotedHeaders>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -743,6 +747,8 @@ pub(crate) struct StoredMailParts {
     pub split: String,
     #[serde(default)]
     pub quoted: Vec<StoredQuotedPart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded: Option<StoredQuotedHeaders>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -788,9 +794,26 @@ pub(crate) fn stored_parts_json(parts: &mail_agent_sanitize::MailContentParts) -
                 },
             })
             .collect(),
+        forwarded: parts.forwarded.as_ref().map(|headers| StoredQuotedHeaders {
+            from: headers.from.clone(),
+            sent: headers.sent.clone(),
+            to: headers.to.clone(),
+            cc: headers.cc.clone(),
+            subject: headers.subject.clone(),
+        }),
     };
     serde_json::to_string(&stored)
         .unwrap_or_else(|_| "{\"split\":\"none\",\"quoted\":[]}".to_owned())
+}
+
+/// The subject of the forwarded message, when a body is a forward with no text
+/// of its own.
+pub(crate) fn forwarded_subject(parts_json: Option<&str>) -> Option<String> {
+    let stored = serde_json::from_str::<StoredMailParts>(parts_json?).ok()?;
+    stored
+        .forwarded?
+        .subject
+        .filter(|subject| !subject.trim().is_empty())
 }
 
 fn content_from_store(body: Option<&store::MessageBody>) -> MailContent {
@@ -800,6 +823,7 @@ fn content_from_store(body: Option<&store::MessageBody>) -> MailContent {
             text: None,
             split: ContentSplit::None,
             quoted: Vec::new(),
+            forwarded: None,
         };
     };
     let has_unique = body
@@ -821,12 +845,20 @@ fn content_from_store(body: Option<&store::MessageBody>) -> MailContent {
             .filter(|value| !value.trim().is_empty()),
         split: ContentSplit::None,
         quoted: Vec::new(),
+        forwarded: None,
     };
-    if has_unique
-        && let Some(stored) = body
-            .parts_json
-            .as_deref()
-            .and_then(|json| serde_json::from_str::<StoredMailParts>(json).ok())
+    let stored_parts = body
+        .parts_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<StoredMailParts>(json).ok());
+    // A forward with nothing written in it has an empty unique part on
+    // purpose. Falling back to the full body would print its headers again.
+    let empty_forward = !has_unique
+        && stored_parts
+            .as_ref()
+            .is_some_and(|stored| stored.forwarded.is_some());
+    if (has_unique || empty_forward)
+        && let Some(stored) = stored_parts
     {
         content.split = match stored.split.as_str() {
             "server" => ContentSplit::Server,
@@ -838,33 +870,36 @@ fn content_from_store(body: Option<&store::MessageBody>) -> MailContent {
             .into_iter()
             .map(quoted_message_from_stored)
             .collect();
+        content.forwarded = stored.forwarded.map(quoted_headers_from_stored);
     }
-    if content.html.is_none() || content.text.is_none() {
+    if !empty_forward && (content.html.is_none() || content.text.is_none()) {
         content.html = content.html.or_else(|| body.html.clone());
         content.text = content.text.or_else(|| body.text.clone());
     }
     content
 }
 
+fn quoted_headers_from_stored(headers: StoredQuotedHeaders) -> QuotedHeaders {
+    QuotedHeaders {
+        from: headers.from.as_deref().map(contact_from_header),
+        sent: headers.sent,
+        to: headers
+            .to
+            .iter()
+            .map(|value| contact_from_header(value))
+            .collect(),
+        cc: headers
+            .cc
+            .iter()
+            .map(|value| contact_from_header(value))
+            .collect(),
+        subject: headers.subject,
+    }
+}
+
 fn quoted_message_from_stored(part: StoredQuotedPart) -> QuotedMessage {
     QuotedMessage {
-        headers: QuotedHeaders {
-            from: part.headers.from.as_deref().map(contact_from_header),
-            sent: part.headers.sent,
-            to: part
-                .headers
-                .to
-                .iter()
-                .map(|value| contact_from_header(value))
-                .collect(),
-            cc: part
-                .headers
-                .cc
-                .iter()
-                .map(|value| contact_from_header(value))
-                .collect(),
-            subject: part.headers.subject,
-        },
+        headers: quoted_headers_from_stored(part.headers),
         html: non_empty(&part.html).map(str::to_owned),
         text: non_empty(&part.text).map(str::to_owned),
         in_thread_message_id: None,
@@ -1021,6 +1056,7 @@ pub fn message_from_ews(
         text: body.text.clone(),
         split: ContentSplit::None,
         quoted: Vec::new(),
+        forwarded: None,
     };
     let from = item
         .from
@@ -1770,6 +1806,7 @@ mod tests {
                     subject: Some("Budget".to_owned()),
                 },
             }],
+            forwarded: None,
         };
         let body = store::MessageBody {
             item_id: "msg-1".to_owned(),
@@ -1793,6 +1830,74 @@ mod tests {
         );
         assert_eq!(headers.subject.as_deref(), Some("Budget"));
         assert!(message.is_me);
+    }
+
+    #[test]
+    fn maps_forwarded_headers_from_the_sanitizer_to_the_message() {
+        let raw = r#"<html><body><div id="divRplyFwdMsg"><p><b>From:</b> Sara Ahmadi &lt;sara@example.test&gt;<br><b>Sent:</b> Tuesday<br><b>To:</b> Mina &lt;mina@example.test&gt;; Devops<br><b>Cc:</b> Hossein<br><b>Subject:</b> Budget</p></div><p>The forwarded text.</p></body></html>"#;
+        let parts = mail_agent_sanitize::sanitize_mail(raw, None);
+        let body = store::MessageBody {
+            item_id: "msg-1".to_owned(),
+            html: Some(parts.full_html.clone()),
+            text: Some(parts.full_text.clone()),
+            unique_html: Some(parts.unique_html.clone()),
+            unique_text: Some(parts.unique_text.clone()),
+            parts_json: Some(stored_parts_json(&parts)),
+            version: 2,
+            ..store::MessageBody::default()
+        };
+        let item = item("conv-1", "msg-1");
+        let message = message_from_store(&item, Some(&body), &[], "acct-1", None);
+        let forwarded = message.content.forwarded.clone().expect("forwarded headers");
+        assert_eq!(
+            forwarded.from.as_ref().map(|from| from.email.as_str()),
+            Some("sara@example.test")
+        );
+        assert_eq!(forwarded.to.len(), 2);
+        assert_eq!(forwarded.cc.len(), 1);
+        assert_eq!(forwarded.subject.as_deref(), Some("Budget"));
+        assert!(
+            message
+                .content
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("The forwarded text") && !text.contains("From:"))
+        );
+        let json = serde_json::to_value(&message.content).unwrap();
+        assert!(json.get("forwarded").is_some());
+    }
+
+    #[test]
+    fn an_empty_forward_keeps_its_headers_out_of_the_content_and_previews_its_subject() {
+        let raw = r#"<html><body><hr><div id="divRplyFwdMsg"><p><b>From:</b> Amin M<br><b>Sent:</b> Tuesday<br><b>To:</b> Mahmood S<br><b>Subject:</b> card-account-stage</p></div></body></html>"#;
+        let parts = mail_agent_sanitize::sanitize_mail(raw, Some("<html><body></body></html>"));
+        let body = store::MessageBody {
+            item_id: "msg-1".to_owned(),
+            html: Some(parts.full_html.clone()),
+            text: Some(parts.full_text.clone()),
+            unique_html: (!parts.unique_html.trim().is_empty()).then(|| parts.unique_html.clone()),
+            unique_text: (!parts.unique_text.trim().is_empty()).then(|| parts.unique_text.clone()),
+            parts_json: Some(stored_parts_json(&parts)),
+            version: 3,
+            ..store::MessageBody::default()
+        };
+        let item = item("conv-1", "msg-1");
+        let message = message_from_store(&item, Some(&body), &[], "acct-1", None);
+
+        assert!(message.content.forwarded.is_some());
+        assert!(message.content.html.is_none(), "{:?}", message.content.html);
+        assert!(message.content.text.is_none(), "{:?}", message.content.text);
+        assert_eq!(
+            forwarded_subject(body.parts_json.as_deref()).as_deref(),
+            Some("card-account-stage")
+        );
+    }
+
+    #[test]
+    fn a_message_without_a_forward_has_no_forwarded_subject() {
+        assert_eq!(forwarded_subject(Some("{\"split\":\"none\",\"quoted\":[]}")), None);
+        assert_eq!(forwarded_subject(None), None);
+        assert_eq!(forwarded_subject(Some("not json")), None);
     }
 
     #[test]

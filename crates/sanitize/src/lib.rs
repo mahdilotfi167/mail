@@ -40,7 +40,10 @@ pub use format::{
     is_arabic_presentation_form, is_unsafe_format_char, normalize_arabic_presentation_forms,
     strip_unsafe_format_chars,
 };
-pub use quote::{HeuristicSplit, QuotedHeaders, QuotedPart, SplitKind, split_quoted_html};
+pub use quote::{
+    ForwardedStrip, HeuristicSplit, QuotedHeaders, QuotedPart, SplitKind, split_quoted_html,
+    strip_leading_header,
+};
 
 use html::sanitize_body;
 
@@ -116,6 +119,9 @@ pub struct MailContentParts {
     pub quoted: Vec<SanitizedQuotedPart>,
     /// Where the unique part came from.
     pub split: SplitKind,
+    /// Headers of the forwarded message that opened the body, when it was one.
+    /// The block itself is not part of [`Self::unique_html`].
+    pub forwarded: Option<QuotedHeaders>,
 }
 
 /// Splits and sanitizes one message body.
@@ -127,7 +133,12 @@ pub struct MailContentParts {
 /// mis-split from hiding the only real content.
 pub fn sanitize_mail(raw_html: &str, server_unique: Option<&str>) -> MailContentParts {
     let full = sanitize_body(raw_html);
-    let heuristic = split_quoted_html(raw_html);
+    // A forward opens with the original message's header block. Take it out so
+    // it can be shown as UI, then split what remains as usual.
+    let strip = strip_leading_header(raw_html);
+    let working_html = strip.as_ref().map_or(raw_html, |strip| strip.html.as_str());
+    let forwarded = strip.as_ref().map(|strip| strip.headers.clone());
+    let heuristic = split_quoted_html(working_html);
     let server = server_unique
         .map(sanitize_body)
         .filter(|body| server_unique_is_usable(&body.text, &full.text));
@@ -152,12 +163,41 @@ pub fn sanitize_mail(raw_html: &str, server_unique: Option<&str>) -> MailContent
             heuristic.quoted,
             SplitKind::Heuristic,
         ),
-        (None, None) => (full.clone(), Vec::new(), SplitKind::None),
+        (None, None) => (
+            if strip.is_some() {
+                sanitize_body(working_html)
+            } else {
+                full.clone()
+            },
+            Vec::new(),
+            if strip.is_some() {
+                SplitKind::Heuristic
+            } else {
+                SplitKind::None
+            },
+        ),
     };
 
-    let quoted: Vec<SanitizedQuotedPart> = quoted_raw
+    // Header blocks that followed the forward's own with no text between are
+    // older messages of the chain. Keep them as header-only history.
+    let chain: Vec<SanitizedQuotedPart> = strip
+        .as_ref()
+        .map(|strip| {
+            strip
+                .more
+                .iter()
+                .map(|headers| SanitizedQuotedPart {
+                    html: String::new(),
+                    text: String::new(),
+                    headers: headers.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let quoted: Vec<SanitizedQuotedPart> = chain
         .into_iter()
-        .filter_map(|part| {
+        .chain(quoted_raw.into_iter().filter_map(|part| {
             let body = sanitize_body(&part.html);
             if body.text.trim().is_empty() {
                 return None;
@@ -167,7 +207,7 @@ pub fn sanitize_mail(raw_html: &str, server_unique: Option<&str>) -> MailContent
                 text: body.text,
                 headers: part.headers,
             })
-        })
+        }))
         .collect();
 
     // Never hide the only real content. If the unique part lost its letters
@@ -175,7 +215,12 @@ pub fn sanitize_mail(raw_html: &str, server_unique: Option<&str>) -> MailContent
     let unique_lacks_letters = !unique.text.chars().any(char::is_alphabetic);
     let unique_is_sliver = unique.text.len().saturating_mul(100) < full.text.len();
     let full_has_letters = full.text.chars().any(char::is_alphabetic);
-    if split != SplitKind::None && unique_lacks_letters && unique_is_sliver && full_has_letters {
+    if strip.is_none()
+        && split != SplitKind::None
+        && unique_lacks_letters
+        && unique_is_sliver
+        && full_has_letters
+    {
         return MailContentParts {
             full_html: full.html.clone(),
             full_text: full.text.clone(),
@@ -183,6 +228,7 @@ pub fn sanitize_mail(raw_html: &str, server_unique: Option<&str>) -> MailContent
             unique_text: full.text,
             quoted,
             split: SplitKind::None,
+            forwarded: None,
         };
     }
 
@@ -193,6 +239,7 @@ pub fn sanitize_mail(raw_html: &str, server_unique: Option<&str>) -> MailContent
         unique_text: unique.text,
         quoted,
         split,
+        forwarded,
     }
 }
 
@@ -694,10 +741,140 @@ mod tests {
     }
 
     #[test]
-    fn a_forward_with_leading_headers_is_not_hidden() {
+    fn a_forward_keeps_its_text_and_turns_the_header_into_data() {
         let html = "<html><body><div id=\"divRplyFwdMsg\"><p>From: A<br>Sent: S<br>To: B<br>Subject: X</p></div><p>The forwarded body text.</p></body></html>";
         let parts = sanitize_mail(html, None);
-        assert_eq!(parts.split, SplitKind::None);
         assert!(parts.unique_text.contains("The forwarded body text"));
+        assert!(!parts.unique_text.contains("From:"));
+        let forwarded = parts.forwarded.expect("forwarded headers");
+        assert_eq!(forwarded.from.as_deref(), Some("A"));
+        assert_eq!(forwarded.subject.as_deref(), Some("X"));
+    }
+
+    // Anonymised copy of a real "Fw:" with no comment of its own: blank
+    // paragraphs, a rule, then three nested header blocks.
+    const EMPTY_FORWARD: &str = r#"<html><body dir="ltr"><div id="divtagdefaultwrapper" dir="ltr"><p><br></p><br><br>
+<div style="font-size:12pt"><hr tabindex="-1" style="display:inline-block; width:98%">
+<div id="divRplyFwdMsg" dir="ltr"><font face="Calibri"><b>From:</b> Amin M<br>
+<b>Sent:</b> Wednesday, November 18, 2026 2:34 PM<br>
+<b>To:</b> Reza T; Devops<br>
+<b>Cc:</b> Hossein K; Mehdi L<br>
+<b>Subject:</b> Re: Release - Stage 3.12</font><div>&nbsp;</div></div>
+<div><div dir="ltr"><p>Done</p></div>
+<hr tabindex="-1">
+<div id="divRplyFwdMsg" dir="ltr"><font face="Calibri"><b>From:</b> Reza T<br>
+<b>Sent:</b> Wednesday, November 18, 2026 2:24 PM<br>
+<b>To:</b> Devops<br>
+<b>Cc:</b> Hossein K<br>
+<b>Subject:</b> Re: Release - Stage 3.12</font><div>&nbsp;</div></div>
+<div><p>up</p></div></div></div></div></body></html>"#;
+
+    #[test]
+    fn a_comment_less_forward_shows_content_not_its_header() {
+        let parts = sanitize_mail(EMPTY_FORWARD, Some("<html><body></body></html>"));
+        assert!(parts.unique_text.trim().starts_with("Done"), "{:?}", parts.unique_text);
+        assert!(!parts.unique_text.contains("From:"));
+        let forwarded = parts.forwarded.expect("forwarded headers");
+        assert_eq!(forwarded.from.as_deref(), Some("Amin M"));
+        assert_eq!(forwarded.to, vec!["Reza T", "Devops"]);
+        assert_eq!(forwarded.cc, vec!["Hossein K", "Mehdi L"]);
+        assert_eq!(forwarded.subject.as_deref(), Some("Re: Release - Stage 3.12"));
+        assert_eq!(parts.quoted.len(), 1);
+        assert_eq!(parts.quoted[0].headers.from.as_deref(), Some("Reza T"));
+        assert!(parts.quoted[0].text.contains("up"));
+    }
+
+    #[test]
+    fn leading_blank_paragraphs_are_removed() {
+        let parts = sanitize_mail(EMPTY_FORWARD, None);
+        assert!(parts.unique_html.trim_start().chars().take(80).collect::<String>().contains("Done"), "{}", parts.unique_html);
+    }
+
+    #[test]
+    fn a_forward_with_a_comment_keeps_the_comment_and_splits_below() {
+        let html = r#"<html><body><p>Please review.</p><hr>
+<div id="divRplyFwdMsg"><p><b>From:</b> Amin M<br><b>Sent:</b> Today<br><b>To:</b> Reza<br><b>Subject:</b> Plan</p></div>
+<p>Original message text.</p></body></html>"#;
+        let parts = sanitize_mail(html, None);
+        assert!(parts.unique_text.contains("Please review"));
+        assert!(!parts.unique_text.contains("Original message text"));
+        assert!(parts.forwarded.is_none());
+        assert_eq!(parts.quoted[0].headers.from.as_deref(), Some("Amin M"));
+    }
+
+    #[test]
+    fn persian_forward_headers_become_data() {
+        let html = r#"<html><body><div id="divRplyFwdMsg"><p><b>از:</b> سارا احمدی<br><b>ارسال شده:</b> یکشنبه<br><b>به:</b> مینا کریمی<br><b>موضوع:</b> گزارش</p></div><p>متن اصلی پیام.</p></body></html>"#;
+        let parts = sanitize_mail(html, None);
+        assert!(parts.unique_text.contains("متن اصلی پیام"));
+        assert!(!parts.unique_text.contains("از:"));
+        assert_eq!(parts.forwarded.unwrap().from.as_deref(), Some("سارا احمدی"));
+    }
+
+    #[test]
+    fn a_header_in_a_bare_font_after_a_rule_becomes_data() {
+        let html = r#"<html><body><strong><div><font>&nbsp;</font></div></strong><hr tabindex="-1">
+<font face="Calibri"><b>From:</b> Sara A<br><b>Sent:</b> Sunday<br><b>To:</b> Mina<br><b>Subject:</b> Plan<br><b>Attachments:</b> a.pdf<br></font><br>
+<div><p>The forwarded text here.</p></div></body></html>"#;
+        let parts = sanitize_mail(html, None);
+        assert!(parts.unique_text.contains("The forwarded text here"));
+        assert!(!parts.unique_text.contains("From:"));
+        assert_eq!(parts.forwarded.unwrap().from.as_deref(), Some("Sara A"));
+    }
+
+    #[test]
+    fn a_separator_line_inside_the_header_block_is_skipped() {
+        let html = r#"<html><body><p>&nbsp;</p><div><p>________________________________<br><b>From:</b> Sara A<br><b>Sent:</b> Sunday<br><b>To:</b> Mina<br><b>Subject:</b> Plan</p></div><div id="divtagdefaultwrapper"><p>Body after the rule.</p></div></body></html>"#;
+        let parts = sanitize_mail(html, None);
+        assert!(parts.unique_text.contains("Body after the rule"));
+        assert!(!parts.unique_text.contains("From:"));
+        assert!(!parts.unique_text.contains("____"));
+        assert_eq!(parts.forwarded.unwrap().subject.as_deref(), Some("Plan"));
+    }
+
+    #[test]
+    fn a_forward_that_is_only_a_picture_still_shows_its_header_as_data() {
+        let html = r#"<html><body><hr><div id="divRplyFwdMsg"><p><b>From:</b> Sara A<br><b>Sent:</b> Sunday<br><b>To:</b> Mina<br><b>Subject:</b> Plan</p></div><div><p><img src="cid:image001.png@01D"></p></div></body></html>"#;
+        let parts = sanitize_mail(html, None);
+        assert!(parts.forwarded.is_some());
+        assert!(!parts.unique_text.contains("From:"));
+    }
+
+    #[test]
+    fn a_header_only_message_becomes_data_with_an_empty_body() {
+        let html = "<html><body><div id=\"divRplyFwdMsg\"><p>From: A<br>Sent: S<br>To: B<br>Subject: X</p></div></body></html>";
+        let parts = sanitize_mail(html, None);
+        assert_eq!(parts.forwarded.unwrap().subject.as_deref(), Some("X"));
+        assert!(parts.unique_text.trim().is_empty());
+        assert!(!parts.unique_text.contains("From:"));
+    }
+
+    // Anonymised copies of two real messages that are forwards with nothing
+    // written in them.
+    const NESTED_EMPTY: &str = r#"<html><body dir="ltr"><hr>
+<div id="divRplyFwdMsg" dir="ltr"><font><b>From:</b> Mahmood S<br><b>Sent:</b> Tuesday, February 3, 2026 12:08 PM<br><b>To:</b> Mehdi L<br><b>Subject:</b> Fw: card-account-stage</font><div>&nbsp;</div></div>
+<div><div id="divtagdefaultwrapper" dir="ltr"><p><br></p><br><br><div><hr>
+<div id="divRplyFwdMsg" dir="ltr"><font><b>From:</b> Amin M<br><b>Sent:</b> Tuesday, February 3, 2026 11:12 AM<br><b>To:</b> Mahmood S<br><b>Subject:</b> card-account-stage</font><div>&nbsp;</div></div>
+<div><div id="divtagdefaultwrapper" dir="ltr"><p><br></p></div></div></div></div></div></body></html>"#;
+
+    #[test]
+    fn nested_header_blocks_with_no_text_become_data_and_history() {
+        let parts = sanitize_mail(NESTED_EMPTY, Some("<html><body></body></html>"));
+        assert!(parts.unique_text.trim().is_empty(), "{:?}", parts.unique_text);
+        assert!(!parts.unique_text.contains("From:"));
+        let first = parts.forwarded.expect("forwarded headers");
+        assert_eq!(first.from.as_deref(), Some("Mahmood S"));
+        assert_eq!(first.subject.as_deref(), Some("Fw: card-account-stage"));
+        assert_eq!(parts.quoted.len(), 1);
+        assert_eq!(parts.quoted[0].headers.from.as_deref(), Some("Amin M"));
+        assert_eq!(parts.quoted[0].headers.subject.as_deref(), Some("card-account-stage"));
+    }
+
+    #[test]
+    fn a_single_header_block_forward_with_no_text_becomes_data() {
+        let html = r#"<html><body><p><br></p><hr><div id="divRplyFwdMsg" dir="ltr"><font><b>From:</b> Amin M<br><b>Sent:</b> Tuesday<br><b>To:</b> Mahmood S<br><b>Subject:</b> card-account-stage</font><div>&nbsp;</div></div></body></html>"#;
+        let parts = sanitize_mail(html, Some("<html><body><div><p>x</p></div></body></html>"));
+        assert!(!parts.unique_text.contains("From:"), "{:?}", parts.unique_text);
+        assert_eq!(parts.forwarded.unwrap().from.as_deref(), Some("Amin M"));
     }
 }

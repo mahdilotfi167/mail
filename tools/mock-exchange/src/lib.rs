@@ -4,6 +4,7 @@
 //! and NTLM modes. The binary adds a small CLI. It never contacts a real
 //! Exchange server and its credentials are test values only.
 
+mod dump;
 pub mod model;
 pub mod ntlm;
 pub mod server;
