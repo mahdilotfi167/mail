@@ -212,9 +212,12 @@
     cursor: default;
   }
 
+  /* Keyboard focus on buttons, tabs, links and rows: a soft ring that fades
+     in. Text fields use the border + halo rules at the end of this file. */
   :focus-visible {
-    outline: 2px solid var(--focus-ring);
+    outline: 2px solid color-mix(in oklab, var(--focus-ring) 60%, transparent);
     outline-offset: 2px;
+    animation: focus-ring-in 140ms ease-out;
   }
 
   ::selection {
@@ -313,4 +316,87 @@
   :root[dir='rtl'] .row-selected-bar {
     box-shadow: inset -3px 0 0 var(--border-brand-primary);
   }
+}
+
+@keyframes focus-ring-in {
+  from {
+    outline-color: transparent;
+  }
+}
+
+/*
+ * Text fields: one border colour change plus a soft halo, animated. This block
+ * is unlayered on purpose so it wins over utility border colours. `data-bare`
+ * marks fields that sit inside a container which shows the state instead.
+ */
+input:not([type='checkbox'], [type='radio'], [type='file'], [type='range'], [type='hidden'], [data-bare]),
+textarea:not([data-bare]),
+select:not([data-bare]) {
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease,
+    background-color 150ms ease;
+}
+
+input:not([type='checkbox'], [type='radio'], [type='file'], [type='range'], [type='hidden'], [data-bare]):hover:not(:disabled, :focus),
+textarea:not([data-bare]):hover:not(:disabled, :focus),
+select:not([data-bare]):hover:not(:disabled, :focus) {
+  border-color: color-mix(in oklab, var(--border-default-primary) 65%, var(--content-default-primary));
+}
+
+input:not([type='checkbox'], [type='radio'], [type='file'], [type='range'], [type='hidden'], [data-bare]):focus,
+textarea:not([data-bare]):focus,
+select:not([data-bare]):focus {
+  outline: none;
+  animation: none;
+  border-color: var(--border-brand-primary);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+
+input[aria-invalid='true']:not([data-bare]),
+textarea[aria-invalid='true']:not([data-bare]),
+select[aria-invalid='true']:not([data-bare]) {
+  border-color: var(--content-negative-primary);
+}
+
+input[aria-invalid='true']:not([data-bare]):focus,
+textarea[aria-invalid='true']:not([data-bare]):focus,
+select[aria-invalid='true']:not([data-bare]):focus {
+  border-color: var(--content-negative-primary);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--content-negative-primary) 22%, transparent);
+}
+
+/* A bare field never draws its own ring; its container does. */
+input[data-bare],
+textarea[data-bare] {
+  outline: none;
+  animation: none;
+}
+
+/* A bordered box that wraps a bare field (AI panel, composer cards). */
+.field-shell {
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.field-shell:hover:not(:focus-within) {
+  border-color: color-mix(in oklab, var(--border-default-primary) 65%, var(--content-default-primary));
+}
+
+.field-shell:focus-within {
+  border-color: var(--border-brand-primary);
+  box-shadow: 0 0 0 3px var(--focus-halo);
+}
+
+/* A row with a bottom rule that holds a bare field (composer, palette). */
+.field-row {
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.field-row:focus-within {
+  border-bottom-color: var(--border-brand-primary);
+  box-shadow: inset 0 -1px 0 var(--border-brand-primary);
 }

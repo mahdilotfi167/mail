@@ -70,7 +70,7 @@ export function RecipientField({
   };
 
   return (
-    <div className="relative flex min-h-9 items-start gap-2 border-b border-border-default-secondary px-3 py-1.5">
+    <div className="field-row relative flex min-h-9 items-start gap-2 border-b border-border-default-secondary px-3 py-1.5">
       <label htmlFor={id} className="w-16 shrink-0 pt-1 text-sm text-content-default-secondary">{t(label)}</label>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
         {value.map((contact) => {
@@ -101,6 +101,7 @@ export function RecipientField({
         })}
         <input
           id={id}
+          data-bare="true"
           ref={inputRef}
           value={query}
           autoFocus={autoFocus}
@@ -131,7 +132,7 @@ export function RecipientField({
             }
           }}
           placeholder={value.length === 0 ? t('Type a name or address') : ''}
-          className="h-6 min-w-[120px] flex-1 bg-transparent text-sm outline-none placeholder:text-content-default-tertiary"
+          className="h-6 min-w-[120px] flex-1 bg-transparent text-sm placeholder:text-content-default-tertiary"
         />
       </div>
       {open && query.trim().length > 0 && suggestions.length > 0 ? (

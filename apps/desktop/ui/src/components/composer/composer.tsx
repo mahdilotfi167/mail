@@ -234,15 +234,16 @@ export function Composer({
           {!ccOpen ? <Button variant="ghost" size="sm" className="h-6 px-1 text-2xs" onClick={() => setCcOpen(true)}>{t('Add Cc')}</Button> : null}
           {!bccOpen ? <Button variant="ghost" size="sm" className="h-6 px-1 text-2xs" onClick={() => setBccOpen(true)}>{t('Add Bcc')}</Button> : null}
         </div>
-        <div className="flex items-center gap-2 border-b border-border-default-secondary px-3 py-1.5">
+        <div className="field-row flex items-center gap-2 border-b border-border-default-secondary px-3 py-1.5">
           <label htmlFor="composer-subject" className="w-16 shrink-0 text-sm text-content-default-secondary">{t('Subject')}</label>
           <Input
             id="composer-subject"
+            bare
             value={draft.subject}
             onChange={(event) => update({ subject: event.target.value })}
             dir="auto"
             placeholder={t('Add a subject')}
-            className="h-7 border-0 px-1 text-sm focus-visible:outline-none"
+            className="h-7 border-0 px-1 text-sm"
           />
         </div>
 
@@ -300,11 +301,12 @@ export function Composer({
 
         <div className="relative min-h-[180px] flex-1 px-4 py-3">
           <Textarea
+            bare
             value={draft.body}
             onChange={(event) => update({ body: event.target.value })}
             dir="auto"
             placeholder={t('Write your message…')}
-            className="min-h-[180px] resize-none border-0 bg-transparent px-0 py-0 font-content text-content leading-6 focus-visible:outline-none"
+            className="min-h-[180px] resize-none border-0 bg-transparent px-0 py-0 font-content text-content leading-6"
           />
           <div className="mt-2 border-t border-border-default-secondary pt-2 text-xs text-content-default-secondary">-- {t('Signature')}</div>
         </div>

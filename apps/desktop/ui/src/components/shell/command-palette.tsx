@@ -125,9 +125,10 @@ export function CommandPalette() {
   return (
     <Dialog open={commandOpen} onOpenChange={setCommandOpen}>
       <DialogContent width={640} className="p-0" style={{ top: '20%', transform: 'translate(-50%, 0)' }} aria-label={t('Command palette')}>
-        <div className="flex items-center gap-2 border-b border-border-default-secondary px-3">
+        <div className="field-row flex items-center gap-2 border-b border-border-default-secondary px-3">
           <Command className="size-4 text-content-default-secondary" />
           <Input
+            bare
             ref={inputRef}
             value={query}
             onChange={(event) => { setQuery(event.target.value); setActive(0); }}
@@ -137,7 +138,7 @@ export function CommandPalette() {
               else if (event.key === 'Enter') { event.preventDefault(); activeItem?.run(); }
             }}
             placeholder={t('Search commands, folders, people and mail')}
-            className="h-12 border-0 bg-transparent px-0 text-base focus-visible:outline-none"
+            className="h-12 border-0 bg-transparent px-0 text-base"
           />
           <Kbd>Esc</Kbd>
         </div>

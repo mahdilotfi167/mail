@@ -16,6 +16,9 @@ fn build(variant: &str, n: usize) -> String {
         "bq" => { let mut s = String::from("<html><body><p>reply</p>"); for _ in 0..n { s.push_str("<blockquote>q</blockquote>"); } s.push_str("</body></html>"); s }
         // many sibling header-looking divs
         "many" => { let mut s = String::from("<html><body><p>reply</p>"); for _ in 0..n { s.push_str("<div>From: a<br>Sent: b<br>To: c<br>x</div>"); } s.push_str("</body></html>"); s }
+        // reply text, then deep inline nesting around a text quote marker (recursion in split_node, no slow block path)
+        "deepb" => format!("<html><body><p>my reply</p>{}<p>-----Original Message-----</p><p>From: a<br>Sent: b<br>To: c<br>Subject: d</p><p>old</p>{}</body></html>", "<b>".repeat(n), "</b>".repeat(n)),
+        "deepb_lead" => format!("<html><body>{}<hr><div id=\"divRplyFwdMsg\"><p>From: a<br>Sent: b<br>To: c<br>Subject: d</p></div>{}<p>text</p></body></html>", "<span>".repeat(n), "</span>".repeat(n)),
         _ => unreachable!(),
     }
 }

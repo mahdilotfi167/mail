@@ -232,8 +232,9 @@ export function AgentPanel({ width, overlay = false, onClose, full = false }: { 
                 </span>
               ) : null}
             </div>
-            <div className="relative rounded-xl border border-border-default-primary bg-surface-default-primary p-1.5 focus-within:border-border-brand-primary">
+            <div className="relative rounded-xl border border-border-default-primary bg-surface-default-primary p-1.5 field-shell">
               <Textarea
+                bare
                 value={text}
                 onChange={(event) => setText(event.target.value)}
                 onKeyDown={(event) => {
@@ -244,7 +245,7 @@ export function AgentPanel({ width, overlay = false, onClose, full = false }: { 
                 }}
                 rows={Math.min(8, Math.max(1, text.split('\n').length))}
                 placeholder={t('Ask about your mail…')}
-                className="max-h-40 min-h-8 resize-none border-0 bg-transparent px-1 py-1 text-sm focus-visible:outline-none"
+                className="max-h-40 min-h-8 resize-none border-0 bg-transparent px-1 py-1 text-sm"
               />
               <div className="flex items-center justify-end gap-1">
                 {sending ? (

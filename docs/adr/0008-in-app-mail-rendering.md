@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-09
 - **Deciders:** Project owner
-- **Related:** [ADR 0002](0002-shell.md) (amends its mail-viewer rule), [ADR 0003](0003-rust-core.md), [DESIGN.md](../../DESIGN.md) §7.4.3, [reader plan](../spec/reader-detail-view-plan.md) §2
+- **Related:** [ADR 0002](0002-shell.md) (amends its mail-viewer rule), [ADR 0003](0003-rust-core.md), [DESIGN.md](../../DESIGN.md) §7.4.3, [reader plan](../spec/reader-detail-view-plan.done.md) §2
 
 ## Context
 
