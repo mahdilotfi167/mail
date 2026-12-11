@@ -4,9 +4,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { SettingsProvider } from '@/app/settings-context';
 import { I18nProvider } from '@/i18n/i18n';
 import { AppProvider } from '@/app/app-context';
+import { ActionProvider } from '@/app/actions';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { AppShell } from '@/components/shell/app-shell';
-import { GlobalShortcuts } from '@/components/shell/global-shortcuts';
+import { AppErrorBoundary } from '@/components/states/error-boundary';
+import { KeyboardController } from '@/components/shell/keyboard-controller';
+import { GlobalActions } from '@/components/shell/global-actions';
 import { installNativeMenuGuard } from '@/lib/native-menu';
 import '@/styles/index.css';
 
@@ -33,12 +36,17 @@ createRoot(document.getElementById('root')!).render(
     <QueryClientProvider client={queryClient}>
       <SettingsProvider>
         <I18nProvider>
-          <TooltipProvider delayDuration={220}>
-            <AppProvider>
-              <GlobalShortcuts />
-              <AppShell />
-            </AppProvider>
-          </TooltipProvider>
+          <AppErrorBoundary>
+            <TooltipProvider delayDuration={220}>
+              <ActionProvider>
+                <AppProvider>
+                  <GlobalActions />
+                  <KeyboardController />
+                  <AppShell />
+                </AppProvider>
+              </ActionProvider>
+            </TooltipProvider>
+          </AppErrorBoundary>
         </I18nProvider>
       </SettingsProvider>
     </QueryClientProvider>

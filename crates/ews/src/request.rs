@@ -724,6 +724,33 @@ fn append_categories(xml: &mut String, categories: &[String]) {
     xml.push_str("</t:Categories>");
 }
 
+pub fn subscribe_streaming(folder: FolderRef<'_>, event_types: &[&str]) -> String {
+    let mut xml = String::from("<m:StreamingSubscriptionRequest><t:FolderIds>");
+    xml.push_str(&folder_ref(folder));
+    xml.push_str("</t:FolderIds><t:EventTypes>");
+    for event_type in event_types {
+        let _ = write!(xml, "<t:EventType>{}</t:EventType>", xml_escape(event_type));
+    }
+    xml.push_str("</t:EventTypes></m:StreamingSubscriptionRequest>");
+    xml
+}
+
+pub fn unsubscribe(subscription_id: &str) -> String {
+    format!(
+        "<m:SubscriptionIds><t:SubscriptionId>{}</t:SubscriptionId></m:SubscriptionIds>",
+        xml_escape(subscription_id)
+    )
+}
+
+pub fn get_streaming_events(subscription_id: &str, connection_timeout_minutes: u8) -> String {
+    let minutes = connection_timeout_minutes.clamp(1, 30);
+    format!(
+        "<m:SubscriptionIds><t:SubscriptionId>{}</t:SubscriptionId></m:SubscriptionIds>\
+         <m:ConnectionTimeout>{minutes}</m:ConnectionTimeout>",
+        xml_escape(subscription_id)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

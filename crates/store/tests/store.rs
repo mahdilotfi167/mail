@@ -455,12 +455,13 @@ fn sync_batch_updates_rows_and_cursor_atomically() {
                 folder: folder("inbox", "Inbox", 1),
             },
             SyncChange::ItemUpserted {
-                item: item("i1", "inbox", "first", 1),
+                item: Box::new(item("i1", "inbox", "first", 1)),
             },
             SyncChange::ItemUpserted {
-                item: item("i2", "inbox", "second", 2),
+                item: Box::new(item("i2", "inbox", "second", 2)),
             },
         ],
+        report_new_unread: false,
     };
     let outcome = store.apply_sync_batch(&initial).expect("initial batch");
     assert_eq!(outcome.upserted_items, 2);
@@ -478,6 +479,7 @@ fn sync_batch_updates_rows_and_cursor_atomically() {
         changes: vec![SyncChange::ItemDeleted {
             item_id: "i1".to_string(),
         }],
+        report_new_unread: true,
     };
     let error = store.apply_sync_batch(&stale).unwrap_err();
     assert!(matches!(error, StoreError::SyncCursorConflict { .. }));
@@ -495,6 +497,7 @@ fn sync_batch_updates_rows_and_cursor_atomically() {
         changes: vec![SyncChange::ItemDeleted {
             item_id: "i1".to_string(),
         }],
+        report_new_unread: true,
     };
     let error = store.apply_sync_batch(&invalid).unwrap_err();
     assert!(matches!(error, StoreError::InvalidSyncBatch(_)));
@@ -507,11 +510,14 @@ fn sync_batch_updates_rows_and_cursor_atomically() {
         expected_state: Some("state-1".to_string()),
         next_state: "state-2".to_string(),
         changes: vec![
-            SyncChange::ItemUpserted { item: updated },
+            SyncChange::ItemUpserted {
+                item: Box::new(updated),
+            },
             SyncChange::ItemDeleted {
                 item_id: "i2".to_string(),
             },
         ],
+        report_new_unread: true,
     };
     let outcome = store.apply_sync_batch(&next).expect("next batch");
     assert_eq!(outcome.upserted_items, 1);
@@ -528,6 +534,162 @@ fn sync_batch_updates_rows_and_cursor_atomically() {
 
     assert!(store.clear_sync_cursor(&scope).unwrap());
     assert!(store.get_sync_cursor(&scope).unwrap().is_none());
+}
+
+#[test]
+fn sync_batch_reports_only_genuinely_new_unread_mail() {
+    let (_directory, store) = temp_store();
+    let scope = SyncScope::folder("inbox");
+
+    let mut initial_unread = item("i1", "inbox", "already there", 1);
+    initial_unread.preview = Some("old preview".to_string());
+    let initial = SyncBatch {
+        scope: scope.clone(),
+        expected_state: None,
+        next_state: "state-1".to_string(),
+        changes: vec![SyncChange::ItemUpserted {
+            item: Box::new(initial_unread),
+        }],
+        report_new_unread: true,
+    };
+    let outcome = store.apply_sync_batch(&initial).expect("initial batch");
+    assert!(
+        outcome.new_unread.is_empty(),
+        "the first sync of a scope must never look like new mail"
+    );
+
+    let mut fresh = item("i2", "inbox", "just arrived", 2);
+    fresh.preview = Some("<b>plain text</b>".to_string());
+    let mut read = item("i3", "inbox", "read already", 3);
+    read.is_read = true;
+    let mut draft = item("i4", "inbox", "draft", 4);
+    draft.is_draft = true;
+    let mut existing = item("i1", "inbox", "already there, edited", 1);
+    existing.is_read = false;
+    let next = SyncBatch {
+        scope: scope.clone(),
+        expected_state: Some("state-1".to_string()),
+        next_state: "state-2".to_string(),
+        changes: vec![
+            SyncChange::ItemUpserted {
+                item: Box::new(fresh),
+            },
+            SyncChange::ItemUpserted {
+                item: Box::new(read),
+            },
+            SyncChange::ItemUpserted {
+                item: Box::new(draft),
+            },
+            SyncChange::ItemUpserted {
+                item: Box::new(existing),
+            },
+        ],
+        report_new_unread: true,
+    };
+    let outcome = store.apply_sync_batch(&next).expect("next batch");
+    assert_eq!(outcome.new_unread.len(), 1);
+    let mail = &outcome.new_unread[0];
+    assert_eq!(mail.item_id, "i2");
+    assert_eq!(mail.folder_id, "inbox");
+    assert_eq!(mail.sender_address, "sender@example.test");
+    assert_eq!(mail.subject, "just arrived");
+    assert_eq!(mail.preview, "<b>plain text</b>");
+    assert_eq!(mail.received_at_ms, 2);
+
+    // A caller that did not ask for reporting gets no refs even for new mail.
+    let mut quiet = item("i5", "inbox", "quiet", 5);
+    quiet.preview = Some("x".repeat(500));
+    let quiet_batch = SyncBatch {
+        scope,
+        expected_state: Some("state-2".to_string()),
+        next_state: "state-3".to_string(),
+        changes: vec![SyncChange::ItemUpserted {
+            item: Box::new(quiet),
+        }],
+        report_new_unread: false,
+    };
+    let outcome = store.apply_sync_batch(&quiet_batch).expect("quiet batch");
+    assert!(outcome.new_unread.is_empty());
+
+    // The report path caps the preview so a hostile header cannot grow a
+    // broadcast payload.
+    let mut long = item("i6", "inbox", "long", 6);
+    long.preview = Some("y".repeat(500));
+    let capped = SyncBatch {
+        scope: SyncScope::folder("inbox"),
+        expected_state: Some("state-3".to_string()),
+        next_state: "state-4".to_string(),
+        changes: vec![SyncChange::ItemUpserted {
+            item: Box::new(long),
+        }],
+        report_new_unread: true,
+    };
+    let outcome = store.apply_sync_batch(&capped).expect("capped batch");
+    assert_eq!(outcome.new_unread.len(), 1);
+    assert_eq!(outcome.new_unread[0].preview.chars().count(), 200);
+}
+
+#[test]
+fn detail_write_is_rejected_after_a_newer_sync() {
+    let (_directory, store) = temp_store();
+    let mut current = item("i1", "inbox", "subject", 10);
+    current.change_key = Some("k1".to_string());
+    store.upsert_item(&current).expect("seed item");
+
+    let fetched = current.clone();
+    let body = MessageBody {
+        item_id: "i1".to_string(),
+        text: Some("fetched body".to_string()),
+        version: 4,
+        fetched_at: 1,
+        ..MessageBody::default()
+    };
+    assert!(
+        store
+            .put_details_if_current(Some("k1"), &fetched, &body, &[])
+            .expect("current detail write")
+    );
+    assert_eq!(
+        store.get_body("i1").unwrap().unwrap().text.as_deref(),
+        Some("fetched body")
+    );
+
+    // A delta sync changed the read flag and revision while the body was being
+    // sanitized. The stale write must not overwrite the newer row or body.
+    let mut newer = current.clone();
+    newer.is_read = true;
+    newer.change_key = Some("k2".to_string());
+    store.upsert_item(&newer).expect("newer sync row");
+
+    let mut stale = fetched;
+    stale.is_read = false;
+    stale.change_key = Some("k1".to_string());
+    let stale_body = MessageBody {
+        text: Some("stale body".to_string()),
+        ..body.clone()
+    };
+    assert!(
+        !store
+            .put_details_if_current(Some("k1"), &stale, &stale_body, &[])
+            .expect("stale detail write")
+    );
+    assert_eq!(
+        store.get_body("i1").unwrap().unwrap().text.as_deref(),
+        Some("fetched body"),
+        "the stale body must not replace the committed one"
+    );
+    let row = store.get_item("i1").unwrap().unwrap();
+    assert!(row.is_read, "the newer sync read flag must survive");
+    assert_eq!(row.change_key.as_deref(), Some("k2"));
+
+    // A deleted item is not resurrected by a late detail fetch.
+    store.delete_item("i1").expect("delete item");
+    assert!(
+        !store
+            .put_details_if_current(Some("k2"), &newer, &body, &[])
+            .expect("deleted detail write")
+    );
+    assert!(store.get_item("i1").unwrap().is_none());
 }
 
 #[test]
@@ -832,6 +994,7 @@ fn v2_migration_is_recorded_and_keeps_synced_items() {
                 expected_state: None,
                 next_state: "state-1".to_owned(),
                 changes: Vec::new(),
+                report_new_unread: false,
             })
             .expect("cursor");
     }

@@ -779,3 +779,33 @@ pub struct RoomList {
     pub name: Option<String>,
     pub address: Option<String>,
 }
+
+/// One event from a streaming subscription. Events wake the scheduler; they
+/// never carry message bodies into the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    NewMail {
+        item_id: String,
+        folder_id: Option<String>,
+    },
+    Created {
+        item_id: String,
+        folder_id: Option<String>,
+    },
+    Modified {
+        item_id: String,
+        folder_id: Option<String>,
+    },
+    Deleted {
+        item_id: String,
+        folder_id: Option<String>,
+    },
+    Moved {
+        item_id: String,
+        old_folder_id: Option<String>,
+        new_folder_id: Option<String>,
+    },
+    Status,
+    /// The server closed the long-poll; reopen with the same subscription.
+    Closed,
+}

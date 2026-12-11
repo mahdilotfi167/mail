@@ -1,8 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
-  Cloud,
-  HardDrive,
   KeyRound,
   Laptop,
   ListChecks,
@@ -17,21 +15,24 @@ import { useSettings } from '@/app/settings-context';
 import { useI18n } from '@/i18n/i18n';
 import { navigate, useRoute } from '@/router';
 import { useActivity, useBootstrap } from '@/data/hooks';
-import { shortcuts } from '@/lib/shortcuts';
+import { sendTestNotification } from '@/api/native';
+import { mailCommand } from '@/api/client';
+import { shortcutKeysForScheme, shortcuts } from '@/lib/shortcuts';
 import { cn } from '@/lib/utils';
 import { Avatar } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Input, Textarea } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { ShortcutKeys } from '@/components/ui/kbd';
+import { ProvidersSection } from '@/components/settings/providers/providers-section';
 import type { Settings } from '@/api/types';
 
 const sections = [
   { id: 'accounts', label: 'Accounts' },
   { id: 'appearance', label: 'Appearance' },
   { id: 'mail', label: 'Mail' },
+  { id: 'sync', label: 'Sync' },
   { id: 'notifications', label: 'Notifications' },
   { id: 'ai', label: 'AI' },
   { id: 'agent', label: 'Agent' },
@@ -44,13 +45,26 @@ const sections = [
 ];
 
 export function SettingsView() {
-  const { t, number } = useI18n();
+  const { t, number, time } = useI18n();
   const route = useRoute();
   const { settings, setSettings } = useSettings();
-  const { accounts, toast } = useApp();
+  const { accounts, toast, sync } = useApp();
   const bootstrap = useBootstrap();
   const [savedPulse, setSavedPulse] = useState(false);
+  const [keyboardQuery, setKeyboardQuery] = useState('');
   const active = route.name === 'settings' ? route.section ?? 'appearance' : 'appearance';
+  const scheme = settings.shortcutScheme ?? 'standard';
+  const keyboardShortcuts = useMemo(() => {
+    const needle = keyboardQuery.trim().toLowerCase();
+    if (!needle) return shortcuts;
+    return shortcuts.filter((shortcut) =>
+      `${t(shortcut.labelKey)} ${shortcutKeysForScheme(shortcut, scheme).join(' ')}`.toLowerCase().includes(needle),
+    );
+  }, [keyboardQuery, scheme, t]);
+  const keyboardGroups = useMemo(
+    () => [...new Set(keyboardShortcuts.map((shortcut) => shortcut.group))],
+    [keyboardShortcuts],
+  );
 
   useEffect(() => {
     if (!savedPulse) return;
@@ -171,49 +185,61 @@ export function SettingsView() {
             </div>
           ) : null}
 
+          {active === 'sync' ? (
+            <div className="space-y-5">
+              <Field label={t('Status')}>
+                <div className="text-sm text-content-default-secondary">
+                  {sync.message}
+                  {sync.stream?.state === 'connected'
+                    ? ` · ${t('Live (streaming)')}`
+                    : sync.stream?.state === 'connecting'
+                      ? ` · ${t('Connecting…')}`
+                      : sync.stream?.state === 'unavailable'
+                        ? ` · ${t('Checking every 30 s')}`
+                        : ''}
+                </div>
+              </Field>
+              <Field label={t('Last synced')}>
+                <div className="text-sm text-content-default-secondary">{sync.lastSyncedAt ? time(sync.lastSyncedAt) : '—'}</div>
+              </Field>
+              <div className="flex flex-wrap gap-2">
+                <Button variant="secondary" size="sm" onClick={() => void mailCommand('sync_action', { action: 'now' })}>{t('Sync now')}</Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void mailCommand('sync_action', { action: sync.status === 'paused' ? 'resume' : 'pause' })}
+                >
+                  {t(sync.status === 'paused' ? 'Resume sync' : 'Pause sync')}
+                </Button>
+              </div>
+              {sync.stream?.state === 'unavailable' && sync.stream.reason ? (
+                <Field label={t('Diagnostics')}>
+                  <div className="text-sm text-content-default-secondary">{sync.stream.reason}</div>
+                </Field>
+              ) : null}
+            </div>
+          ) : null}
+
           {active === 'notifications' ? (
             <div className="space-y-5">
               <Toggle label={t('Notifications')} checked={settings.notifications} onChange={(value) => update({ notifications: value })} />
               <Toggle label={t('Preview')} checked={settings.notificationPreview} onChange={(value) => update({ notificationPreview: value })} />
               <Toggle label={t('Sounds')} checked={false} onChange={() => undefined} />
               <Toggle label={t('Do not disturb')} checked={false} onChange={() => undefined} />
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void sendTestNotification().then(
+                  () => toast(t('Notification sent')),
+                  () => toast(t('Notifications are unavailable')),
+                )}
+              >
+                {t('Send a test notification')}
+              </Button>
             </div>
           ) : null}
 
-          {active === 'ai' ? (
-            <div className="space-y-5">
-              <div className="grid gap-2">
-                {([
-                  { id: 'local', title: 'Local only', icon: HardDrive, description: 'Uses a model on this computer, such as Ollama or LM Studio. Nothing leaves your machine.' },
-                  { id: 'cloud-redacted', title: 'Cloud, with redaction', icon: Cloud, description: 'Sends mail to the provider you choose, with addresses and numbers masked.' },
-                  { id: 'cloud', title: 'Cloud', icon: Cloud, description: 'Sends the mail the assistant reads to the provider you choose.' },
-                ] as const).map((mode) => (
-                  <button key={mode.id} type="button" onClick={() => update({ aiMode: mode.id })} className={cn('flex items-start gap-3 rounded-xl border p-3 text-start', settings.aiMode === mode.id ? 'border-border-brand-primary bg-surface-brand-secondary' : 'border-border-default-secondary hover:bg-surface-hover')}>
-                    <mode.icon className="mt-0.5 size-5 text-content-brand-primary" />
-                    <span className="min-w-0 flex-1"><span className="block text-sm font-medium">{t(mode.title)}</span><span className="block text-xs text-content-default-secondary">{t(mode.description)}</span></span>
-                    {settings.aiMode === mode.id ? <Checkbox checked aria-hidden="true" /> : null}
-                  </button>
-                ))}
-              </div>
-              <Field label={t('Providers')}>
-                <div className="space-y-1">
-                  {settings.providers.map((provider) => (
-                    <div key={provider.id} className="flex items-center gap-2 rounded-lg border border-border-default-secondary px-2.5 py-2">
-                      {provider.kind === 'local' ? <HardDrive className="size-4" /> : <Cloud className="size-4" />}
-                      <span className="text-sm">{provider.name}</span>
-                      <span className="text-xs text-content-default-secondary">{provider.model}</span>
-                      <Badge tone={provider.configured ? 'positive' : 'neutral'} className="ms-auto">{t(provider.configured ? 'Connected' : 'Not configured')}</Badge>
-                      <Button variant="ghost" size="sm">{t('Test connection')}</Button>
-                    </div>
-                  ))}
-                </div>
-              </Field>
-              <Field label={t('Default model')}>
-                <Select value={settings.defaultModel ?? ''} onChange={(value) => update({ defaultModel: value })} options={settings.providers.map((provider) => ({ value: provider.model ?? provider.id, label: provider.model ?? provider.name }))} />
-              </Field>
-              <Field label={t('Monthly budget')}><Input type="number" defaultValue={20} className="w-24" /></Field>
-            </div>
-          ) : null}
+          {active === 'ai' ? <ProvidersSection /> : null}
 
           {active === 'agent' ? (
             <div className="space-y-5">
@@ -250,12 +276,40 @@ export function SettingsView() {
 
           {active === 'keyboard' ? (
             <div className="space-y-4">
-              <Field label={t('Shortcut scheme')}><Select value="standard" onChange={() => undefined} options={[{ value: 'standard', label: 'Standard' }, { value: 'outlook', label: 'Outlook-like' }]} /></Field>
-              <Toggle label={t('Single-key shortcuts')} checked onChange={() => undefined} />
-              <div className="divide-y divide-border-default-secondary rounded-xl border border-border-default-secondary">
-                {shortcuts.slice(0, 12).map((shortcut) => (
-                  <div key={shortcut.id} className="flex h-9 items-center gap-2 px-3 text-sm"><span className="flex-1">{t(shortcut.labelKey)}</span><ShortcutKeys keys={shortcut.keys} /></div>
+              <Field label={t('Shortcut scheme')}>
+                <Select
+                  value={scheme}
+                  onChange={(value) => update({ shortcutScheme: value as Settings['shortcutScheme'], ...(value === 'outlook' ? { singleKeyShortcuts: false } : {}) })}
+                  options={[{ value: 'standard', label: 'Standard' }, { value: 'outlook', label: 'Outlook-like' }]}
+                />
+              </Field>
+              <Toggle
+                label={t('Single-key shortcuts')}
+                description={t('Letters and numbers run actions without a modifier.')}
+                checked={settings.singleKeyShortcuts !== false && scheme !== 'outlook'}
+                onChange={(value) => update({ singleKeyShortcuts: value })}
+              />
+              <Input
+                value={keyboardQuery}
+                onChange={(event) => setKeyboardQuery(event.target.value)}
+                placeholder={t('Search shortcuts')}
+                aria-label={t('Search shortcuts')}
+              />
+              <div className="space-y-4">
+                {keyboardGroups.map((group) => (
+                  <section key={group}>
+                    <div className="mb-1 text-2xs font-medium uppercase tracking-wide text-content-default-secondary">{t(group)}</div>
+                    <div className="divide-y divide-border-default-secondary rounded-xl border border-border-default-secondary">
+                      {keyboardShortcuts.filter((shortcut) => shortcut.group === group).map((shortcut) => (
+                        <div key={shortcut.id} className="flex min-h-9 items-center gap-2 px-3 py-1.5 text-sm">
+                          <span className="flex-1">{t(shortcut.labelKey)}</span>
+                          <ShortcutKeys keys={shortcutKeysForScheme(shortcut, scheme)} />
+                        </div>
+                      ))}
+                    </div>
+                  </section>
                 ))}
+                {keyboardGroups.length === 0 ? <div className="text-sm text-content-default-secondary">{t('No results.')}</div> : null}
               </div>
             </div>
           ) : null}
@@ -263,7 +317,7 @@ export function SettingsView() {
           {active === 'advanced' ? (
             <div className="space-y-4">
               <Field label={t('Logs')}><Button variant="secondary" size="sm">{t('Open folder')}</Button></Field>
-              <Field label={t('Diagnostics')}><div className="text-sm text-content-default-secondary">Exchange 15.2 · sync idle · 2 accounts</div></Field>
+              <Field label={t('Diagnostics')}><div className="text-sm text-content-default-secondary">{sync.status} · {number(accounts.length)} · {sync.lastSyncedAt ? time(sync.lastSyncedAt) : '—'}</div></Field>
               <Field label={t('Enterprise policies')}><div className="text-sm text-content-default-secondary">{t('None')}</div></Field>
               <Button variant="destructive" onClick={() => toast(t('Reset app'))}>{t('Reset app')}</Button>
             </div>
@@ -294,7 +348,7 @@ function PrivacyActivity() {
     <div className="space-y-4">
       <section className="rounded-xl border border-border-default-secondary p-3">
         <div className="flex items-center gap-2"><ShieldCheck className="size-4 text-content-positive-primary" /><h2 className="text-sm font-medium">{t('Data shared with providers')}</h2></div>
-        <p className="mt-1 text-sm text-content-default-secondary">{t('Local mode sends nothing off this device.')}</p>
+        <p className="mt-1 text-sm text-content-default-secondary">{t('Mail and chat text go to the selected AI provider. Secrets are hidden by a best-effort filter when that switch is on.')}</p>
         <div className="mt-2 flex items-center gap-2 text-sm">{t('Local data size')}: {number(438)} MB <span className="text-content-default-secondary">· {t('Cache window')}: 90 days</span></div>
         <div className="mt-2 flex gap-1"><Button variant="secondary" size="sm">{t('Remove all local data')}</Button><Button variant="ghost" size="sm">{t('Crash reports')}</Button></div>
       </section>

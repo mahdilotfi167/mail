@@ -32,6 +32,7 @@ mod dom;
 mod format;
 mod html;
 mod quote;
+pub mod secrets;
 mod text;
 
 use std::borrow::Cow;
@@ -44,8 +45,28 @@ pub use quote::{
     ForwardedStrip, HeuristicSplit, QuotedHeaders, QuotedPart, SplitKind, split_quoted_html,
     strip_leading_header,
 };
+pub use secrets::{RedactedText, RedactionCounts, SecretCategory, SecretRedactor, redact_secrets};
 
 use html::sanitize_body;
+use text::html_to_plain_text_linear;
+
+/// Deepest element nesting a mail body may have before it is flattened.
+///
+/// The real maximum in the reference mailbox is 43. The splitter and the
+/// sanitizer both recurse once per level, so anything deeper is rejected before
+/// they see it. Keep this in sync with the webview's own guard.
+pub const MAX_HTML_DEPTH: usize = 128;
+
+/// Most elements a mail body may have before it is flattened.
+///
+/// The real maximum in the reference mailbox is 2,209.
+pub const MAX_HTML_ELEMENTS: usize = 10_000;
+
+/// Largest raw HTML body the splitter will inspect, in bytes.
+///
+/// The real maximum in the reference mailbox is 257 KB. Larger input is
+/// flattened without parsing, so the splitter never sees an unbounded tree.
+pub const MAX_HTML_BYTES: usize = 512 * 1024;
 
 /// A sanitized mail body in both display and model-friendly forms.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -122,6 +143,9 @@ pub struct MailContentParts {
     /// Headers of the forwarded message that opened the body, when it was one.
     /// The block itself is not part of [`Self::unique_html`].
     pub forwarded: Option<QuotedHeaders>,
+    /// True when the body exceeded a safety limit and was flattened to plain
+    /// paragraphs. Its formatting is gone, but its text is kept in full.
+    pub simplified: bool,
 }
 
 /// Splits and sanitizes one message body.
@@ -132,6 +156,12 @@ pub struct MailContentParts {
 /// full body; otherwise the heuristic split or the full body wins. That keeps a
 /// mis-split from hiding the only real content.
 pub fn sanitize_mail(raw_html: &str, server_unique: Option<&str>) -> MailContentParts {
+    // Hostile nesting is flattened before the splitter runs. The splitter is
+    // recursive on depth, so it must never see a body beyond the limits.
+    if dom::is_over_limit(raw_html) {
+        return simplified_parts(raw_html);
+    }
+
     let full = sanitize_body(raw_html);
     // A forward opens with the original message's header block. Take it out so
     // it can be shown as UI, then split what remains as usual.
@@ -140,6 +170,7 @@ pub fn sanitize_mail(raw_html: &str, server_unique: Option<&str>) -> MailContent
     let forwarded = strip.as_ref().map(|strip| strip.headers.clone());
     let heuristic = split_quoted_html(working_html);
     let server = server_unique
+        .filter(|unique| !dom::is_over_limit(unique))
         .map(sanitize_body)
         .filter(|body| server_unique_is_usable(&body.text, &full.text));
 
@@ -229,6 +260,7 @@ pub fn sanitize_mail(raw_html: &str, server_unique: Option<&str>) -> MailContent
             quoted,
             split: SplitKind::None,
             forwarded: None,
+            simplified: false,
         };
     }
 
@@ -240,6 +272,27 @@ pub fn sanitize_mail(raw_html: &str, server_unique: Option<&str>) -> MailContent
         quoted,
         split,
         forwarded,
+        simplified: false,
+    }
+}
+
+/// Flattens an over-limit body to plain paragraphs.
+///
+/// The text walker is iterative, so it is safe on any shape. The split, the
+/// forwarded-header strip and quote detection are skipped on purpose: they are
+/// the recursive and super-linear parts, and this path must stay cheap.
+fn simplified_parts(raw_html: &str) -> MailContentParts {
+    let text = html_to_plain_text_linear(raw_html);
+    let html = text_to_paragraphs(&text);
+    MailContentParts {
+        full_html: html.clone(),
+        full_text: text.clone(),
+        unique_html: html,
+        unique_text: text,
+        quoted: Vec::new(),
+        split: SplitKind::None,
+        forwarded: None,
+        simplified: true,
     }
 }
 
@@ -272,12 +325,18 @@ fn remainder_after(server_text: &str, full_text: &str) -> Option<String> {
             let rest = lines[index..].join("\n");
             return (!rest.trim().is_empty()).then_some(rest);
         }
-        seen += line.split_whitespace().collect::<Vec<_>>().join(" ").chars().count() + 1;
+        seen += line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .count()
+            + 1;
     }
     None
 }
 
-fn text_to_paragraphs(text: &str) -> String {
+pub(crate) fn text_to_paragraphs(text: &str) -> String {
     text.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| {
@@ -772,13 +831,20 @@ mod tests {
     #[test]
     fn a_comment_less_forward_shows_content_not_its_header() {
         let parts = sanitize_mail(EMPTY_FORWARD, Some("<html><body></body></html>"));
-        assert!(parts.unique_text.trim().starts_with("Done"), "{:?}", parts.unique_text);
+        assert!(
+            parts.unique_text.trim().starts_with("Done"),
+            "{:?}",
+            parts.unique_text
+        );
         assert!(!parts.unique_text.contains("From:"));
         let forwarded = parts.forwarded.expect("forwarded headers");
         assert_eq!(forwarded.from.as_deref(), Some("Amin M"));
         assert_eq!(forwarded.to, vec!["Reza T", "Devops"]);
         assert_eq!(forwarded.cc, vec!["Hossein K", "Mehdi L"]);
-        assert_eq!(forwarded.subject.as_deref(), Some("Re: Release - Stage 3.12"));
+        assert_eq!(
+            forwarded.subject.as_deref(),
+            Some("Re: Release - Stage 3.12")
+        );
         assert_eq!(parts.quoted.len(), 1);
         assert_eq!(parts.quoted[0].headers.from.as_deref(), Some("Reza T"));
         assert!(parts.quoted[0].text.contains("up"));
@@ -787,7 +853,17 @@ mod tests {
     #[test]
     fn leading_blank_paragraphs_are_removed() {
         let parts = sanitize_mail(EMPTY_FORWARD, None);
-        assert!(parts.unique_html.trim_start().chars().take(80).collect::<String>().contains("Done"), "{}", parts.unique_html);
+        assert!(
+            parts
+                .unique_html
+                .trim_start()
+                .chars()
+                .take(80)
+                .collect::<String>()
+                .contains("Done"),
+            "{}",
+            parts.unique_html
+        );
     }
 
     #[test]
@@ -860,21 +936,149 @@ mod tests {
     #[test]
     fn nested_header_blocks_with_no_text_become_data_and_history() {
         let parts = sanitize_mail(NESTED_EMPTY, Some("<html><body></body></html>"));
-        assert!(parts.unique_text.trim().is_empty(), "{:?}", parts.unique_text);
+        assert!(
+            parts.unique_text.trim().is_empty(),
+            "{:?}",
+            parts.unique_text
+        );
         assert!(!parts.unique_text.contains("From:"));
         let first = parts.forwarded.expect("forwarded headers");
         assert_eq!(first.from.as_deref(), Some("Mahmood S"));
         assert_eq!(first.subject.as_deref(), Some("Fw: card-account-stage"));
         assert_eq!(parts.quoted.len(), 1);
         assert_eq!(parts.quoted[0].headers.from.as_deref(), Some("Amin M"));
-        assert_eq!(parts.quoted[0].headers.subject.as_deref(), Some("card-account-stage"));
+        assert_eq!(
+            parts.quoted[0].headers.subject.as_deref(),
+            Some("card-account-stage")
+        );
     }
 
     #[test]
     fn a_single_header_block_forward_with_no_text_becomes_data() {
         let html = r#"<html><body><p><br></p><hr><div id="divRplyFwdMsg" dir="ltr"><font><b>From:</b> Amin M<br><b>Sent:</b> Tuesday<br><b>To:</b> Mahmood S<br><b>Subject:</b> card-account-stage</font><div>&nbsp;</div></div></body></html>"#;
         let parts = sanitize_mail(html, Some("<html><body><div><p>x</p></div></body></html>"));
-        assert!(!parts.unique_text.contains("From:"), "{:?}", parts.unique_text);
+        assert!(
+            !parts.unique_text.contains("From:"),
+            "{:?}",
+            parts.unique_text
+        );
         assert_eq!(parts.forwarded.unwrap().from.as_deref(), Some("Amin M"));
+    }
+
+    // -----------------------------------------------------------------
+    // Safety limits
+    // -----------------------------------------------------------------
+
+    fn time_sanitize(input: &str) -> MailContentParts {
+        let started = std::time::Instant::now();
+        let parts = sanitize_mail(input, None);
+        let ceiling = if cfg!(debug_assertions) {
+            std::time::Duration::from_secs(15)
+        } else {
+            std::time::Duration::from_secs(1)
+        };
+        assert!(
+            started.elapsed() < ceiling,
+            "sanitize_mail took {:?}",
+            started.elapsed()
+        );
+        parts
+    }
+
+    #[test]
+    fn over_limit_nested_block_is_simplified_and_keeps_its_text() {
+        let depth = 20_000;
+        let input = format!(
+            "{}deep text{}",
+            "<div>".repeat(depth),
+            "</div>".repeat(depth)
+        );
+
+        let parts = time_sanitize(&input);
+        assert!(parts.simplified);
+        assert!(parts.unique_text.contains("deep text"));
+        assert!(parts.full_text.contains("deep text"));
+        assert!(parts.unique_html.contains("deep text"));
+        assert!(parts.quoted.is_empty());
+        assert_eq!(parts.split, SplitKind::None);
+    }
+
+    #[test]
+    fn over_limit_nested_inline_is_simplified_and_keeps_its_text() {
+        let depth = 20_000;
+        let input = format!("{}inline text{}", "<b>".repeat(depth), "</b>".repeat(depth));
+
+        let parts = time_sanitize(&input);
+        assert!(parts.simplified);
+        assert!(parts.unique_text.contains("inline text"));
+        assert!(parts.full_text.contains("inline text"));
+    }
+
+    #[test]
+    fn over_limit_leading_header_in_nesting_is_simplified_and_keeps_its_text() {
+        let depth = 5_000;
+        let header = "<div id=\"divRplyFwdMsg\"><p><b>From:</b> a<br><b>Sent:</b> b<br><b>To:</b> c<br><b>Subject:</b> d</p></div>";
+        let input = format!(
+            "{}<hr>{}<p>forwarded body text</p>{}",
+            "<span>".repeat(depth),
+            header,
+            "</span>".repeat(depth)
+        );
+
+        let parts = time_sanitize(&input);
+        assert!(parts.simplified);
+        assert!(parts.unique_text.contains("forwarded body text"));
+        // The header is text now: over-limit bodies skip the forwarded strip.
+        assert!(parts.forwarded.is_none());
+    }
+
+    #[test]
+    fn over_limit_many_siblings_is_simplified_and_keeps_its_text() {
+        let input = format!(
+            "<html><body>{}</body></html>",
+            "<div>sibling text</div>".repeat(20_000)
+        );
+
+        let parts = time_sanitize(&input);
+        assert!(parts.simplified);
+        assert!(parts.unique_text.contains("sibling text"));
+    }
+
+    #[test]
+    fn normal_mail_is_not_marked_simplified() {
+        let parts = sanitize_mail(OWA_WRAPPED, None);
+        assert!(!parts.simplified);
+
+        let parts = sanitize_mail("<p>Just a normal message.</p>", None);
+        assert!(!parts.simplified);
+    }
+
+    #[test]
+    fn flattening_does_not_copy_script_text_into_the_body() {
+        let depth = 20_000;
+        let input = format!(
+            "{}<p>real text</p><script>alert('secret')</script>{}",
+            "<div>".repeat(depth),
+            "</div>".repeat(depth)
+        );
+
+        let parts = time_sanitize(&input);
+        assert!(parts.simplified);
+        assert!(parts.unique_text.contains("real text"));
+        assert!(!parts.unique_text.contains("secret"));
+        assert!(!parts.unique_html.contains("secret"));
+        assert!(!parts.full_html.contains("<script"));
+    }
+
+    #[test]
+    fn plain_sanitize_also_flattens_over_limit_input() {
+        let depth = 20_000;
+        let input = format!("{}plain text{}", "<b>".repeat(depth), "</b>".repeat(depth));
+
+        let body = sanitize(&input);
+        assert!(body.text.contains("plain text"));
+        assert!(body.html.contains("plain text"));
+        assert!(!body.html.contains("<b>"));
+        assert!(!body.html.contains("<script"));
     }
 }

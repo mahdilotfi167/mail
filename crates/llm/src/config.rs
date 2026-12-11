@@ -143,7 +143,29 @@ impl OpenAiCompatConfig {
     }
 
     pub(crate) fn validated_endpoint(&self) -> Result<Url, LlmError> {
-        let url = Url::parse(&self.chat_endpoint()).map_err(|_| invalid_endpoint())?;
+        self.validated_url(&self.chat_endpoint())
+    }
+
+    /// The model-catalog URL for this provider.
+    ///
+    /// It is derived from the chat base URL rather than stored separately, so
+    /// a custom endpoint only has one URL to validate.
+    pub fn models_endpoint(&self) -> String {
+        let chat = self.chat_endpoint();
+        let (path, suffix) = match chat.find(['?', '#']) {
+            Some(index) => chat.split_at(index),
+            None => (chat.as_str(), ""),
+        };
+        let base = path.strip_suffix("/chat/completions").unwrap_or(path);
+        format!("{base}/models{suffix}")
+    }
+
+    pub(crate) fn validated_models_endpoint(&self) -> Result<Url, LlmError> {
+        self.validated_url(&self.models_endpoint())
+    }
+
+    fn validated_url(&self, raw: &str) -> Result<Url, LlmError> {
+        let url = Url::parse(raw).map_err(|_| invalid_endpoint())?;
         if !matches!(url.scheme(), "http" | "https") {
             return Err(invalid_endpoint_message(
                 "the provider endpoint must use http or https",
@@ -206,7 +228,7 @@ impl OpenAiCompatConfig {
         if base.ends_with("/chat/completions") {
             return base.to_owned();
         }
-        let (path, suffix) = match base.find(|character| character == '?' || character == '#') {
+        let (path, suffix) = match base.find(['?', '#']) {
             Some(index) => base.split_at(index),
             None => (base, ""),
         };

@@ -22,6 +22,7 @@ import { IconButton } from '@/components/ui/icon-button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { AttachmentList } from './attachment-list';
 import { MailContent } from './content/mail-content';
+import { MailErrorBoundary } from '@/components/states/error-boundary';
 import { MeetingCard } from './meeting-card';
 import { QuotedHistory, RecipientDetails, RecipientLine } from './quoted-history';
 import { ForwardedStrip } from './forwarded-strip';
@@ -251,20 +252,22 @@ export function MessageCard({
             <p className="mt-3 text-sm text-content-default-secondary">{t('No message text')}</p>
           ) : (
           <div className="mt-3">
-            <MailContent
-              accountId={accountId}
-              messageId={message.id}
-              content={message.content}
-              attachments={message.attachments}
-              allowRemoteImages={allowRemoteImages}
-              zoom={zoom}
-              originalColors={originalColors}
-              theme={theme}
-              paper={paper}
-              onMailto={onMailto}
-              onRequestRemoteImages={onShowRemote}
-              onSelectionAsk={onSelectionAsk}
-            />
+            <MailErrorBoundary text={message.content.text}>
+              <MailContent
+                accountId={accountId}
+                messageId={message.id}
+                content={message.content}
+                attachments={message.attachments}
+                allowRemoteImages={allowRemoteImages}
+                zoom={zoom}
+                originalColors={originalColors}
+                theme={theme}
+                paper={paper}
+                onMailto={onMailto}
+                onRequestRemoteImages={onShowRemote}
+                onSelectionAsk={onSelectionAsk}
+              />
+            </MailErrorBoundary>
           </div>
           )}
 

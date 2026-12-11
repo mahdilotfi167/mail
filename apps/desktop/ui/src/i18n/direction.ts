@@ -1,12 +1,19 @@
 export type Direction = 'ltr' | 'rtl';
 
+/**
+ * Direction only needs a representative prefix. Bounding it keeps regexes and
+ * per-character checks away from arbitrarily large mail bodies or model text.
+ */
+const MAX_DIRECTION_CHARS = 8_192;
+
 const RTL_SCRIPT =
   /[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u0870-\u089F\u08A0-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]|[\u{1EE00}-\u{1EEFF}]/u;
 const LETTER = /\p{L}/u;
 const CODE_FENCE = /(```|~~~)[\s\S]*?\1/g;
 const INLINE_CODE = /`[^`]*`/g;
 const URL = /\b(?:https?:\/\/|www\.)\S+/giu;
-const EMAIL = /\b[^\s@]+@[^\s@]+\.[^\s@]+\b/g;
+// Quantifiers are bounded so a long dotted word cannot backtrack quadratically.
+const EMAIL = /\b[^\s@]{1,64}@[^\s@]{1,255}\b/g;
 const MARKDOWN_LINK = /\[([^\]]*)\]\([^)]*\)/g;
 
 export interface DirectionEvidence {
@@ -20,6 +27,7 @@ export interface DirectionEvidence {
 /** Remove code, links and addresses so they cannot steer a paragraph. */
 export function directionEvidence(input: string): DirectionEvidence {
   const text = input
+    .slice(0, MAX_DIRECTION_CHARS)
     .replace(CODE_FENCE, ' ')
     .replace(INLINE_CODE, ' ')
     .replace(MARKDOWN_LINK, '$1')

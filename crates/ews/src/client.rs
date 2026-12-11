@@ -15,6 +15,7 @@ use crate::transport::{HttpConfig, ProxyMode, Transport, TransportStats};
 use crate::types::*;
 use crate::xml::{MAX_RESPONSE_BYTES, ParsedResponse};
 
+#[derive(Clone)]
 pub struct EwsClientConfig {
     pub endpoint: Url,
     pub auth: Auth,
@@ -63,6 +64,8 @@ impl EwsClientConfig {
 
 pub struct EwsClient {
     transport: Transport,
+    stream_config: HttpConfig,
+    config: EwsClientConfig,
     mailbox_address: Option<String>,
     room_list_address: Option<String>,
     version: Option<String>,
@@ -78,21 +81,35 @@ impl EwsClient {
             }?;
             user.contains('@').then(|| user.to_owned())
         });
+        let room_list_address = config.room_list_address.clone();
         let transport = Transport::new(HttpConfig {
-            endpoint: config.endpoint,
-            auth: config.auth,
+            endpoint: config.endpoint.clone(),
+            auth: config.auth.clone(),
             exchange_version: config.exchange_version,
-            time_zone: config.time_zone,
-            proxy: config.proxy,
-            ca_file: config.ca_file,
+            time_zone: config.time_zone.clone(),
+            proxy: config.proxy.clone(),
+            ca_file: config.ca_file.clone(),
             connect_timeout: config.connect_timeout,
             request_timeout: config.request_timeout,
             max_response_bytes: config.max_response_bytes,
         })?;
+        let stream_config = HttpConfig {
+            endpoint: config.endpoint.clone(),
+            auth: config.auth.clone(),
+            exchange_version: config.exchange_version,
+            time_zone: config.time_zone.clone(),
+            proxy: config.proxy.clone(),
+            ca_file: config.ca_file.clone(),
+            connect_timeout: config.connect_timeout,
+            request_timeout: config.request_timeout,
+            max_response_bytes: config.max_response_bytes,
+        };
         Ok(Self {
             transport,
+            stream_config,
+            config,
             mailbox_address,
-            room_list_address: config.room_list_address,
+            room_list_address,
             version: None,
         })
     }
@@ -540,6 +557,64 @@ impl EwsClient {
                 "mailbox_address is required for OOF and inbox-rule operations".to_owned(),
             )
         })
+    }
+
+    /// Create a second, independent client with the same configuration. NTLM
+    /// is connection-bound, so streaming uses its own authenticated connection.
+    pub fn fork(&self) -> Result<Self, MailError> {
+        Self::new(self.config.clone())
+    }
+
+    /// Create one Inbox streaming subscription. Any non-`NoError` response is
+    /// surfaced as [`MailError::Ews`] and the caller falls back to polling.
+    pub async fn subscribe_streaming(
+        &mut self,
+        folder: FolderRef<'_>,
+    ) -> Result<String, MailError> {
+        let parsed = self
+            .execute(
+                Operation::Subscribe,
+                "",
+                &request::subscribe_streaming(
+                    folder,
+                    &[
+                        "NewMailEvent",
+                        "CreatedEvent",
+                        "DeletedEvent",
+                        "ModifiedEvent",
+                        "MovedEvent",
+                    ],
+                ),
+            )
+            .await?;
+        response::parse_subscription_id(&parsed.root)
+    }
+
+    /// Best-effort subscription cleanup on sign-out or shutdown.
+    pub async fn unsubscribe_streaming(&mut self, subscription_id: &str) -> Result<(), MailError> {
+        self.execute(
+            Operation::Unsubscribe,
+            "",
+            &request::unsubscribe(subscription_id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Open the long-lived `GetStreamingEvents` response. The reader owns its
+    /// dedicated connection and must be dropped to close it.
+    pub async fn open_streaming_events(
+        &self,
+        subscription_id: &str,
+        connection_timeout_minutes: u8,
+    ) -> Result<crate::stream::StreamingEvents, MailError> {
+        crate::stream::open_stream(
+            &self.stream_config,
+            Operation::GetStreamingEvents,
+            "",
+            &request::get_streaming_events(subscription_id, connection_timeout_minutes),
+        )
+        .await
     }
 
     async fn execute(

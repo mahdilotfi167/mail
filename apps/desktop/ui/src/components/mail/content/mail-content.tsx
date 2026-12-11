@@ -99,6 +99,7 @@ export function MailContent({
     () => prepareMail({ html: content.html, text: content.text }, { theme, originalColors }),
     [content.html, content.text, theme, originalColors],
   );
+  const simplified = content.simplified === true || prepared.simplified;
 
   // One shadow root per host; React never renders inside it.
   useEffect(() => {
@@ -313,7 +314,15 @@ export function MailContent({
   };
 
   return (
-    <div className={cn('relative min-w-0', className)}>
+    <div className={cn('relative min-w-0', className)} data-mail-simplified={simplified ? 'true' : undefined}>
+      {simplified ? (
+        <p
+          className="mb-2 rounded-md border border-border-default-secondary bg-surface-default-secondary px-2.5 py-1.5 text-2xs text-content-default-secondary"
+          role="status"
+        >
+          {t('This message was too complex to show with its formatting. Showing plain text.')}
+        </p>
+      ) : null}
       <div ref={hostRef} className="min-w-0" aria-label={t('Message content')} />
       {status ? (
         <div

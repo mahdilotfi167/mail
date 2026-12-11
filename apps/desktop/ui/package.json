@@ -16,7 +16,8 @@
     "test:e2e": "playwright test",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint:tokens": "node ../scripts/check-tokens.mjs",
-    "check": "npm run typecheck && npm run lint:tokens && npm test && npm run build:ui"
+    "check:capabilities": "node ../scripts/check-capabilities.mjs",
+    "check": "npm run typecheck && npm run lint:tokens && npm run check:capabilities && npm test && npm run build:ui"
   },
   "dependencies": {
     "@tanstack/react-query": "5.90.16",

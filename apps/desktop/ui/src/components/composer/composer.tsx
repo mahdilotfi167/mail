@@ -19,9 +19,10 @@ import {
 } from 'lucide-react';
 import type { Attachment, ComposerDraft } from '@/api/types';
 import { useApp } from '@/app/app-context';
+import { useAction } from '@/app/actions';
 import { useSettings } from '@/app/settings-context';
 import { useI18n } from '@/i18n/i18n';
-import { useComposerActions } from '@/data/hooks';
+import { useComposerActions, useProviderList } from '@/data/hooks';
 import { openComposerWindow } from '@/api/windows';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -31,7 +32,7 @@ import { Avatar } from '@/components/ui/avatar';
 import { Dialog, DialogContent, DialogFooter, DialogHeader } from '@/components/ui/dialog';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { AiBlock } from '@/components/ai/ai-block';
-import { PrivacyBadge } from '@/components/ai/privacy-badge';
+import { ProviderChip } from '@/components/ai/provider-chip';
 import { AttachmentTile } from '@/components/mail/attachment-tile';
 import { RecipientField } from './recipient-field';
 
@@ -60,6 +61,8 @@ export function Composer({
   const { t, time } = useI18n();
   const { accounts, activeAccountId, toast, setAgentOpen } = useApp();
   const { settings } = useSettings();
+  const providers = useProviderList();
+  const provider = providers.data?.profiles.find((item) => item.selected) ?? providers.data?.profiles.find((item) => item.configured);
   const actions = useComposerActions();
   const [draft, setDraft] = useState<ComposerDraft>({ ...initial });
   const [ccOpen, setCcOpen] = useState(initial.cc.length > 0);
@@ -174,9 +177,13 @@ export function Composer({
     else toast(t('This action is not available right now.'), { tone: 'negative' });
   };
 
+  useAction('send', () => { preSend(); return true; }, { when: ['composer'] });
+  useAction('dismiss', () => { discard(); return true; }, { when: ['composer'] });
+
   return (
     <section
       aria-label={t('New message')}
+      data-composer
       onDragOver={(event) => {
         event.preventDefault();
         setDragOver(true);
@@ -341,7 +348,7 @@ export function Composer({
         <Button variant="ghost" size="sm" onClick={discard}>{t('Discard')}</Button>
         <span className="ms-auto flex items-center gap-2 text-2xs text-content-default-secondary">
           {saving ? t('Saving') : savedAt ? t('Saved {time}', { time: time(savedAt) }) : draft.body ? t('Saved just now') : null}
-          {settings.aiMode !== 'local' ? <PrivacyBadge provider={settings.providers.find((item) => item.configured)?.name} compact /> : null}
+          <ProviderChip provider={provider} compact />
         </span>
         <input ref={fileRef} type="file" multiple hidden onChange={(event) => addFiles(event.target.files)} aria-label={t('Add attachment')} />
       </footer>

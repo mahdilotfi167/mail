@@ -13,8 +13,15 @@
 //! - errors carry a typed status and a fixed message, never a key, prompt or
 //!   provider response body.
 
+pub mod auth;
+pub mod catalog;
 pub mod config;
 pub mod openai_compat;
+pub mod redacting;
 
+pub use catalog::{ConnectionReport, ModelSummary};
 pub use config::OpenAiCompatConfig;
 pub use openai_compat::OpenAiCompatModel;
+pub use redacting::{RedactingModel, RedactionStats};
+
+mod http;

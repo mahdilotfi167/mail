@@ -55,7 +55,7 @@ pub struct SyncCursor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SyncChange {
-    ItemUpserted { item: ItemRecord },
+    ItemUpserted { item: Box<ItemRecord> },
     ItemDeleted { item_id: String },
     FolderUpserted { folder: FolderRecord },
     FolderDeleted { folder_id: String },
@@ -67,6 +67,10 @@ pub enum SyncChange {
 /// transaction*. `None` means "there must be no cursor yet". When the whole
 /// batch applies, `next_state` is written with the changes; any error leaves
 /// both the cursor and the rows untouched.
+///
+/// `report_new_unread` asks the transaction to record items that did not exist
+/// before this batch and arrived unread. It is deliberately off for the first
+/// sync of a scope: a new account must not look like a burst of new mail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct SyncBatch {
@@ -76,6 +80,8 @@ pub struct SyncBatch {
     pub next_state: String,
     #[serde(default)]
     pub changes: Vec<SyncChange>,
+    #[serde(default)]
+    pub report_new_unread: bool,
 }
 
 impl SyncBatch {
@@ -84,11 +90,64 @@ impl SyncBatch {
         expected_state: Option<String>,
         next_state: impl Into<String>,
     ) -> Self {
+        let report_new_unread = expected_state.is_some();
         Self {
             scope,
             expected_state,
             next_state: next_state.into(),
             changes: Vec::new(),
+            report_new_unread,
+        }
+    }
+}
+
+/// One genuinely new unread message discovered inside a sync transaction.
+///
+/// The runtime turns these into sync events; the store never sends anything.
+/// `preview` is plain text from the message header, already capped so a hostile
+/// server cannot grow an event payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewMailRef {
+    pub item_id: String,
+    pub folder_id: String,
+    pub conversation_id: String,
+    pub sender_name: String,
+    pub sender_address: String,
+    pub subject: String,
+    pub preview: String,
+    pub received_at_ms: i64,
+}
+
+/// Longest preview copied into [`NewMailRef`].
+const NEW_MAIL_PREVIEW_CHARS: usize = 200;
+
+impl NewMailRef {
+    pub(crate) fn from_item(item: &ItemRecord) -> Self {
+        let preview: String = item
+            .preview
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .take(NEW_MAIL_PREVIEW_CHARS)
+            .collect();
+        Self {
+            item_id: item.id.clone(),
+            folder_id: item.folder_id.clone(),
+            conversation_id: item.conversation_id.clone().unwrap_or_default(),
+            sender_name: item
+                .sender
+                .as_ref()
+                .and_then(|sender| sender.name.clone())
+                .unwrap_or_default(),
+            sender_address: item
+                .sender
+                .as_ref()
+                .map(|sender| sender.address.clone())
+                .unwrap_or_default(),
+            subject: item.subject.clone(),
+            preview,
+            received_at_ms: item.received_at.unwrap_or_default(),
         }
     }
 }
@@ -103,4 +162,8 @@ pub struct SyncOutcome {
     pub deleted_items: u32,
     pub upserted_folders: u32,
     pub deleted_folders: u32,
+    /// Items that were absent from the store before this batch, are unread and
+    /// are not drafts. Empty unless the batch asked for reporting.
+    #[serde(default)]
+    pub new_unread: Vec<NewMailRef>,
 }

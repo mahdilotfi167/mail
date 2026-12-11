@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
 import { useI18n } from '@/i18n/i18n';
 import { useApp } from '@/app/app-context';
-import { formatShortcut, shortcuts } from '@/lib/shortcuts';
+import { useSettings } from '@/app/settings-context';
+import { shortcutKeysForScheme, shortcuts } from '@/lib/shortcuts';
 import { Dialog, DialogContent, DialogHeader } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { ShortcutKeys } from '@/components/ui/kbd';
@@ -9,11 +10,17 @@ import { ShortcutKeys } from '@/components/ui/kbd';
 export function ShortcutsDialog() {
   const { t } = useI18n();
   const { shortcutsOpen, setShortcutsOpen } = useApp();
+  const { settings } = useSettings();
   const [query, setQuery] = useState('');
-  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+  const scheme = settings.shortcutScheme ?? 'standard';
   const filtered = useMemo(
-    () => shortcuts.filter((shortcut) => t(shortcut.labelKey).toLowerCase().includes(query.toLowerCase())),
-    [query, t],
+    () =>
+      shortcuts.filter((shortcut) => {
+        const needle = query.trim().toLowerCase();
+        if (!needle) return true;
+        return `${t(shortcut.labelKey)} ${shortcutKeysForScheme(shortcut, scheme).join(' ')}`.toLowerCase().includes(needle);
+      }),
+    [query, scheme, t],
   );
   const groups = [...new Set(filtered.map((shortcut) => shortcut.group))];
 
@@ -32,7 +39,7 @@ export function ShortcutsDialog() {
                 {filtered.filter((shortcut) => shortcut.group === group).map((shortcut) => (
                   <div key={shortcut.id} className="flex h-9 items-center gap-2 px-3 text-sm">
                     <span className="min-w-0 flex-1 truncate">{t(shortcut.labelKey)}</span>
-                    <ShortcutKeys keys={shortcut.keys.map((key) => key)} />
+                    <ShortcutKeys keys={shortcutKeysForScheme(shortcut, scheme)} />
                   </div>
                 ))}
               </div>

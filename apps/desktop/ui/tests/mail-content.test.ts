@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { prepareMail } from '@/components/mail/content/pipeline';
+import { scanHtmlShape } from '@/components/mail/content/limits';
 import {
   classifyHtml,
   contrastRatio,
@@ -164,5 +165,50 @@ describe('mail colour math', () => {
     const backgroundColor = parseColor(parent.style.backgroundColor) ?? parseColor('#1b2028')!;
     expect(textColor).not.toBeNull();
     expect(contrastRatio(textColor!, backgroundColor)).toBeGreaterThanOrEqual(4.4);
+  });
+});
+
+describe('mail safety limits', () => {
+  const options = { theme: 'light' as const, originalColors: false };
+  const nested = (depth: number) => `${'<div>'.repeat(depth)}deep text${'</div>'.repeat(depth)}`;
+
+  it('detects over-limit nesting with a linear scan', () => {
+    expect(scanHtmlShape('<div><p>normal</p></div>').overLimit).toBe(false);
+    expect(scanHtmlShape(nested(2_000)).overLimit).toBe(true);
+    expect(scanHtmlShape(`<p>${'x'.repeat(600 * 1024)}</p>`).overLimit).toBe(true);
+  });
+
+  it('flattens over-limit HTML to plain text without throwing', () => {
+    const input = nested(2_000);
+    let prepared: ReturnType<typeof prepareMail> | undefined;
+
+    expect(() => {
+      prepared = prepareMail({ html: input }, options);
+    }).not.toThrow();
+
+    expect(prepared!.simplified).toBe(true);
+    const html = htmlOf(prepared!.fragment);
+    expect(html).toContain('deep text');
+    expect(html).not.toContain('<div>');
+  });
+
+  it('finds real addresses and links in normal plain text', () => {
+    const { fragment } = prepareMail(
+      { text: 'Write to sara@example.com or read https://example.com/path.' },
+      options,
+    );
+    const hrefs = Array.from(fragment.querySelectorAll('a')).map((anchor) => anchor.getAttribute('href'));
+    expect(hrefs).toContain('mailto:sara@example.com');
+    expect(hrefs).toContain('https://example.com/path');
+  });
+
+  it('renders 200,000 dotted characters quickly and escapes them', () => {
+    const text = 'a.a.a.'.repeat(Math.ceil(200_000 / 6)).slice(0, 200_000);
+    const started = performance.now();
+    const { fragment } = prepareMail({ text }, options);
+    const elapsed = performance.now() - started;
+
+    expect(elapsed).toBeLessThan(1_000);
+    expect(htmlOf(fragment)).toContain('a.a.a.');
   });
 });

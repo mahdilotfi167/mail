@@ -42,6 +42,81 @@ impl RuntimeState {
     pub async fn restore_session(&self) {}
 
     #[cfg(feature = "app-runtime")]
+    pub fn set_app_active(&self, active: bool) {
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime.set_app_active(active);
+        }
+    }
+
+    #[cfg(not(feature = "app-runtime"))]
+    pub fn set_app_active(&self, _active: bool) {}
+
+    #[cfg(feature = "app-runtime")]
+    pub fn is_app_active(&self) -> bool {
+        self.runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.is_app_active())
+    }
+
+    #[cfg(not(feature = "app-runtime"))]
+    pub fn is_app_active(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "app-runtime")]
+    pub fn app_started_at_ms(&self) -> i64 {
+        self.runtime
+            .as_ref()
+            .map(|runtime| runtime.app_started_at_ms())
+            .unwrap_or(0)
+    }
+
+    #[cfg(not(feature = "app-runtime"))]
+    pub fn app_started_at_ms(&self) -> i64 {
+        0
+    }
+
+    #[cfg(feature = "app-runtime")]
+    pub async fn preferences_snapshot(&self) -> serde_json::Value {
+        match self.runtime.as_ref() {
+            Some(runtime) => runtime.preferences_snapshot().await,
+            None => serde_json::json!({}),
+        }
+    }
+
+    #[cfg(not(feature = "app-runtime"))]
+    pub async fn preferences_snapshot(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+
+    #[cfg(feature = "app-runtime")]
+    pub async fn subscribe_sync(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<mail_agent_app_runtime::scheduler::SyncEvent>>
+    {
+        match self.runtime.as_ref() {
+            Some(runtime) => runtime.subscribe_sync().await,
+            None => None,
+        }
+    }
+
+    #[cfg(feature = "app-runtime")]
+    pub async fn sync_state(&self) -> Option<serde_json::Value> {
+        match self.runtime.as_ref() {
+            Some(runtime) => runtime
+                .sync_state()
+                .await
+                .and_then(|state| serde_json::to_value(state).ok()),
+            None => None,
+        }
+    }
+
+    #[cfg(not(feature = "app-runtime"))]
+    pub async fn sync_state(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    #[cfg(feature = "app-runtime")]
     pub async fn dispatch(&self, request: Value) -> Result<Value, String> {
         let runtime = self
             .runtime
@@ -92,11 +167,7 @@ impl RuntimeState {
     }
 
     #[cfg(feature = "app-runtime")]
-    pub async fn set_trusted_image_sender(
-        &self,
-        email: &str,
-        trusted: bool,
-    ) -> Result<(), String> {
+    pub async fn set_trusted_image_sender(&self, email: &str, trusted: bool) -> Result<(), String> {
         let runtime = self
             .runtime
             .as_ref()

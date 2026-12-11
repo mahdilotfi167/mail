@@ -30,6 +30,9 @@ pub enum Operation {
     GetUserConfiguration,
     GetRooms,
     GetRoomLists,
+    Subscribe,
+    Unsubscribe,
+    GetStreamingEvents,
 }
 
 impl Operation {
@@ -63,6 +66,9 @@ impl Operation {
             Self::GetUserConfiguration => "GetUserConfiguration",
             Self::GetRooms => "GetRooms",
             Self::GetRoomLists => "GetRoomLists",
+            Self::Subscribe => "Subscribe",
+            Self::Unsubscribe => "Unsubscribe",
+            Self::GetStreamingEvents => "GetStreamingEvents",
         }
     }
 

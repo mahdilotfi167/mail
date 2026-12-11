@@ -12,16 +12,17 @@ import {
   Wifi,
 } from 'lucide-react';
 import { mailCommand, useMock } from '@/api/client';
-import type { Settings, SyncState } from '@/api/types';
+import type { SyncState } from '@/api/types';
 import { checkEwsEndpoint, connectExchangeFields, isMailboxAddress } from '@/lib/account-setup';
 import { useApp } from '@/app/app-context';
 import { useSettings } from '@/app/settings-context';
+import { useProviderList } from '@/data/hooks';
 import { useI18n } from '@/i18n/i18n';
 import { navigate } from '@/router';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { Checkbox } from '@/components/ui/checkbox';
+import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogFooter, DialogHeader } from '@/components/ui/dialog';
 import { Progress } from '@/components/ui/progress';
@@ -34,7 +35,7 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
   const { settings, setSettings } = useSettings();
   const { toast, refresh } = useApp();
   const mockMode = useMock();
-  const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [connectionMode, setConnectionMode] = useState<'exchange' | 'mock'>(() => (mockMode ? 'mock' : 'exchange'));
   const [email, setEmail] = useState('');
   const [server, setServer] = useState('');
@@ -50,9 +51,8 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
   const [mockEndpoint, setMockEndpoint] = useState(DEMO_ENDPOINT);
   const [certificateOpen, setCertificateOpen] = useState(false);
   const [syncProgress, setSyncProgress] = useState(0);
-  const [aiMode, setAiMode] = useState<Settings['aiMode'] | null>(null);
-  const [provider, setProvider] = useState('prov-local');
-  const [testing, setTesting] = useState(false);
+  const providers = useProviderList();
+  const [provider, setProvider] = useState('openrouter');
 
   useEffect(() => {
     if (step !== 3 || connectionMode !== 'mock') return;
@@ -171,12 +171,11 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
 
   const complete = async () => {
     try {
-      await mailCommand('onboarding_complete', { aiMode: aiMode ?? undefined, provider });
+      await mailCommand('onboarding_complete', { provider });
     } catch {
       // Some native runtimes discover onboarding state from bootstrap instead.
       // The local shell may still finish without duplicating runtime state.
     }
-    setSettings({ aiMode: aiMode ?? settings.aiMode });
     onDone();
   };
 
@@ -186,7 +185,7 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
         <div className="mb-6 flex items-center gap-2">
           <div className="flex size-8 items-center justify-center rounded-lg bg-surface-brand-primary text-content-brand-on-primary"><Mail className="size-4" /></div>
           <span className="text-sm font-medium">{t('Mail Agent')}</span>
-          <span className="ms-auto text-xs text-content-default-secondary">{t('Step {current} of {total}', { current: number(step), total: 5 })}</span>
+          <span className="ms-auto text-xs text-content-default-secondary">{t('Step {current} of {total}', { current: number(step), total: 4 })}</span>
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto">
@@ -198,6 +197,17 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
               <div className="mt-6">
                 <SegmentedControl value={settings.language} onChange={(value) => setSettings({ language: value as 'en' | 'fa' })} options={[{ value: 'en', label: t('English') }, { value: 'fa', label: t('Persian') }]} />
               </div>
+              <label className="mt-5 flex items-start gap-2 text-sm text-content-default-secondary">
+                <Checkbox
+                  className="mt-0.5"
+                  checked={settings.notifications}
+                  onCheckedChange={(value) => setSettings({ notifications: Boolean(value) })}
+                />
+                <span>
+                  <span className="block font-medium text-content-default-primary">{t('Tell me about new mail')}</span>
+                  <span className="block text-xs">{t('Only while the window is in the background. You can change this later.')}</span>
+                </span>
+              </label>
             </div>
           ) : null}
 
@@ -303,43 +313,18 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
 
           {step === 4 ? (
             <div>
-              <h1 className="text-xl font-medium">{t('Choose how AI works')}</h1>
-              <div className="mt-4 grid gap-2">
-                <AiCard icon={<HardDrive />} title={t('Local only')} description={t('Uses a model on this computer, such as Ollama or LM Studio. Nothing leaves your machine.')} active={aiMode === 'local'} onClick={() => setAiMode('local')} badge={t('Recommended for private mail')} />
-                {mockMode ? (
-                  <>
-                    <AiCard icon={<Cloud />} title={t('Cloud, with redaction')} description={t('Sends mail to the provider you choose, with addresses and numbers masked.')} active={aiMode === 'cloud-redacted'} onClick={() => setAiMode('cloud-redacted')} />
-                    <AiCard icon={<Cloud />} title={t('Cloud')} description={t('Sends the mail the assistant reads to the provider you choose.')} active={aiMode === 'cloud'} onClick={() => setAiMode('cloud')} />
-                  </>
-                ) : (
-                  <p className="rounded-lg bg-surface-default-secondary px-2.5 py-2 text-xs leading-relaxed text-content-default-secondary">{t('Cloud models are not enabled in this build.')}</p>
-                )}
+              <h1 className="text-xl font-medium">{t('Connect your AI')}</h1>
+              <p className="mt-1 text-sm text-content-default-secondary">{t('Choose a provider now, or set it up later in Settings.')}</p>
+              <div className="mt-4 space-y-2">
+                {(providers.data?.profiles ?? []).map((item) => (
+                  <button key={item.kind} type="button" onClick={() => setProvider(item.kind)} className={cn('flex w-full items-center gap-2 rounded-xl border px-3 py-2 text-start', provider === item.kind ? 'border-border-brand-primary bg-surface-brand-secondary' : 'border-border-default-secondary hover:bg-surface-hover')}>
+                    {item.local ? <HardDrive className="size-4" /> : <Cloud className="size-4" />}
+                    <span className="flex-1 text-sm">{item.name}</span>
+                    <span className="text-xs text-content-default-secondary">{item.model || t('Not configured')}</span>
+                    {provider === item.kind ? <Check className="size-4 text-content-brand-primary" /> : null}
+                  </button>
+                ))}
               </div>
-              <Button variant="link" size="sm" className="mt-3" onClick={() => setAiMode(null)}>{t('Skip, set up AI later')}</Button>
-            </div>
-          ) : null}
-
-          {step === 5 ? (
-            <div>
-              <h1 className="text-xl font-medium">{t('Connect a provider')}</h1>
-              {mockMode ? (
-                <>
-                  <p className="mt-1 text-sm text-content-default-secondary">{t('Test connection must pass, or skip for now.')}</p>
-                  <div className="mt-4 space-y-2">
-                    {settings.providers.map((item) => (
-                      <button key={item.id} type="button" onClick={() => setProvider(item.id)} className={cn('flex w-full items-center gap-2 rounded-xl border px-3 py-2 text-start', provider === item.id ? 'border-border-brand-primary bg-surface-brand-secondary' : 'border-border-default-secondary hover:bg-surface-hover')}>
-                        {item.kind === 'local' ? <HardDrive className="size-4" /> : <Cloud className="size-4" />}
-                        <span className="flex-1 text-sm">{item.name}</span>
-                        <span className="text-xs text-content-default-secondary">{item.model}</span>
-                        {provider === item.id ? <Check className="size-4 text-content-brand-primary" /> : null}
-                      </button>
-                    ))}
-                  </div>
-                  <Button variant="secondary" size="sm" className="mt-3" loading={testing} onClick={() => { setTesting(true); window.setTimeout(() => { setTesting(false); toast(t('Connected')); }, 800); }}>{t('Test connection')}</Button>
-                </>
-              ) : (
-                <p className="mt-4 rounded-lg bg-surface-default-secondary px-2.5 py-2 text-xs leading-relaxed text-content-default-secondary">{t('Provider setup is not available in this build. Configure a local model from Settings when it is ready.')}</p>
-              )}
               <div className="mt-8 text-center">
                 <div className="mx-auto mb-2 flex size-16 items-center justify-center rounded-full bg-surface-ai-secondary text-content-ai-primary"><Sparkles className="size-8" /></div>
                 <h2 className="text-lg font-medium">{t('You’re all set.')}</h2>
@@ -355,7 +340,7 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
         </div>
 
         <footer className="mt-6 flex shrink-0 items-center gap-2 border-t border-border-default-secondary pt-4">
-          {step > 1 ? <Button variant="ghost" onClick={() => setStep((current) => (current - 1) as 1 | 2 | 3 | 4 | 5)}><ArrowLeft data-mirror-rtl className="size-4" /> {t('Back')}</Button> : null}
+          {step > 1 ? <Button variant="ghost" onClick={() => setStep((current) => (current - 1) as 1 | 2 | 3 | 4)}><ArrowLeft data-mirror-rtl className="size-4" /> {t('Back')}</Button> : null}
           <span className="ms-auto flex items-center gap-2">
             {step === 3 ? (
               connectionMode === 'exchange' && productionSync ? (
@@ -366,8 +351,7 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
             ) : null}
             {step === 2 && connectionMode === 'exchange' && (discovered || discoveryError) ? <Button variant="primary" loading={signingIn} disabled={!canSignIn} onClick={() => void signIn()}>{t('Sign in')}</Button> : null}
             {step === 1 ? <Button variant="primary" onClick={() => setStep(2)}>{t('Continue')}</Button> : null}
-            {step === 4 ? <Button variant="primary" onClick={() => setStep(5)}>{t('Continue')}</Button> : null}
-            {step === 5 ? <Button variant="primary" onClick={complete}>{t('Start using Mail Agent')}</Button> : null}
+            {step === 4 ? <Button variant="primary" onClick={complete}>{t('Start using Mail Agent')}</Button> : null}
           </span>
         </footer>
       </div>
@@ -403,18 +387,5 @@ export function OnboardingView({ onDone }: { onDone: () => void }) {
         </DialogContent>
       </Dialog>
     </div>
-  );
-}
-
-function AiCard({ icon, title, description, active, onClick, badge }: { icon: React.ReactNode; title: string; description: string; active: boolean; onClick: () => void; badge?: string }) {
-  return (
-    <button type="button" onClick={onClick} className={cn('flex items-start gap-3 rounded-xl border p-3 text-start', active ? 'border-border-brand-primary bg-surface-brand-secondary' : 'border-border-default-secondary hover:bg-surface-hover')}>
-      <span className="mt-0.5 flex size-8 items-center justify-center rounded-lg bg-surface-default-secondary text-content-brand-primary [&_svg]:size-4">{icon}</span>
-      <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-2 text-sm font-medium">{title}{badge ? <Badge tone="positive">{badge}</Badge> : null}</span>
-        <span className="mt-0.5 block text-xs leading-relaxed text-content-default-secondary">{description}</span>
-      </span>
-      <Checkbox checked={active} aria-hidden="true" />
-    </button>
   );
 }

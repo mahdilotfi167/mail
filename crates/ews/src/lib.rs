@@ -11,6 +11,7 @@ pub mod error;
 pub mod operation;
 pub mod request;
 pub mod response;
+pub mod stream;
 pub mod transport;
 pub mod types;
 pub mod xml;

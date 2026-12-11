@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Archive,
@@ -19,11 +19,12 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '@/app/app-context';
+import { useAction } from '@/app/actions';
 import { useSettings } from '@/app/settings-context';
 import { useI18n } from '@/i18n/i18n';
 import { navigate, useRoute } from '@/router';
 import { mailCommand } from '@/api/client';
-import type { ConversationFilter, ConversationSort, ConversationSummary } from '@/api/types';
+import type { ComposerDraft, ConversationFilter, ConversationSort, ConversationSummary } from '@/api/types';
 import { useInfiniteConversations, useMessageActions, useSearch } from '@/data/hooks';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -32,6 +33,7 @@ import { Input } from '@/components/ui/input';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/misc';
+import { Dialog, DialogContent, DialogHeader } from '@/components/ui/dialog';
 import { Tooltip } from '@/components/ui/tooltip';
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { EmptyState } from '@/components/states/empty-state';
@@ -39,6 +41,7 @@ import { MessageRow as MessageRowView } from './message-row';
 import { buildRows, type MessageRow } from '@/lib/message-groups';
 import { usePullToRefresh } from '@/lib/use-pull-to-refresh';
 import { PullIndicator } from './pull-indicator';
+import { useListCursor } from './list-cursor';
 import { useQueryClient } from '@tanstack/react-query';
 
 type FilterState = ConversationFilter;
@@ -54,6 +57,7 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
     activeAccountId,
     selectedIds,
     toggleSelected,
+    selectRange,
     selectAll,
     clearSelection,
     toast,
@@ -68,6 +72,9 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
   const [focusedTab, setFocusedTab] = useState<'focused' | 'other'>('focused');
   const [search, setSearch] = useState('');
   const [searchMode, setSearchMode] = useState(false);
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [moveIds, setMoveIds] = useState<string[]>([]);
+  const [announcement, setAnnouncement] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
   const parentRef = useRef<HTMLDivElement>(null);
   const actions = useMessageActions();
@@ -145,34 +152,227 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
     };
   }, []);
 
-  const allLoadedIds = items.map((item) => item.id);
+  const allLoadedIds = useMemo(() => items.map((item) => item.id), [items]);
   const selectedInFolder = allLoadedIds.filter((id) => selectedIds.has(id));
   const activeFilterCount = Object.values(filter).filter(Boolean).length;
 
-  const folderOptions = [
-    { id: 'f-archive', name: 'Archive' },
-    { id: 'f-projects', name: 'Projects' },
-    { id: 'f-finance', name: 'Finance' },
-    { id: 'f-deleted', name: 'Deleted' },
-  ];
+  const folderOptions = useMemo(
+    () => [
+      { id: 'f-archive', name: 'Archive' },
+      { id: 'f-projects', name: 'Projects' },
+      { id: 'f-finance', name: 'Finance' },
+      { id: 'f-deleted', name: 'Deleted' },
+    ],
+    [],
+  );
+  const moveTargets = useMemo(() => {
+    const real = folders
+      .filter((folder) => folder.accountId === activeAccountId && folder.id !== folderId && folder.kind !== 'inbox')
+      .map((folder) => ({ id: folder.id, name: folder.name }));
+    return real.length > 0 ? real : folderOptions.filter((folder) => folder.id !== folderId);
+  }, [activeAccountId, folderId, folderOptions, folders]);
 
-  const applyAction = async (label: string, action: () => Promise<unknown>) => {
+  const openItem = useCallback(
+    (item: ConversationSummary) => {
+      navigate(`/mail/${encodeURIComponent(folderId)}/${encodeURIComponent(item.id)}`);
+      parentRef.current?.focus({ preventScroll: true });
+      if (settings.markRead === 'immediate') {
+        void actions.markRead.mutateAsync({ accountId: item.accountId, ids: [item.id], read: true });
+      }
+    },
+    [actions.markRead, folderId, settings.markRead],
+  );
+
+  const openById = useCallback(
+    (id: string) => {
+      const item = items.find((candidate) => candidate.id === id);
+      if (item) openItem(item);
+    },
+    [items, openItem],
+  );
+
+  const openId = route.name === 'mail' ? route.conversationId : undefined;
+  const rowIndexOf = useCallback(
+    (id: string) => rows.findIndex((row) => row.type === 'item' && row.item.id === id),
+    [rows],
+  );
+  const scrollToIndex = useCallback(
+    (index: number) => {
+      virtualizer.scrollToIndex(index, { align: 'auto', behavior: 'auto' });
+    },
+    [virtualizer],
+  );
+  const listCursor = useListCursor(
+    {
+      itemIds: allLoadedIds,
+      openId,
+      selectedCount: selectedIds.size,
+      rowIndexOf,
+      scrollToIndex,
+      onSelectRange: selectRange,
+      onClearSelection: clearSelection,
+      onOpen: openById,
+    },
+    parentRef,
+  );
+
+  const applyAction = async (
+    label: string,
+    action: () => Promise<unknown>,
+    options?: { ids?: string[]; advance?: boolean; announcement?: string },
+  ) => {
     try {
       await action();
+      if (options?.advance && options.ids?.length) listCursor.advanceAfterMutation(options.ids);
       clearSelection();
       toast(label);
+      if (options?.announcement) setAnnouncement(options.announcement);
       await client.invalidateQueries({ queryKey: ['conversations'] });
     } catch (error) {
       toast(error instanceof Error ? error.message : t('Something went wrong.'), { tone: 'negative' });
     }
   };
 
-  const openItem = (item: ConversationSummary) => {
-    navigate(`/mail/${encodeURIComponent(folderId)}/${encodeURIComponent(item.id)}`);
-    if (settings.markRead === 'immediate') {
-      void actions.markRead.mutateAsync({ accountId: item.accountId, ids: [item.id], read: true });
-    }
+  const actionTargetIds = useCallback(() => {
+    if (selectedIds.size > 0) return [...selectedIds];
+    const current = listCursor.cursorId ?? openId;
+    return current ? [current] : [];
+  }, [listCursor.cursorId, openId, selectedIds]);
+
+  const replyToList = (kind: 'reply' | 'reply-all' | 'forward') => {
+    const currentId = listCursor.cursorId ?? openId;
+    const item = items.find((candidate) => candidate.id === currentId);
+    if (!item) return;
+    const accountEmail = account?.email.toLowerCase() ?? '';
+    const others = item.participants.filter((person) => person.email.toLowerCase() !== accountEmail);
+    const to = kind === 'reply' ? others.slice(0, 1) : kind === 'reply-all' ? others : [];
+    const subject = kind === 'forward'
+      ? `${t('Forward')}: ${item.subject}`
+      : item.subject.startsWith('Re:') ? item.subject : `Re: ${item.subject}`;
+    const draft: ComposerDraft = {
+      accountId: item.accountId || activeAccountId,
+      to,
+      cc: [],
+      bcc: [],
+      subject,
+      body: '',
+      attachments: [],
+      replyTo: item.id,
+      kind,
+    };
+    openComposer({ inline: true, sourceMessageId: item.id, draft });
   };
+
+  const archiveSelection = async () => {
+    const ids = actionTargetIds();
+    if (ids.length === 0) return false;
+    await applyAction(t('Archived'), () => actions.archive.mutateAsync({ accountId: activeAccountId, ids }), {
+      ids,
+      advance: true,
+      announcement: t('Archived. {count} left.', { count: Math.max(0, items.length - ids.length) }),
+    });
+    listCursor.focusList();
+    return true;
+  };
+
+  const deleteSelection = async () => {
+    const ids = actionTargetIds();
+    if (ids.length === 0) return false;
+    await applyAction(t('Deleted'), () => actions.remove.mutateAsync({ accountId: activeAccountId, ids }), {
+      ids,
+      advance: true,
+      announcement: t('Deleted. {count} left.', { count: Math.max(0, items.length - ids.length) }),
+    });
+    listCursor.focusList();
+    return true;
+  };
+
+  const markSelection = async (read: boolean) => {
+    const ids = actionTargetIds();
+    if (ids.length === 0) return false;
+    await applyAction(read ? t('Mark read') : t('Mark unread'), () => actions.markRead.mutateAsync({ accountId: activeAccountId, ids, read }));
+    listCursor.focusList();
+    return true;
+  };
+
+  const toggleFlagSelection = async () => {
+    const ids = actionTargetIds();
+    if (ids.length === 0) return false;
+    await applyAction(t('Flag'), () => actions.toggleFlag.mutateAsync({ accountId: activeAccountId, ids }));
+    listCursor.focusList();
+    return true;
+  };
+
+  const askAi = () => {
+    setAgentOpen(true);
+    return true;
+  };
+
+  useAction('next', (event) => listCursor.move(1, Boolean(event?.shiftKey)), { when: ['list'] });
+  useAction('previous', (event) => listCursor.move(-1, Boolean(event?.shiftKey)), { when: ['list'] });
+  useAction('open', () => {
+    const id = listCursor.cursorId;
+    if (!id) return false;
+    openById(id);
+    return true;
+  }, { when: ['list'] });
+  // Reader triage asks the still-mounted list to leave its cursor on the next row.
+  useAction('list-advance', () => {
+    const current = openId ?? listCursor.cursorId;
+    if (!current) return false;
+    listCursor.advanceAfterMutation([current]);
+    return true;
+  }, { when: ['list'] });
+  useAction('back', () => {
+    if (selectedIds.size > 0) {
+      clearSelection();
+      return true;
+    }
+    if (openId) {
+      navigate(`/mail/${encodeURIComponent(folderId)}`);
+      return true;
+    }
+    if (search) {
+      setSearch('');
+      setSearchMode(false);
+      return true;
+    }
+    if (searchMode) {
+      setSearchMode(false);
+      return true;
+    }
+    return false;
+  }, { when: ['list'] });
+  useAction('first', () => listCursor.first(), { when: ['list'] });
+  useAction('last', () => listCursor.last(), { when: ['list'] });
+  useAction('page-up', () => listCursor.page(-1), { when: ['list'] });
+  useAction('page-down', () => listCursor.page(1), { when: ['list'] });
+  useAction('select', () => {
+    const id = listCursor.cursorId;
+    if (!id) return false;
+    toggleSelected(id, 'toggle', allLoadedIds);
+    return true;
+  }, { when: ['list'] });
+  useAction('select-all', () => {
+    selectAll(allLoadedIds);
+    return true;
+  }, { when: ['list'] });
+  useAction('reply', () => { replyToList('reply'); return true; }, { when: ['list'] });
+  useAction('reply-all', () => { replyToList('reply-all'); return true; }, { when: ['list'] });
+  useAction('forward', () => { replyToList('forward'); return true; }, { when: ['list'] });
+  useAction('archive', () => archiveSelection(), { when: ['list'] });
+  useAction('delete', () => deleteSelection(), { when: ['list'] });
+  useAction('mark-read', () => markSelection(true), { when: ['list'] });
+  useAction('mark-unread', () => markSelection(false), { when: ['list'] });
+  useAction('flag', () => toggleFlagSelection(), { when: ['list'] });
+  useAction('move', () => {
+    const ids = actionTargetIds();
+    if (ids.length === 0) return false;
+    setMoveIds(ids);
+    setMoveOpen(true);
+    return true;
+  }, { when: ['list'] });
+  useAction('ask-ai', askAi, { when: ['list'] });
 
   const renderRow = (row: Row) => {
     if (row.type === 'group') {
@@ -186,11 +386,19 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
       <MessageRowView
         item={row.item}
         selected={selectedIds.has(row.item.id)}
+        cursor={listCursor.cursorId === row.item.id}
         compact={settings.density === 'compact'}
         focused={route.name === 'mail' && route.conversationId === row.item.id}
         allIds={allLoadedIds}
         onOpen={() => openItem(row.item)}
-        onSelect={(mode) => toggleSelected(row.item.id, mode, allLoadedIds)}
+        onSelect={(mode) => {
+          listCursor.setCursor(row.item.id);
+          toggleSelected(row.item.id, mode, allLoadedIds);
+        }}
+        onReply={(kind) => {
+          listCursor.setCursor(row.item.id);
+          replyToList(kind);
+        }}
         onArchive={() => void applyAction(t('Archived'), () => actions.archive.mutateAsync({ accountId: activeAccountId, ids: [row.item.id] }))}
         onDelete={() => void applyAction(t('Deleted'), () => actions.remove.mutateAsync({ accountId: activeAccountId, ids: [row.item.id] }))}
         onToggleRead={() => void applyAction(row.item.unreadCount > 0 ? t('Mark read') : t('Mark unread'), () => actions.markRead.mutateAsync({ accountId: activeAccountId, ids: [row.item.id], read: row.item.unreadCount > 0 }))}
@@ -358,13 +566,24 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
         </div>
       ) : null}
 
-      <div ref={parentRef} className="min-h-0 flex-1 overflow-y-auto" role="listbox" aria-label={folderLabel} onScroll={() => {
-        const element = parentRef.current;
-        if (!element || isSearch) return;
-        if (element.scrollHeight - element.scrollTop - element.clientHeight < 800 && listQuery.hasNextPage && !listQuery.isFetchingNextPage) {
-          void listQuery.fetchNextPage();
-        }
-      }}>
+      <div className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</div>
+
+      <div
+        ref={parentRef}
+        className="min-h-0 flex-1 overflow-y-auto outline-none"
+        role="listbox"
+        aria-label={folderLabel}
+        aria-activedescendant={listCursor.cursorId ? `message-row-${listCursor.cursorId}` : undefined}
+        tabIndex={0}
+        data-mail-list
+        onScroll={() => {
+          const element = parentRef.current;
+          if (!element || isSearch) return;
+          if (element.scrollHeight - element.scrollTop - element.clientHeight < 800 && listQuery.hasNextPage && !listQuery.isFetchingNextPage) {
+            void listQuery.fetchNextPage();
+          }
+        }}
+      >
         <PullIndicator
           state={pullToRefresh}
           label={pullToRefresh.refreshing ? t('Syncing…') : pullToRefresh.armed ? t('Release to refresh') : t('Pull to refresh')}
@@ -426,6 +645,32 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
           </div>
         ) : null}
       </div>
+
+      <Dialog open={moveOpen} onOpenChange={setMoveOpen}>
+        <DialogContent width={420}>
+          <DialogHeader title={t('Move to…')} onClose={() => setMoveOpen(false)} closeLabel={t('Close')} />
+          <div className="space-y-1 px-4 py-3">
+            {moveTargets.map((target) => (
+              <button
+                key={target.id}
+                type="button"
+                onClick={() => {
+                  const ids = moveIds;
+                  setMoveOpen(false);
+                  if (ids.length === 0) return;
+                  void applyAction(t('Moved'), () => actions.move.mutateAsync({ accountId: activeAccountId, ids, folderId: target.id }), {
+                    ids,
+                    advance: true,
+                  });
+                }}
+                className="flex h-9 w-full items-center rounded-md px-2 text-start text-sm hover:bg-surface-hover"
+              >
+                {t(target.name)}
+              </button>
+            ))}
+          </div>
+        </DialogContent>
+      </Dialog>
     </section>
   );
 }

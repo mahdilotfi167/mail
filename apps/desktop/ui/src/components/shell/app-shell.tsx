@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { useApp } from '@/app/app-context';
+import { useRunAction } from '@/app/actions';
 import { useSettings } from '@/app/settings-context';
 import { useRoute } from '@/router';
 import { useI18n } from '@/i18n/i18n';
@@ -27,8 +29,31 @@ import { cn } from '@/lib/utils';
 import { openMessageWindow } from '@/api/windows';
 import { isTauri } from '@/api/native';
 import { mailCommand } from '@/api/client';
-import { useBootstrap, useMessageActions } from '@/data/hooks';
-import { useQueryClient } from '@tanstack/react-query';
+import type { SyncState } from '@/api/types';
+import { useBootstrap } from '@/data/hooks';
+
+interface SyncEventPayload {
+  status: SyncState['status'];
+  lastSyncedAt?: number | null;
+  changedFolders: string[];
+  newCount: number;
+  stream?: SyncState['stream'];
+}
+
+function syncStatusMessage(status: SyncState['status'], t: (key: string) => string): string {
+  switch (status) {
+    case 'syncing':
+      return t('Syncing…');
+    case 'offline':
+      return t('Offline');
+    case 'paused':
+      return t('Sync paused');
+    case 'error':
+      return t('Failed');
+    default:
+      return t('Up to date');
+  }
+}
 
 function useMediaQuery(query: string): boolean {
   const [matches, setMatches] = useState(() => (typeof window === 'undefined' ? false : window.matchMedia(query).matches));
@@ -55,11 +80,55 @@ export function AppShell() {
     openComposer,
     activeAccountId,
     accounts,
+    applySync,
   } = useApp();
   const { t } = useI18n();
   const { toast } = useApp();
+  const runAction = useRunAction();
+  const queryClient = useQueryClient();
   const narrow = useMediaQuery('(max-width: 1199px)');
   const medium = useMediaQuery('(max-width: 1439px)');
+  const openConversationId = route.name === 'mail' ? route.conversationId : undefined;
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    void import('@tauri-apps/api/event').then(({ listen }) => {
+      void listen<SyncEventPayload>('mailagent://sync', (event) => {
+        const payload = event.payload;
+        applySync({
+          status: payload.status,
+          message: syncStatusMessage(payload.status, t),
+          lastSyncedAt: payload.lastSyncedAt ? new Date(payload.lastSyncedAt).toISOString() : undefined,
+          stream: payload.stream,
+        });
+        if (payload.changedFolders.length === 0) return;
+        void queryClient.invalidateQueries({ queryKey: ['conversations'] });
+        void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+        if (openConversationId) {
+          void queryClient.invalidateQueries({ queryKey: ['conversation'] });
+        }
+      }).then((dispose) => {
+        unlisten = dispose;
+      });
+    });
+    return () => unlisten?.();
+  }, [applySync, openConversationId, queryClient, t]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    void import('@tauri-apps/api/event').then(({ listen }) => {
+      void listen<string>('mailagent://open-conversation', (event) => {
+        const conversationId = event.payload;
+        if (typeof conversationId !== 'string' || !conversationId) return;
+        window.location.hash = `/mail/f-inbox/${encodeURIComponent(conversationId)}`;
+      }).then((dispose) => {
+        unlisten = dispose;
+      });
+    });
+    return () => unlisten?.();
+  }, []);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -67,12 +136,14 @@ export function AppShell() {
     void import('@tauri-apps/api/event').then(({ listen }) => {
       void listen<string>('mailagent://shell-intent', (event) => {
         if (event.payload === 'new-message') document.dispatchEvent(new CustomEvent('mailagent:compose-new'));
+        else if (event.payload === 'open-inbox') window.location.hash = '/mail/f-inbox';
         else if (event.payload === 'pause-sync') void mailCommand('sync_action', { action: 'pause' }).then(() => toast(t('Sync paused')));
         else if (event.payload === 'pause-automations') toast(t('Pause automations'));
+        else runAction(event.payload, route.name === 'mail' ? (route.conversationId ? 'reader' : 'list') : 'global');
       }).then((dispose) => { unlisten = dispose; });
     });
     return () => unlisten?.();
-  }, [toast, t]);
+  }, [route, runAction, toast, t]);
 
   if (!ready && !error) {
     return <BootScreen label={t('Loading')} />;
@@ -274,23 +345,11 @@ function readComposerInitial() {
 }
 
 function MailCommands({ accountId, openComposer }: { accountId: string; openComposer: ReturnType<typeof useApp>['openComposer'] }) {
-  const route = useRoute();
-  const { toast } = useApp();
-  const actions = useMessageActions();
-  const client = useQueryClient();
-
   useEffect(() => {
     const compose = () => {
       openComposer({
         draft: { accountId, to: [], cc: [], bcc: [], subject: '', body: '', attachments: [], kind: 'new' },
       });
-    };
-    const archive = async () => {
-      if (route.name !== 'mail' || !route.conversationId) return;
-      await actions.archive.mutateAsync({ accountId, ids: [route.conversationId] });
-      toast('Archived', { actionLabel: 'Undo' });
-      await client.invalidateQueries({ queryKey: ['conversations'] });
-      window.location.hash = `/mail/${encodeURIComponent(route.folderId)}`;
     };
     const openWindow = (event: Event) => {
       const messageId = (event as CustomEvent<string>).detail;
@@ -299,15 +358,13 @@ function MailCommands({ accountId, openComposer }: { accountId: string; openComp
     };
     document.addEventListener('mailagent:compose-new', compose);
     document.addEventListener('mailagent:open-composer', compose);
-    document.addEventListener('mailagent:archive-current', archive);
     document.addEventListener('mailagent:open-window', openWindow as EventListener);
     return () => {
       document.removeEventListener('mailagent:compose-new', compose);
       document.removeEventListener('mailagent:open-composer', compose);
-      document.removeEventListener('mailagent:archive-current', archive);
       document.removeEventListener('mailagent:open-window', openWindow as EventListener);
     };
-  }, [accountId, actions, client, openComposer, route, toast]);
+  }, [accountId, openComposer]);
 
   return null;
 }

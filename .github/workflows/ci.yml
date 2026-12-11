@@ -180,6 +180,9 @@ jobs:
       - name: Design token check
         run: npm run lint:tokens --workspace apps/desktop/ui
 
+      - name: Capability check
+        run: node apps/desktop/scripts/check-capabilities.mjs
+
       - name: Unit tests
         run: npm run test --workspace apps/desktop/ui
 

@@ -6,6 +6,8 @@ import type {
   ComposerDraft,
   ConversationSort,
   MailRequest,
+  ProviderKind,
+  ProviderSaveInput,
   Settings,
   Task,
 } from '@/api/types';
@@ -23,6 +25,7 @@ export const queryKeys = {
   agent: ['agent'] as const,
   activity: ['activity'] as const,
   automations: ['automations'] as const,
+  providers: ['providers'] as const,
 };
 
 export function useBootstrap() {
@@ -166,6 +169,28 @@ export function useActivity() {
 
 export function useAutomations() {
   return useQuery({ queryKey: queryKeys.automations, queryFn: () => mailCommand('list_automations', {}) });
+}
+
+export function useProviderList() {
+  return useQuery({ queryKey: queryKeys.providers, queryFn: () => mailCommand('provider_list', {}) });
+}
+
+export function useProviderActions() {
+  const client = useQueryClient();
+  const refresh = () => {
+    void client.invalidateQueries({ queryKey: queryKeys.providers });
+    void client.invalidateQueries({ queryKey: queryKeys.bootstrap });
+  };
+  return {
+    save: useMutation({ mutationFn: (profile: ProviderSaveInput) => mailCommand('provider_save', { profile }), onSuccess: refresh }),
+    remove: useMutation({ mutationFn: (kind: ProviderKind) => mailCommand('provider_remove', { kind }), onSuccess: refresh }),
+    select: useMutation({ mutationFn: (kind: ProviderKind | null) => mailCommand('provider_select', { kind }), onSuccess: refresh }),
+    test: useMutation({ mutationFn: (kind: ProviderKind) => mailCommand('provider_test', { kind }) }),
+    models: useMutation({ mutationFn: (kind: ProviderKind) => mailCommand('provider_models', { kind }) }),
+    authStart: useMutation({ mutationFn: (kind: ProviderKind) => mailCommand('provider_auth_start', { kind }) }),
+    authStatus: useMutation({ mutationFn: (kind: ProviderKind) => mailCommand('provider_auth_status', { kind }) }),
+    authCancel: useMutation({ mutationFn: (kind: ProviderKind) => mailCommand('provider_auth_cancel', { kind }), onSuccess: refresh }),
+  };
 }
 
 function useInvalidate() {

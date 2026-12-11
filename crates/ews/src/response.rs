@@ -554,6 +554,76 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
+/// The subscription id from a `Subscribe` response.
+pub fn parse_subscription_id(root: &XmlNode) -> Result<String, MailError> {
+    root.descendant("SubscriptionId")
+        .map(|node| node.text.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .ok_or(MailError::Missing("SubscriptionId"))
+}
+
+/// Parse all events in one `GetStreamingEventsResponse` document.
+///
+/// Unknown event elements are ignored on purpose: a newer Exchange may add
+/// events and an older client must keep working.
+pub fn parse_streaming_events(root: &XmlNode) -> Vec<StreamEvent> {
+    let mut events = Vec::new();
+    let folder = |node: &XmlNode, name: &str| {
+        node.descendant(name)
+            .and_then(|folder| folder.attr("Id"))
+            .map(str::to_owned)
+    };
+    let item = |node: &XmlNode| {
+        node.descendant("ItemId")
+            .and_then(|item| item.attr("Id"))
+            .map(str::to_owned)
+            .unwrap_or_default()
+    };
+
+    for node in root.descendants_named("NewMailEvent") {
+        events.push(StreamEvent::NewMail {
+            item_id: item(node),
+            folder_id: folder(node, "ParentFolderId"),
+        });
+    }
+    for node in root.descendants_named("CreatedEvent") {
+        events.push(StreamEvent::Created {
+            item_id: item(node),
+            folder_id: folder(node, "ParentFolderId"),
+        });
+    }
+    for node in root.descendants_named("ModifiedEvent") {
+        events.push(StreamEvent::Modified {
+            item_id: item(node),
+            folder_id: folder(node, "ParentFolderId"),
+        });
+    }
+    for node in root.descendants_named("DeletedEvent") {
+        events.push(StreamEvent::Deleted {
+            item_id: item(node),
+            folder_id: folder(node, "ParentFolderId"),
+        });
+    }
+    for node in root.descendants_named("MovedEvent") {
+        events.push(StreamEvent::Moved {
+            item_id: item(node),
+            old_folder_id: folder(node, "OldParentFolderId"),
+            new_folder_id: folder(node, "NewParentFolderId"),
+        });
+    }
+    if !root.descendants_named("StatusEvent").is_empty() {
+        events.push(StreamEvent::Status);
+    }
+    let closed = root
+        .descendant("ConnectionStatus")
+        .map(|node| node.text.trim().eq_ignore_ascii_case("Closed"))
+        .unwrap_or(false);
+    if closed {
+        events.push(StreamEvent::Closed);
+    }
+    events
+}
+
 #[cfg(test)]
 mod sync_tests {
     use super::*;

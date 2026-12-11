@@ -51,7 +51,7 @@ export function ApprovalApp() {
   }
 
   return (
-    <main className="h-full bg-surface-default-primary">
+    <main data-approval className="h-full bg-surface-default-primary">
       <ApprovalSheet
         approval={approval}
         index={pending?.index ?? 0}

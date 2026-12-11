@@ -345,7 +345,7 @@ async fn read_bounded(
     Ok(body)
 }
 
-fn ntlm_challenge(headers: &HeaderMap) -> Result<Vec<u8>, MailError> {
+pub(crate) fn ntlm_challenge(headers: &HeaderMap) -> Result<Vec<u8>, MailError> {
     for value in headers.get_all(WWW_AUTHENTICATE) {
         let Ok(value) = value.to_str() else {
             continue;

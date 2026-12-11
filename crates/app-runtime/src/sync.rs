@@ -37,8 +37,8 @@ use mail_agent_ews::{
     ItemShape, MailError, Mailbox, SyncItemsResult, Traversal,
 };
 use mail_agent_store::{
-    AttachmentRecord, CURRENT_BODY_VERSION, FolderRecord, ItemRecord, MessageBody, Participant,
-    Store, StoreError, SyncBatch, SyncChange, SyncOutcome, SyncScope, now_millis,
+    AttachmentRecord, CURRENT_BODY_VERSION, FolderRecord, ItemRecord, MessageBody, NewMailRef,
+    Participant, Store, StoreError, SyncBatch, SyncChange, SyncOutcome, SyncScope, now_millis,
 };
 
 use crate::presentation;
@@ -56,18 +56,36 @@ const MAX_PAGES: u32 = 10_000;
 /// its mailbox state). Create an engine for the duration of a sync request:
 ///
 /// ```ignore
-/// let mut sync = SyncEngine::new(&mut mailbox.client, &mailbox.store);
+/// let mut sync = SyncEngine::new(&mut client, &mailbox.store);
 /// let hierarchy = sync.sync_hierarchy().await?;
 /// let inbox = sync.sync_folder(&inbox_id).await?;
 /// ```
 pub struct SyncEngine<'a> {
     client: &'a mut EwsClient,
     store: &'a Store,
+    /// When set, only this folder may produce `new_unread`, and mail from the
+    /// account's own address is ignored. The runtime sets the Inbox here.
+    new_mail_filter: Option<(String, String)>,
 }
 
 impl<'a> SyncEngine<'a> {
     pub fn new(client: &'a mut EwsClient, store: &'a Store) -> Self {
-        Self { client, store }
+        Self {
+            client,
+            store,
+            new_mail_filter: None,
+        }
+    }
+
+    /// Restrict new-mail reporting to one folder and drop the account's own
+    /// address. The store still decides whether an item is genuinely new.
+    pub fn with_new_mail_filter(
+        mut self,
+        folder_id: impl Into<String>,
+        own_address: impl Into<String>,
+    ) -> Self {
+        self.new_mail_filter = Some((folder_id.into(), own_address.into()));
+        self
     }
 
     pub fn client(&self) -> &EwsClient {
@@ -129,6 +147,7 @@ impl<'a> SyncEngine<'a> {
                 expected_state: used.clone(),
                 next_state: next_state.clone(),
                 changes,
+                report_new_unread: false,
             };
             summary.absorb(self.store.apply_sync_batch(&batch)?);
 
@@ -169,6 +188,9 @@ impl<'a> SyncEngine<'a> {
         let is_drafts = is_drafts_folder(folder.as_ref(), folder_id);
         let mut summary = SyncSummary::new(scope.clone());
         let mut expected = self.expected_state(&scope)?;
+        // A restart replays the full journal. Even its later pages must not be
+        // mistaken for mail that arrived now.
+        let mut suppress_new_unread = false;
 
         loop {
             let used = expected.clone();
@@ -182,6 +204,7 @@ impl<'a> SyncEngine<'a> {
                 Err(error) if is_invalid_sync_state(&error) && used.is_some() => {
                     self.reset_cursor(&scope, used.as_deref())?;
                     summary.restarted_from_invalid_state = true;
+                    suppress_new_unread = true;
                     expected = None;
                     continue;
                 }
@@ -203,6 +226,7 @@ impl<'a> SyncEngine<'a> {
                 expected_state: used.clone(),
                 next_state: next_state.clone(),
                 changes,
+                report_new_unread: used.is_some() && !suppress_new_unread,
             };
             summary.absorb(self.store.apply_sync_batch(&batch)?);
 
@@ -218,6 +242,21 @@ impl<'a> SyncEngine<'a> {
             if delta.includes_last_item_in_range {
                 break;
             }
+        }
+
+        // The store reports candidates inside the transaction; folder and
+        // sender policy belongs to the runtime and is applied here.
+        if let Some((folder, own_address)) = &self.new_mail_filter {
+            if folder != folder_id {
+                summary.new_unread.clear();
+            } else {
+                summary
+                    .new_unread
+                    .retain(|mail| !mail.sender_address.eq_ignore_ascii_case(own_address));
+            }
+        }
+        if summary.restarted_from_invalid_state {
+            summary.new_unread.clear();
         }
 
         Ok(summary)
@@ -295,48 +334,46 @@ impl<'a> SyncEngine<'a> {
     // Bodies on demand
     // -----------------------------------------------------------------
 
+    /// Fetch one raw message detail from Exchange.
+    ///
+    /// This is the only part of body loading that needs the EWS client. The
+    /// caller can drop its client lock as soon as this returns and run
+    /// [`prepare_details_off_thread`] without holding it.
+    pub async fn fetch_item_details(&mut self, item_id: &str) -> Result<Option<Item>, SyncError> {
+        Ok(self
+            .client
+            .get_item(&ItemId::new(item_id), ItemShape::message_detail())
+            .await?)
+    }
+
     /// Fetch one message's details and persist them, always going to Exchange.
     ///
     /// One `GetItem` returns the full body, the unique body, recipients,
     /// `Reply-To` and attachment metadata. They are written in one transaction
     /// with the body so the reader never sees half a message.
+    ///
+    /// Production reads use [`crate::Mailbox::ensure_body`], which releases the
+    /// EWS client lock between the fetch and the CPU sanitize step. This method
+    /// keeps the same sequence for tests and callers that already own the
+    /// engine.
     pub async fn fetch_details(&mut self, item_id: &str) -> Result<Option<MessageBody>, SyncError> {
-        let item = self
-            .client
-            .get_item(&ItemId::new(item_id), ItemShape::message_detail())
-            .await?;
-        let Some(item) = item else {
-            return Ok(None);
-        };
-        let Some(body) = details_body(item_id, &item) else {
-            return Ok(None);
-        };
-
-        let existing = self.store.get_item(item_id)?;
-        let mut header = item_record(
-            &item,
-            existing
-                .as_ref()
-                .map(|row| row.folder_id.as_str())
-                .unwrap_or_default(),
-            existing.as_ref().is_some_and(|row| row.is_draft),
-        );
-        // The list preview must come from the unique part, not from a quoted
-        // "From: … Sent: …" block or an old server preview.
-        if let Some(unique) = body
-            .unique_text
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-        {
-            header.preview = Some(presentation::preview_from_text(unique, 180));
-        } else if let Some(subject) = presentation::forwarded_subject(body.parts_json.as_deref()) {
-            // A forward with nothing written in it: show what was forwarded.
-            header.preview = Some(presentation::preview_from_text(&subject, 180));
+        for _ in 0..2 {
+            let item = self.fetch_item_details(item_id).await?;
+            let Some(item) = item else {
+                return Ok(None);
+            };
+            let existing = self.store.get_item(item_id)?;
+            let Some(prepared) = prepare_details_off_thread(item_id.to_owned(), item, existing)
+                .await
+                .map_err(|_| SyncError::Sanitizer)?
+            else {
+                return Ok(None);
+            };
+            if commit_details(self.store, &prepared)? {
+                return Ok(Some(prepared.body));
+            }
         }
-        let attachments: Vec<AttachmentRecord> =
-            item.attachments.iter().map(attachment_record).collect();
-        self.store.put_details(&header, &body, &attachments)?;
-        Ok(Some(body))
+        Err(SyncError::StaleDetails)
     }
 
     /// Return the cached details, or fetch them once when missing or stale.
@@ -432,7 +469,9 @@ impl<'a> SyncEngine<'a> {
 
         let mut changes = Vec::with_capacity(records.len() + delta.deleted_ids.len());
         for record in records {
-            changes.push(SyncChange::ItemUpserted { item: record });
+            changes.push(SyncChange::ItemUpserted {
+                item: Box::new(record),
+            });
         }
 
         for id in &delta.deleted_ids {
@@ -456,6 +495,130 @@ impl<'a> SyncEngine<'a> {
     }
 }
 
+/// CPU-only output of one detail fetch, produced before the write transaction.
+pub(crate) struct PreparedDetails {
+    pub(crate) header: ItemRecord,
+    pub(crate) body: MessageBody,
+    pub(crate) attachments: Vec<AttachmentRecord>,
+    /// Revision returned by Exchange. The write is skipped when the stored row
+    /// has moved on, for example because a newer sync changed the read flag.
+    expected_change_key: Option<String>,
+}
+
+/// Sanitizing is CPU-bound and can recurse deeply on hostile HTML. Run it on a
+/// dedicated thread with a 4 MiB stack so it cannot exhaust the async worker
+/// stack, and so a stack overflow cannot take down a runtime worker. This is
+/// the safety net from the security plan (task 1.7); the limits in the
+/// sanitizer remain the primary defense.
+///
+/// `tokio::task::spawn_blocking` does not expose a stack size, so this uses a
+/// standard thread with [`std::thread::Builder::stack_size`] and awaits its
+/// result through a oneshot channel.
+const SANITIZER_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Sanitize and prepare one fetched item on a dedicated 4 MiB-stack thread.
+///
+/// The EWS client must already be released by the caller. The item and the old
+/// row are moved into the thread; no mailbox or store lock is held there.
+pub(crate) async fn prepare_details_off_thread(
+    item_id: String,
+    item: Item,
+    existing: Option<ItemRecord>,
+) -> Result<Option<PreparedDetails>, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("mail-sanitize".to_owned())
+        .stack_size(SANITIZER_STACK_BYTES)
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prepare_details(&item_id, &item, existing.as_ref())
+            }))
+            .map_err(|_| "The message body could not be processed".to_owned());
+            let _ = sender.send(result);
+        })
+        .map_err(|_| "Could not start the message processor".to_owned())?;
+    match receiver.await {
+        Ok(result) => result,
+        Err(_) => Err("The message processor stopped".to_owned()),
+    }
+}
+
+/// Pure conversion from an EWS item to the stored body, header and attachments.
+fn prepare_details(
+    item_id: &str,
+    item: &Item,
+    existing: Option<&ItemRecord>,
+) -> Option<PreparedDetails> {
+    let body = details_body(item_id, item)?;
+    let mut header = item_record(
+        item,
+        existing
+            .map(|row| row.folder_id.as_str())
+            .unwrap_or_default(),
+        existing.is_some_and(|row| row.is_draft),
+    );
+    // A detail fetch may omit a field the header already knows. Keep the known
+    // value both in the stored row and in the revision guard, so a missing
+    // field never looks like a conflicting update.
+    if item.is_read.is_none() {
+        header.is_read = existing.is_some_and(|row| row.is_read);
+    }
+    if header.received_at.is_none() {
+        header.received_at = existing.and_then(|row| row.received_at);
+    }
+    if header.subject.trim().is_empty()
+        && let Some(row) = existing
+    {
+        header.subject = row.subject.clone();
+    }
+    if header.conversation_id.is_none()
+        && let Some(row) = existing
+    {
+        header.conversation_id = row.conversation_id.clone();
+    }
+    if header.sender.is_none()
+        && let Some(row) = existing
+    {
+        header.sender = row.sender.clone();
+    }
+    if header.change_key.is_none()
+        && let Some(row) = existing
+    {
+        header.change_key = row.change_key.clone();
+    }
+    // The list preview must come from the unique part, not from a quoted
+    // "From: … Sent: …" block or an old server preview.
+    if let Some(unique) = body
+        .unique_text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        header.preview = Some(presentation::preview_from_text(unique, 180));
+    } else if let Some(subject) = presentation::forwarded_subject(body.parts_json.as_deref()) {
+        // A forward with nothing written in it: show what was forwarded.
+        header.preview = Some(presentation::preview_from_text(&subject, 180));
+    }
+    let attachments: Vec<AttachmentRecord> =
+        item.attachments.iter().map(attachment_record).collect();
+    Some(PreparedDetails {
+        header,
+        body,
+        attachments,
+        expected_change_key: item.id.change_key.as_ref().map(|key| key.0.clone()),
+    })
+}
+
+/// Commit prepared details atomically. Returns `false` when a newer sync won
+/// the race, in which case nothing was written.
+pub(crate) fn commit_details(store: &Store, prepared: &PreparedDetails) -> Result<bool, SyncError> {
+    Ok(store.put_details_if_current(
+        prepared.expected_change_key.as_deref(),
+        &prepared.header,
+        &prepared.body,
+        &prepared.attachments,
+    )?)
+}
+
 /// Counts from one complete scope sync (all EWS pages).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncSummary {
@@ -469,6 +632,10 @@ pub struct SyncSummary {
     pub next_state: String,
     /// True when `ErrorInvalidSyncStateData` forced a clean restart.
     pub restarted_from_invalid_state: bool,
+    /// Genuinely new unread mail discovered in this scope, when reporting was
+    /// enabled. Empty for the first sync of a scope.
+    #[serde(default)]
+    pub new_unread: Vec<NewMailRef>,
 }
 
 impl SyncSummary {
@@ -482,6 +649,7 @@ impl SyncSummary {
             deleted_folders: 0,
             next_state: String::new(),
             restarted_from_invalid_state: false,
+            new_unread: Vec::new(),
         }
     }
 
@@ -490,6 +658,7 @@ impl SyncSummary {
         self.deleted_items += outcome.deleted_items;
         self.upserted_folders += outcome.upserted_folders;
         self.deleted_folders += outcome.deleted_folders;
+        self.new_unread.extend(outcome.new_unread);
     }
 
     pub fn total_changes(&self) -> u32 {
@@ -541,6 +710,10 @@ pub enum SyncError {
         state: String,
     },
     InvalidFolderId,
+    /// The sanitizer thread could not process the body.
+    Sanitizer,
+    /// A newer sync changed the item while its body was being prepared.
+    StaleDetails,
 }
 
 impl SyncError {
@@ -590,6 +763,10 @@ impl fmt::Display for SyncError {
                 "sync for {scope} did not advance past state {state:?}"
             ),
             Self::InvalidFolderId => formatter.write_str("the folder id is empty"),
+            Self::Sanitizer => formatter.write_str("the message body could not be processed"),
+            Self::StaleDetails => {
+                formatter.write_str("the message changed while its body was loading")
+            }
         }
     }
 }
@@ -703,6 +880,7 @@ fn details_body(item_id: &str, item: &Item) -> Option<MessageBody> {
                     split: "none".to_owned(),
                     quoted: Vec::new(),
                     forwarded: None,
+                    simplified: false,
                 }
             } else {
                 presentation::StoredMailParts {
@@ -713,6 +891,7 @@ fn details_body(item_id: &str, item: &Item) -> Option<MessageBody> {
                         headers: presentation::StoredQuotedHeaders::default(),
                     }],
                     forwarded: None,
+                    simplified: false,
                 }
             };
             Some(MessageBody {
@@ -1005,6 +1184,17 @@ mod tests {
         }
         .expect("cached body");
         assert_eq!(cached, body);
+
+        // A cached body from an older reader contract is fetched again.
+        let mut stale = cached.clone();
+        stale.version = CURRENT_BODY_VERSION - 1;
+        store.put_body(&stale).expect("store stale body");
+        let refetched = {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.ensure_body(&item.id).await.expect("refetched body")
+        }
+        .expect("refetched body");
+        assert_eq!(refetched.version, CURRENT_BODY_VERSION);
     }
 
     #[tokio::test]
@@ -1122,6 +1312,63 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn new_unread_reports_late_inbox_mail_only() {
+        let (server, mut client, store) = engine().await;
+        let inbox = client
+            .get_folder(FolderRef::distinguished("inbox"))
+            .await
+            .expect("inbox folder");
+        let inbox_id = inbox.id.as_str().to_owned();
+
+        let first = {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
+            sync.sync_distinguished_folder("inbox")
+                .await
+                .expect("first sync")
+        };
+        assert!(
+            first.new_unread.is_empty(),
+            "first sync must not produce a new-mail burst"
+        );
+
+        server.exchange().deliver_message(
+            "inbox",
+            "Arrived after the first sync",
+            "2026-12-09T11:00:00Z",
+        );
+
+        // Mail from the account's own address never alerts.
+        let own = {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "LATE@example.test");
+            sync.sync_folder(&inbox_id).await.expect("own mail sync")
+        };
+        assert!(own.new_unread.is_empty());
+
+        server
+            .exchange()
+            .deliver_message("inbox", "Second alert", "2026-12-09T11:05:00Z");
+        let second = {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
+            sync.sync_folder(&inbox_id).await.expect("delta sync")
+        };
+        assert_eq!(second.new_unread.len(), 1);
+        assert_eq!(second.new_unread[0].subject, "Second alert");
+        assert_eq!(second.new_unread[0].folder_id, inbox_id);
+        assert_eq!(second.new_unread[0].sender_address, "late@example.test");
+
+        // Already stored mail is not new on the next pass.
+        let third = {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
+            sync.sync_folder(&inbox_id).await.expect("idle sync")
+        };
+        assert!(third.new_unread.is_empty());
     }
 
     #[tokio::test]

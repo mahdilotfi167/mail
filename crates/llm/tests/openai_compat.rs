@@ -6,7 +6,7 @@ use agent_api::{
     ChatMessage, ChatModel, ChatRequest, FinishReason, Part, Role, ToolCall, ToolCallId, ToolSpec,
 };
 use futures::StreamExt;
-use mail_agent_llm::{OpenAiCompatConfig, OpenAiCompatModel};
+use mail_agent_llm::{OpenAiCompatConfig, OpenAiCompatModel, RedactingModel};
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -227,6 +227,31 @@ async fn streams_text_tool_calls_usage_and_request_headers() {
     assert!(captured.contains("\"tool_call_id\":\"call-old\""));
     assert!(captured.contains("\"tools\""));
     assert!(captured.contains("search_mail"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redaction_happens_before_the_wire_body() {
+    let (addr, request_rx) =
+        serve(200, vec![(Duration::ZERO, "data: [DONE]\n\n".to_string())]).await;
+    let mut request = request();
+    request.system = Some("The mailbox password: hunter2".into());
+    request.messages.push(ChatMessage::user_text(
+        "Card 4111 1111 1111 1111 and token sk-abcdefghijklmnopqrstuvwxyz",
+    ));
+    let model = RedactingModel::new(model(addr));
+    let mut stream = model
+        .stream(request, CancellationToken::new())
+        .await
+        .unwrap();
+    while stream.next().await.is_some() {}
+
+    let captured = request_rx.await.unwrap();
+    assert!(!captured.contains("hunter2"));
+    assert!(!captured.contains("4111 1111 1111 1111"));
+    assert!(!captured.contains("sk-abcdefghijklmnopqrstuvwxyz"));
+    assert!(captured.contains("[hidden: password]"));
+    assert!(captured.contains("[hidden: card number]"));
+    assert!(captured.contains("[hidden: token]"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

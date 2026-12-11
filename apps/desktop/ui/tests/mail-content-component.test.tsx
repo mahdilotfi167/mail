@@ -182,4 +182,18 @@ describe('MailContent', () => {
     );
     await waitFor(() => expect(loadRemoteImages).toHaveBeenCalledWith('m-1', ['https://tracker.example/pixel.gif']));
   });
+
+  it('shows the simplified notice for a flattened body', () => {
+    const { container } = render(
+      <Providers>
+        <MailContent
+          {...baseProps}
+          content={{ ...content('<p>Plain body</p>'), simplified: true }}
+        />
+      </Providers>,
+    );
+    const host = container.querySelector('[data-mail-simplified="true"]');
+    expect(host).toBeTruthy();
+    expect(host?.querySelector('[role="status"]')?.textContent).toContain('too complex');
+  });
 });

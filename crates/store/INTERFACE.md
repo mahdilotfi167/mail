@@ -52,7 +52,7 @@ Records and enums are `serde` types with `snake_case` field names:
 ```text
 FolderRecord, ItemRecord, MessageBody, AttachmentRecord, Participant
 SearchQuery, SearchHit, SearchResult
-SyncScope, SyncCursor, SyncBatch, SyncChange, SyncOutcome
+SyncScope, SyncCursor, SyncBatch, SyncChange, SyncOutcome, NewMailRef
 OutboxDraft, OutboxEntry, OutboxStatus, EnqueueOutcome
 ConflictDraft, ConflictRecord, ConflictStatus, ConflictResolution
 ```
@@ -80,6 +80,9 @@ store.delete_item(item_id)?;
 
 store.put_body(&body)?;                // replaces body + rebuilds FTS
 store.get_body(item_id)?;
+store.put_details(&item, &body, &attachments)?; // header + body + metadata, one transaction
+// Commit a detail fetch only if the row still has the fetched revision.
+store.put_details_if_current(Some(change_key), &item, &body, &attachments)?;
 store.replace_attachments(item_id, &attachments)?;
 store.list_attachments(item_id)?;
 ```
@@ -135,20 +138,30 @@ let batch = SyncBatch {
     expected_state: cursor.map(|c| c.state), // None means "no cursor yet"
     next_state: server.next_sync_state,
     changes: vec![
-        SyncChange::ItemUpserted { item },
+        SyncChange::ItemUpserted { item: Box::new(item) },
         SyncChange::ItemDeleted { item_id },
         // FolderUpserted / FolderDeleted for the hierarchy scope
     ],
+    // Ask for new-unread refs. Off for a first sync or a cursor restart.
+    report_new_unread: true,
 };
 let outcome = store.apply_sync_batch(&batch)?;
+// outcome.new_unread holds items absent before this transaction, unread and
+// not drafts. The runtime filters folder and sender policy.
 ```
+
+`NewMailRef` is a small plain-text descriptor (`item_id`, `folder_id`,
+`conversation_id`, sender, subject, a preview capped at 200 characters, and
+`received_at_ms`). It never carries HTML or attachment data.
 
 `apply_sync_batch` is one transaction:
 
 1. It reads the stored cursor and compares it with `expected_state`.
 2. A mismatch returns `StoreError::SyncCursorConflict` and writes nothing.
 3. All upserts/deletes are applied.
-4. `next_state` is written with the same commit.
+4. New unread items are collected in the same transaction when
+   `report_new_unread` is set and the scope already had a cursor.
+5. `next_state` is written with the same commit.
 
 Use `clear_sync_cursor` for one scope or `clear_all_sync_cursors()` after
 `ErrorInvalidSyncStateData`; the next sync then performs a full enumeration.

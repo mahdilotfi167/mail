@@ -178,12 +178,14 @@ export const settings: Settings = {
   notificationPreview: true,
   agentInstructions: 'Be concise. Never send mail without approval.',
   triage: true,
-  aiMode: 'local',
+  hideSecrets: true,
   providers: [
     { id: 'prov-local', name: 'Ollama', kind: 'local', model: 'llama3.3', configured: true },
     { id: 'prov-cloud', name: 'OpenRouter', kind: 'openrouter', model: 'anthropic/claude-sonnet-4', configured: true },
   ],
   defaultModel: 'llama3.3',
+  shortcutScheme: 'standard',
+  singleKeyShortcuts: true,
 };
 
 export const tasks: Task[] = [

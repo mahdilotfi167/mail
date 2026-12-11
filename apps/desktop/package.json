@@ -9,6 +9,7 @@
     "package:linux": "bash scripts/package-linux.sh",
     "smoke:native": "bash scripts/native-smoke.sh",
     "check:config": "tauri info",
-    "check:devtools": "node scripts/check-no-devtools.mjs"
+    "check:devtools": "node scripts/check-no-devtools.mjs",
+    "check:capabilities": "node scripts/check-capabilities.mjs"
   }
 }

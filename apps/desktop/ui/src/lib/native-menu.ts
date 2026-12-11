@@ -1,5 +1,5 @@
 /**
- * The webview's own right-click menu (Back, Reload, Inspect Element, ...) has
+ * The webview's own context menu (Back, Reload, Inspect Element, ...) has
  * no place in the app. It is allowed only where it does real work: text fields
  * and selected text, so copy, paste and spell-check keep working. Components
  * that show their own menu call `preventDefault()` themselves.

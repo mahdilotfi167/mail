@@ -5,7 +5,8 @@
 import { applyDirection } from './direction';
 import { adaptColors, classifyMail, type MailDesign } from './colors';
 import { purifyMail } from './sanitize';
-import { textToHtml } from './plain-text';
+import { plainTextToFragment, htmlToPlainTextFallback } from './plain-text';
+import { scanHtmlShape } from './limits';
 
 export interface PipelineOptions {
   theme: 'light' | 'dark';
@@ -19,14 +20,50 @@ export interface PreparedContent {
   cids: string[];
   /** Remote image URLs moved out of `src`. */
   remoteImages: string[];
+  /** True when the reader fell back to plain text before drawing the body. */
+  simplified: boolean;
 }
 
+/**
+ * Prepares mail for the shadow root.
+ *
+ * The native sanitizer already flattened over-limit bodies, but the same limits
+ * are checked again here so a bypassed or different input cannot reach
+ * DOMPurify. Any failure, including a DOMPurify DOM error, falls back to the
+ * plain-text path instead of throwing during render.
+ */
 export function prepareMail(
   input: { html?: string; text?: string },
   options: PipelineOptions,
 ): PreparedContent {
-  const html = input.html?.trim() ? input.html : textToHtml(input.text ?? '');
-  const fragment = purifyMail(html);
+  const text = input.text ?? '';
+  const html = input.html?.trim() ? input.html : '';
+
+  try {
+    if (html && scanHtmlShape(html).overLimit) {
+      return preparePlain(text || htmlToPlainTextFallback(html), options, true);
+    }
+    if (html) return prepareRich(html, options, false);
+    return preparePlain(text, options, false);
+  } catch {
+    try {
+      return preparePlain(text || htmlToPlainTextFallback(html), options, true);
+    } catch {
+      // Last resort: build paragraphs from text nodes only, without DOMPurify.
+      return emergencyPlain(text);
+    }
+  }
+}
+
+function preparePlain(text: string, options: PipelineOptions, simplified: boolean): PreparedContent {
+  return prepareFragment(plainTextToFragment(text), options, simplified);
+}
+
+function prepareRich(html: string, options: PipelineOptions, simplified: boolean): PreparedContent {
+  return prepareFragment(purifyMail(html), options, simplified);
+}
+
+function prepareFragment(fragment: DocumentFragment, options: PipelineOptions, simplified: boolean): PreparedContent {
   const wrapper = document.createElement('div');
   wrapper.appendChild(fragment);
 
@@ -50,7 +87,24 @@ export function prepareMail(
 
   const output = document.createDocumentFragment();
   while (wrapper.firstChild) output.appendChild(wrapper.firstChild);
-  return { fragment: output, design, cids: [...new Set(cids)], remoteImages: [...new Set(remoteImages)] };
+  return {
+    fragment: output,
+    design,
+    cids: [...new Set(cids)],
+    remoteImages: [...new Set(remoteImages)],
+    simplified,
+  };
+}
+
+function emergencyPlain(text: string): PreparedContent {
+  const fragment = document.createDocumentFragment();
+  for (const paragraph of text.split(/\n{2,}/)) {
+    if (!paragraph.trim()) continue;
+    const element = document.createElement('p');
+    element.textContent = paragraph;
+    fragment.appendChild(element);
+  }
+  return { fragment, design: 'plain', cids: [], remoteImages: [], simplified: true };
 }
 
 const MONO_FAMILY = /monospace|consolas|courier|menlo|monaco|source code|jetbrains|lucida console/i;

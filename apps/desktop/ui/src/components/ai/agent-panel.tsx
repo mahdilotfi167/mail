@@ -17,7 +17,7 @@ import { useApp } from '@/app/app-context';
 import { useSettings } from '@/app/settings-context';
 import { useI18n } from '@/i18n/i18n';
 import { useRoute, navigate } from '@/router';
-import { useAgentActions, useBootstrap } from '@/data/hooks';
+import { useAgentActions, useBootstrap, useProviderActions, useProviderList } from '@/data/hooks';
 import { cn } from '@/lib/utils';
 import { Avatar } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
@@ -27,7 +27,7 @@ import { Textarea } from '@/components/ui/input';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Tooltip } from '@/components/ui/tooltip';
 import { ChatMessage } from '@/components/ai/chat-message';
-import { PrivacyBadge } from '@/components/ai/privacy-badge';
+import { ProviderChip } from '@/components/ai/provider-chip';
 import { ContextMeter } from '@/components/ai/tool-line';
 import { EmptyState } from '@/components/states/empty-state';
 import { BannerStack } from '@/components/states/banners';
@@ -39,9 +39,12 @@ export function AgentPanel({ width, overlay = false, onClose, full = false }: { 
   const { pendingApproval, setPendingApproval, reviewApproval, approvalOpen, toast } = useApp();
   const bootstrap = useBootstrap();
   const actions = useAgentActions();
+  const providerActions = useProviderActions();
+  const providers = useProviderList();
   const [thread, setThread] = useState<AgentThread | undefined>(bootstrap.data?.agent.activeThread);
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
+  const [hiddenCount, setHiddenCount] = useState(0);
   const [contextOpen, setContextOpen] = useState(Boolean(route.name === 'mail' && route.conversationId));
   const [showHistory, setShowHistory] = useState(full);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -67,7 +70,7 @@ export function AgentPanel({ width, overlay = false, onClose, full = false }: { 
   }, []);
 
   const messageOpen = route.name === 'mail' && Boolean(route.conversationId);
-  const provider = settings.providers.find((item) => item.configured);
+  const provider = providers.data?.profiles.find((item) => item.selected) ?? providers.data?.profiles.find((item) => item.configured);
   const model = settings.defaultModel ?? provider?.model;
 
   const suggestions = messageOpen
@@ -79,9 +82,11 @@ export function AgentPanel({ width, overlay = false, onClose, full = false }: { 
     if (!trimmed || sending) return;
     setText('');
     setSending(true);
+    setHiddenCount(0);
     try {
       const response = await actions.send.mutateAsync({ threadId: thread?.id, text: trimmed, context: messageOpen ? {} : undefined });
       setThread(response.thread);
+      setHiddenCount(response.redactions?.hidden ?? 0);
       if (response.pendingApproval) setPendingApproval(response.pendingApproval);
     } catch (error) {
       toast(error instanceof Error ? error.message : t('Something went wrong.'), { tone: 'negative' });
@@ -122,6 +127,7 @@ export function AgentPanel({ width, overlay = false, onClose, full = false }: { 
   const panel = (
     <aside
       aria-label={t('Assistant')}
+      data-agent-panel
       className={cn(
         'flex h-full min-h-0 flex-col border-s border-border-default-secondary bg-surface-default-primary',
         overlay && 'absolute inset-y-0 end-0 z-40 shadow-dialog',
@@ -137,8 +143,8 @@ export function AgentPanel({ width, overlay = false, onClose, full = false }: { 
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button type="button" className="ms-2 inline-flex h-7 max-w-[170px] items-center gap-1 rounded-md border border-border-default-secondary px-1.5 text-xs text-content-default-secondary hover:bg-surface-hover">
-              {settings.aiMode === 'local' ? <HardDrive className="size-3.5" /> : <Cloud className="size-3.5" />}
-              <span className="truncate">{model ?? t('Local')}</span>
+              {provider?.local ? <HardDrive className="size-3.5" /> : <Cloud className="size-3.5" />}
+              <span className="truncate">{model ?? t('Not connected')}</span>
               <ChevronDown className="size-3" />
             </button>
           </DropdownMenuTrigger>
@@ -146,17 +152,23 @@ export function AgentPanel({ width, overlay = false, onClose, full = false }: { 
             <DropdownMenuLabel>{t('Change model')}</DropdownMenuLabel>
             <DropdownMenuRadioGroup
               value={model}
-              onValueChange={(value) => setSettings({ defaultModel: value })}
+              onValueChange={(value) => {
+                const next = providers.data?.profiles.find((item) => item.model === value);
+                if (next) void providerActions.select.mutateAsync(next.kind);
+                setSettings({ defaultModel: value });
+              }}
             >
-              {settings.providers.map((item) => (
-                <DropdownMenuRadioItem key={item.id} value={item.model ?? item.name}>
-                  <span className="flex w-full items-center gap-1.5">
-                    {item.kind === 'local' ? <HardDrive className="size-3.5" /> : <Cloud className="size-3.5" />}
-                    <span className="truncate">{item.model ?? item.name}</span>
-                    <Badge tone={item.kind === 'local' ? 'positive' : 'neutral'} className="ms-auto">{item.name}</Badge>
-                  </span>
-                </DropdownMenuRadioItem>
-              ))}
+              {(providers.data?.profiles ?? [])
+                .filter((item) => item.configured && item.model)
+                .map((item) => (
+                  <DropdownMenuRadioItem key={item.kind} value={item.model}>
+                    <span className="flex w-full items-center gap-1.5">
+                      {item.local ? <HardDrive className="size-3.5" /> : <Cloud className="size-3.5" />}
+                      <span className="truncate">{item.model}</span>
+                      <Badge tone="neutral" className="ms-auto">{item.name}</Badge>
+                    </span>
+                  </DropdownMenuRadioItem>
+                ))}
             </DropdownMenuRadioGroup>
             <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={() => navigate('/settings/ai')}>{t('AI settings')}</DropdownMenuItem>
@@ -224,6 +236,9 @@ export function AgentPanel({ width, overlay = false, onClose, full = false }: { 
           </div>
 
           <div className="shrink-0 border-t border-border-default-secondary p-2">
+            {hiddenCount > 0 ? (
+              <div className="mb-1.5 text-2xs text-content-default-secondary">{t('Secrets hidden: {count}', { count: number(hiddenCount) })}</div>
+            ) : null}
             <div className="mb-1.5 flex flex-wrap gap-1">
               {contextOpen && messageOpen ? (
                 <span className="inline-flex h-6 items-center gap-1 rounded-full bg-surface-default-secondary px-2 text-2xs">
@@ -241,6 +256,11 @@ export function AgentPanel({ width, overlay = false, onClose, full = false }: { 
                   if (event.key === 'Enter' && !event.shiftKey) {
                     event.preventDefault();
                     void send();
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.currentTarget.blur();
+                    const list = document.querySelector<HTMLElement>('[data-mail-list]');
+                    list?.focus({ preventScroll: true });
                   }
                 }}
                 rows={Math.min(8, Math.max(1, text.split('\n').length))}
@@ -257,7 +277,7 @@ export function AgentPanel({ width, overlay = false, onClose, full = false }: { 
             </div>
             <div className="mt-1.5 flex items-center justify-between">
               <ContextMeter used={12_400} total={128_000} />
-              <PrivacyBadge provider={provider?.name} compact />
+              <ProviderChip provider={provider} compact />
             </div>
           </div>
         </div>

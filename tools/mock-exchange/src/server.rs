@@ -4,17 +4,19 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
+use futures_util::stream;
 use roxmltree::{Document, Node};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
 use url::Url;
 
 use crate::model::{ItemRecord, JournalKind, Mailbox, ModelError};
@@ -83,6 +85,20 @@ struct Inner {
     stats: Mutex<Stats>,
     behavior: Mutex<Behavior>,
     requests: AtomicU64,
+    subscriptions: Mutex<HashMap<String, Subscription>>,
+    events: broadcast::Sender<MockStreamEvent>,
+    next_subscription: AtomicU64,
+}
+
+#[derive(Debug, Clone)]
+struct Subscription {
+    folder: String,
+}
+
+#[derive(Debug, Clone)]
+struct MockStreamEvent {
+    folder: String,
+    item_id: String,
 }
 
 #[derive(Default)]
@@ -97,6 +113,12 @@ struct Behavior {
     fail_next_writes: usize,
     expire_after: Option<u64>,
     expired_once: bool,
+    delay_sync_items: Option<(usize, u64)>,
+    sync_items_started: u64,
+    stream_heartbeat_ms: u64,
+    stream_timeout_ms: u64,
+    reject_subscribe: Option<String>,
+    drop_stream_after: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -114,6 +136,7 @@ impl MockExchange {
     }
 
     fn with_mailbox(auth: AuthMode, mailbox: Mailbox) -> Self {
+        let (events, _) = broadcast::channel(128);
         Self {
             inner: Arc::new(Inner {
                 mailbox: Mutex::new(mailbox),
@@ -122,6 +145,9 @@ impl MockExchange {
                 stats: Mutex::new(Stats::default()),
                 behavior: Mutex::new(Behavior::default()),
                 requests: AtomicU64::new(0),
+                subscriptions: Mutex::new(HashMap::new()),
+                events,
+                next_subscription: AtomicU64::new(1),
             }),
         }
     }
@@ -144,6 +170,25 @@ impl MockExchange {
             .lock()
             .expect("mock behavior")
             .fail_next_writes = count;
+    }
+
+    /// Hold the next `SyncFolderItems` responses for `millis` each. Tests use it
+    /// to keep a sync in flight while asserting that reads do not block.
+    pub fn delay_sync_items(&self, count: usize, millis: u64) {
+        self.inner
+            .behavior
+            .lock()
+            .expect("mock behavior")
+            .delay_sync_items = Some((count, millis));
+    }
+
+    /// How many `SyncFolderItems` requests have reached the mock.
+    pub fn sync_items_started(&self) -> u64 {
+        self.inner
+            .behavior
+            .lock()
+            .expect("mock behavior")
+            .sync_items_started
     }
 
     pub fn expire_session_after(&self, requests: u64) {
@@ -178,7 +223,51 @@ impl MockExchange {
         );
         let id = item.id.clone();
         mailbox.add_item(item);
+        let _ = self.inner.events.send(MockStreamEvent {
+            folder: folder.to_owned(),
+            item_id: id.clone(),
+        });
         id
+    }
+
+    pub fn stream_heartbeat(&self, millis: u64) {
+        self.inner
+            .behavior
+            .lock()
+            .expect("mock behavior")
+            .stream_heartbeat_ms = millis;
+    }
+
+    pub fn stream_timeout(&self, millis: u64) {
+        self.inner
+            .behavior
+            .lock()
+            .expect("mock behavior")
+            .stream_timeout_ms = millis;
+    }
+
+    pub fn reject_subscribe(&self, code: &str) {
+        self.inner
+            .behavior
+            .lock()
+            .expect("mock behavior")
+            .reject_subscribe = Some(code.to_owned());
+    }
+
+    pub fn drop_stream_after_events(&self, count: usize) {
+        self.inner
+            .behavior
+            .lock()
+            .expect("mock behavior")
+            .drop_stream_after = Some(count);
+    }
+
+    pub fn subscriptions(&self) -> usize {
+        self.inner
+            .subscriptions
+            .lock()
+            .expect("mock subscriptions")
+            .len()
     }
 
     pub fn item_count(&self, folder: &str) -> usize {
@@ -315,6 +404,13 @@ async fn ews_handler(
         }
     }
 
+    match action.as_str() {
+        "Subscribe" => return subscribe_response(&inner, &document),
+        "Unsubscribe" => return unsubscribe_response(&inner, &document),
+        "GetStreamingEvents" => return streaming_response(&inner, &document),
+        _ => {}
+    }
+
     {
         let mut behavior = inner.behavior.lock().expect("mock behavior");
         if let Some(after) = behavior.expire_after
@@ -332,11 +428,200 @@ async fn ews_handler(
         }
     }
 
+    if action == "SyncFolderItems" {
+        let delay = {
+            let mut behavior = inner.behavior.lock().expect("mock behavior");
+            behavior.sync_items_started += 1;
+            match &mut behavior.delay_sync_items {
+                Some((remaining, millis)) if *remaining > 0 => {
+                    *remaining -= 1;
+                    Some(*millis)
+                }
+                _ => None,
+            }
+        };
+        if let Some(millis) = delay {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+        }
+    }
+
     let mut mailbox = inner.mailbox.lock().expect("mock mailbox");
     match dispatch(&action, &document, &mut mailbox) {
         Ok(inner_xml) => xml_ok(&soap::envelope(&action, &inner_xml)),
         Err(error) => xml_ok(&soap::error(&action, error.code, &error.message)),
     }
+}
+
+fn subscribe_response(inner: &Inner, document: &Document<'_>) -> Response {
+    let rejection = inner
+        .behavior
+        .lock()
+        .expect("mock behavior")
+        .reject_subscribe
+        .clone();
+    if let Some(code) = rejection {
+        return xml_ok(&soap::error("Subscribe", &code, "subscription rejected"));
+    }
+    let folder = subscription_folder(document);
+    let subscription_id = format!(
+        "mock-sub-{}",
+        inner.next_subscription.fetch_add(1, Ordering::SeqCst)
+    );
+    inner
+        .subscriptions
+        .lock()
+        .expect("mock subscriptions")
+        .insert(subscription_id.clone(), Subscription { folder });
+    xml_ok(&soap::envelope(
+        "Subscribe",
+        &format!("<t:SubscriptionId>{subscription_id}</t:SubscriptionId>"),
+    ))
+}
+
+fn unsubscribe_response(inner: &Inner, document: &Document<'_>) -> Response {
+    if let Some(id) = subscription_id(document) {
+        inner
+            .subscriptions
+            .lock()
+            .expect("mock subscriptions")
+            .remove(&id);
+    }
+    xml_ok(&soap::envelope("Unsubscribe", ""))
+}
+
+fn streaming_response(inner: &Inner, document: &Document<'_>) -> Response {
+    let Some(id) = subscription_id(document) else {
+        return xml_ok(&soap::error(
+            "GetStreamingEvents",
+            "ErrorInvalidSubscription",
+            "missing subscription id",
+        ));
+    };
+    let subscribed_folder = inner
+        .subscriptions
+        .lock()
+        .expect("mock subscriptions")
+        .get(&id)
+        .map(|subscription| subscription.folder.clone());
+    let Some(folder) = subscribed_folder else {
+        return xml_ok(&soap::error(
+            "GetStreamingEvents",
+            "ErrorInvalidSubscription",
+            "unknown subscription",
+        ));
+    };
+    let (heartbeat_ms, timeout_ms, drop_after) = {
+        let behavior = inner.behavior.lock().expect("mock behavior");
+        (
+            if behavior.stream_heartbeat_ms == 0 {
+                1_000
+            } else {
+                behavior.stream_heartbeat_ms.max(100)
+            },
+            if behavior.stream_timeout_ms == 0 {
+                60_000
+            } else {
+                behavior.stream_timeout_ms.max(500)
+            },
+            behavior.drop_stream_after,
+        )
+    };
+
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let events = inner.events.subscribe();
+    tokio::spawn(async move {
+        let mut events = events;
+        let mut ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + std::time::Duration::from_millis(heartbeat_ms),
+            std::time::Duration::from_millis(heartbeat_ms),
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let mut delivered = 0usize;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    let _ = send_stream_document(
+                        &sender,
+                        &id,
+                        "<m:ConnectionStatus>Closed</m:ConnectionStatus>",
+                    ).await;
+                    break;
+                }
+                _ = ticker.tick() => {
+                    if !send_stream_document(&sender, &id, status_event()).await {
+                        break;
+                    }
+                }
+                event = events.recv() => match event {
+                    Ok(event) if event.folder == folder => {
+                        delivered += 1;
+                        if !send_stream_document(&sender, &id, &mail_events(&event)).await {
+                            break;
+                        }
+                        if drop_after.is_some_and(|limit| delivered >= limit) {
+                            break;
+                        }
+                    }
+                    _ => {}
+                },
+                _ = sender.closed() => break,
+            }
+        }
+    });
+
+    let body = Body::from_stream(stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    }));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/xml; charset=utf-8")
+        .body(body)
+        .expect("streaming response")
+}
+
+async fn send_stream_document(
+    sender: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    subscription_id: &str,
+    inner: &str,
+) -> bool {
+    let document = soap::envelope(
+        "GetStreamingEvents",
+        &format!(
+            "<m:Notifications><t:Notification><t:SubscriptionId>{subscription_id}</t:SubscriptionId>{inner}</t:Notification></m:Notifications>"
+        ),
+    );
+    sender.send(Ok(Bytes::from(document))).await.is_ok()
+}
+
+fn status_event() -> &'static str {
+    "<t:StatusEvent><t:Watermark>0</t:Watermark></t:StatusEvent>"
+}
+
+fn mail_events(event: &MockStreamEvent) -> String {
+    let item = format!(r#"<t:ItemId Id="{}"/>"#, event.item_id);
+    let folder = format!(r#"<t:ParentFolderId Id="{}"/>"#, event.folder);
+    format!(
+        "<t:CreatedEvent>{item}{folder}</t:CreatedEvent>\
+         <t:NewMailEvent>{item}{folder}</t:NewMailEvent>\
+         <t:ModifiedEvent>{item}{folder}</t:ModifiedEvent>"
+    )
+}
+
+fn subscription_folder(document: &Document<'_>) -> String {
+    document
+        .descendants()
+        .find(|node| matches!(local(*node), "DistinguishedFolderId" | "FolderId"))
+        .and_then(|node| node.attribute("Id"))
+        .unwrap_or("inbox")
+        .to_owned()
+}
+
+fn subscription_id(document: &Document<'_>) -> Option<String> {
+    document
+        .descendants()
+        .find(|node| local(*node) == "SubscriptionId")
+        .map(|node| node.text().unwrap_or_default().trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn authenticate(inner: &Inner, peer: SocketAddr, headers: &HeaderMap) -> Option<Response> {

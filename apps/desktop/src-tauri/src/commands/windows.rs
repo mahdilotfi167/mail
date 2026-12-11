@@ -1,4 +1,3 @@
-use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 /// The web inspector is for development only. Release builds never open it,
@@ -41,6 +40,7 @@ pub async fn open_composer_window(
     }
     let window = WebviewWindowBuilder::new(&app, COMPOSER, WebviewUrl::App("index.html".into()))
         .devtools(DEVTOOLS)
+        .browser_accelerator_keys(false)
         .title("New message — Mail Agent")
         .inner_size(width.unwrap_or(760.0), height.unwrap_or(700.0))
         .min_inner_size(560.0, 480.0)
@@ -79,6 +79,7 @@ pub async fn open_message_window(
     }
     let window = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
         .devtools(DEVTOOLS)
+        .browser_accelerator_keys(false)
         .title("Message — Mail Agent")
         .inner_size(980.0, 760.0)
         .min_inner_size(720.0, 520.0)
@@ -105,6 +106,7 @@ pub async fn open_approval_window(app: AppHandle) -> Result<(), String> {
     }
     let window = WebviewWindowBuilder::new(&app, APPROVAL, WebviewUrl::App("approval.html".into()))
         .devtools(DEVTOOLS)
+        .browser_accelerator_keys(false)
         .title("Approval required — Mail Agent")
         .inner_size(560.0, 720.0)
         .min_inner_size(560.0, 480.0)
@@ -138,11 +140,16 @@ pub async fn open_main_window(app: AppHandle) -> Result<(), String> {
 /// through the normal typed API; this command does not read or write mail.
 #[tauri::command(rename_all = "camelCase")]
 pub async fn emit_shell_intent(app: AppHandle, intent: String) -> Result<(), String> {
-    let allowed = ["new-message", "pause-sync", "pause-automations"];
+    let allowed = [
+        "new-message",
+        "pause-sync",
+        "pause-automations",
+        "open-inbox",
+    ];
     if !allowed.contains(&intent.as_str()) {
         return Err("Unknown shell intent.".into());
     }
-    app.emit("mailagent://shell-intent", json!({ "intent": intent }))
+    app.emit("mailagent://shell-intent", intent)
         .map_err(|error| error.to_string())
 }
 

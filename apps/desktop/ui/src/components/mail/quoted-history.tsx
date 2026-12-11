@@ -6,6 +6,7 @@ import { detectDirection } from '@/i18n/direction';
 import { Avatar } from '@/components/ui/avatar';
 import { cn } from '@/lib/utils';
 import { MailContent } from './content/mail-content';
+import { MailErrorBoundary } from '@/components/states/error-boundary';
 import { RecipientChip } from './recipient-chip';
 
 /**
@@ -79,15 +80,17 @@ export function QuotedHistory({
                     <p className="text-2xs text-content-default-secondary">{t('No message text')}</p>
                   ) : null}
                   {part.html || part.text ? (
-                    <MailContent
-                      accountId={accountId}
-                      messageId={`${messageId}-quote-${index}`}
-                      content={{ html: part.html, text: part.text, split: 'none', quoted: [] }}
-                      attachments={attachments}
-                      theme={theme}
-                      zoom={0.95}
-                      onMailto={onMailto}
-                    />
+                    <MailErrorBoundary text={part.text}>
+                      <MailContent
+                        accountId={accountId}
+                        messageId={`${messageId}-quote-${index}`}
+                        content={{ html: part.html, text: part.text, split: 'none', quoted: [] }}
+                        attachments={attachments}
+                        theme={theme}
+                        zoom={0.95}
+                        onMailto={onMailto}
+                      />
+                    </MailErrorBoundary>
                   ) : null}
                 </div>
               </section>

@@ -58,6 +58,7 @@ interface AppContextValue {
   setActiveAccountId: (id: string) => void;
   selectedIds: Set<string>;
   toggleSelected: (id: string, mode?: 'single' | 'toggle' | 'range', allIds?: string[]) => void;
+  selectRange: (ids: string[]) => void;
   selectOnly: (id: string) => void;
   selectAll: (ids: string[]) => void;
   clearSelection: () => void;
@@ -212,6 +213,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const selectOnly = useCallback((id: string) => setSelectedIds(new Set([id])), []);
+  const selectRange = useCallback((ids: string[]) => setSelectedIds(new Set(ids)), []);
   const selectAll = useCallback((ids: string[]) => setSelectedIds(new Set(ids)), []);
   const clearSelection = useCallback(() => {
     setSelectedIds(new Set());
@@ -312,6 +314,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setActiveAccountId,
       selectedIds,
       toggleSelected,
+      selectRange,
       selectOnly,
       selectAll,
       clearSelection,
@@ -358,6 +361,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setActiveAccountId,
       selectedIds,
       toggleSelected,
+      selectRange,
       selectOnly,
       selectAll,
       clearSelection,

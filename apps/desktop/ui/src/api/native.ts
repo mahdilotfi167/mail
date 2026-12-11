@@ -49,3 +49,9 @@ export async function nativeApprovalDecide(
 export async function nativeApprovalFocus(): Promise<void> {
   await invoke('approval_focus');
 }
+
+/** Settings → Notifications: prove the OS notification path works. */
+export async function sendTestNotification(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke('send_test_notification');
+}

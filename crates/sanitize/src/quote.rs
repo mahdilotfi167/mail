@@ -7,6 +7,7 @@
 //! when there is real content before it. When no marker is found the caller
 //! keeps the full body, so a mis-split can never hide the only content.
 
+use std::collections::HashSet;
 use std::io;
 
 use html5ever::parse_document;
@@ -85,6 +86,10 @@ impl SplitKind {
 
 /// Finds a quote boundary in raw HTML.
 pub fn split_quoted_html(input: &str) -> Option<HeuristicSplit> {
+    if crate::dom::is_over_limit(input) {
+        return None;
+    }
+
     let mut bytes = input.as_bytes();
     let dom = parse_document(RcDom::default(), Default::default())
         .from_utf8()
@@ -245,14 +250,7 @@ fn find_markers(root: &Handle) -> Vec<(u8, Handle)> {
             let tag: &str = name.local.as_ref();
             let blockish = matches!(
                 tag,
-                "div"
-                    | "p"
-                    | "section"
-                    | "article"
-                    | "blockquote"
-                    | "td"
-                    | "table"
-                    | "span"
+                "div" | "p" | "section" | "article" | "blockquote" | "td" | "table" | "span"
             );
             if blockish
                 && first_text_preview(&node).is_some_and(|preview| starts_like_a_label(&preview))
@@ -274,7 +272,10 @@ fn find_markers(root: &Handle) -> Vec<(u8, Handle)> {
 }
 
 fn consider(found: &mut Vec<(u8, Handle)>, strength: u8, node: &Handle) {
-    if !found.iter().any(|(_, seen)| std::rc::Rc::ptr_eq(seen, node)) {
+    if !found
+        .iter()
+        .any(|(_, seen)| std::rc::Rc::ptr_eq(seen, node))
+    {
         found.push((strength, node.clone()));
     }
 }
@@ -285,7 +286,7 @@ const MAX_MARKER_TRIES: usize = 12;
 /// Candidates ordered strongest first; equal strengths keep document order.
 fn ranked_markers(body: &Handle) -> Vec<Handle> {
     let mut candidates = find_markers(body);
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
     candidates
         .into_iter()
         .take(MAX_MARKER_TRIES)
@@ -455,6 +456,28 @@ fn text_before(root: &Handle, marker: &Handle) -> String {
     html_to_plain_text(&string_from(unique))
 }
 
+/// Pointer identity of a DOM node, for ancestor membership tests.
+fn node_ptr(node: &Handle) -> usize {
+    std::rc::Rc::as_ptr(node) as usize
+}
+
+/// The marker and every element above it, up to the document root.
+///
+/// Building this once turns "is this child on the path to the marker?" from a
+/// whole-subtree walk into a hash lookup. The old per-level `subtree_contains`
+/// made splitting cost depth times body size.
+fn ancestors_of(marker: &Handle) -> HashSet<usize> {
+    let mut ancestors = HashSet::new();
+    let mut current = Some(marker.clone());
+    while let Some(node) = current {
+        if !ancestors.insert(node_ptr(&node)) {
+            break;
+        }
+        current = parent_of(&node);
+    }
+    ancestors
+}
+
 /// Splits the children of `root` at `marker`, without emitting the root tag.
 fn split_children(
     root: &Handle,
@@ -462,9 +485,10 @@ fn split_children(
     unique: &mut Vec<u8>,
     quoted: &mut Vec<u8>,
 ) -> bool {
+    let ancestors = ancestors_of(marker);
     let children = root.children.borrow();
     for (index, child) in children.iter().enumerate() {
-        if !subtree_contains(child, marker) {
+        if !ancestors.contains(&node_ptr(child)) {
             serialize_into(unique, child);
             continue;
         }
@@ -472,7 +496,7 @@ fn split_children(
             serialize_into(quoted, child);
             true
         } else {
-            split_node(child, marker, unique, quoted)
+            split_node(child, marker, &ancestors, unique, quoted)
         };
         if !split {
             serialize_into(unique, child);
@@ -510,6 +534,10 @@ const MAX_STRIP_CANDIDATES: usize = 24;
 /// leaves replies and the quoted history alone. `None` when the message does
 /// not open with a header block.
 pub fn strip_leading_header(input: &str) -> Option<ForwardedStrip> {
+    if crate::dom::is_over_limit(input) {
+        return None;
+    }
+
     let (first, mut html) = strip_one_leading_header(input)?;
     let mut more = Vec::new();
     while more.len() + 1 < MAX_LEADING_BLOCKS {
@@ -534,17 +562,44 @@ fn strip_one_leading_header(input: &str) -> Option<(QuotedHeaders, String)> {
         .ok()?;
     let body = find_body(&dom.document)?;
 
+    // Wrapper elements report the same leading header as their own because
+    // their first text is inside it. When the nesting is deep, those wrappers
+    // can fill `MAX_STRIP_CANDIDATES` and hide the real header block, so skip
+    // every candidate that already contains another candidate.
+    let found = find_markers(&body);
+    let mut wrappers: HashSet<usize> = HashSet::new();
+    for (_, node) in &found {
+        let mut current = parent_of(node);
+        while let Some(parent) = current {
+            if !wrappers.insert(node_ptr(&parent)) {
+                break;
+            }
+            current = parent_of(&parent);
+        }
+    }
+
     let mut candidates: Vec<Handle> = Vec::new();
-    for (_, node) in find_markers(&body).into_iter().take(MAX_STRIP_CANDIDATES) {
+    let mut inspected = 0usize;
+    for (_, node) in found {
+        if wrappers.contains(&node_ptr(&node)) {
+            continue;
+        }
+        inspected += 1;
+        if inspected > MAX_STRIP_CANDIDATES {
+            break;
+        }
         if !matches!(node.data, NodeData::Element { .. }) {
             continue;
         }
         if text_before(&body, &node).trim().is_empty() {
-            let is_rule = matches!(&node.data, NodeData::Element { name, .. } if &*name.local == "hr");
+            let is_rule =
+                matches!(&node.data, NodeData::Element { name, .. } if &*name.local == "hr");
             if is_rule {
                 // Outlook sometimes puts the header lines in a bare `<font>`
                 // right after the rule, so the block is the next sibling.
-                if let Some(next) = following_header_sibling(&node) {
+                if let Some(next) = following_header_sibling(&node)
+                    && !wrappers.contains(&node_ptr(&next))
+                {
                     candidates.push(next);
                 }
                 continue;
@@ -596,7 +651,9 @@ fn strip_one_leading_header(input: &str) -> Option<(QuotedHeaders, String)> {
 fn widest_wrapper(body: &Handle, node: Handle) -> Handle {
     let mut current = node;
     loop {
-        let Some(parent) = parent_of(&current) else { break };
+        let Some(parent) = parent_of(&current) else {
+            break;
+        };
         if std::rc::Rc::ptr_eq(&parent, body) {
             break;
         }
@@ -662,7 +719,8 @@ fn remove_with_separator(node: &Handle) -> Option<()> {
     children.remove(index);
     while index > 0 {
         let previous = children[index - 1].clone();
-        let is_hr = matches!(&previous.data, NodeData::Element { name, .. } if &*name.local == "hr");
+        let is_hr =
+            matches!(&previous.data, NodeData::Element { name, .. } if &*name.local == "hr");
         let is_space = matches!(&previous.data, NodeData::Text { contents } if contents.borrow().trim().is_empty());
         if is_hr || is_space {
             children.remove(index - 1);
@@ -674,6 +732,10 @@ fn remove_with_separator(node: &Handle) -> Option<()> {
     Some(())
 }
 
+/// Whether a node renders nothing.
+///
+/// Stays recursive because the public split entries reject bodies deeper than
+/// [`crate::MAX_HTML_DEPTH`] first, so the depth is bounded to 128.
 fn is_blank(node: &Handle) -> bool {
     match &node.data {
         NodeData::Text { contents } => contents.borrow().trim().is_empty(),
@@ -940,14 +1002,26 @@ fn subtree_contains(node: &Handle, marker: &Handle) -> bool {
 
 /// Splits `node` at `marker`, writing the before-content to `unique` and the
 /// marker plus everything after to `quoted`. Returns true when the split ran.
-fn split_node(node: &Handle, marker: &Handle, unique: &mut Vec<u8>, quoted: &mut Vec<u8>) -> bool {
+///
+/// This stays recursive on purpose: both public entry points reject bodies
+/// deeper than [`crate::MAX_HTML_DEPTH`] before calling it, so the call depth is
+/// bounded to 128 and an explicit stack would only add complexity. Ancestor
+/// membership comes from `ancestors`, so each level does a hash lookup instead
+/// of walking the subtree again.
+fn split_node(
+    node: &Handle,
+    marker: &Handle,
+    ancestors: &HashSet<usize>,
+    unique: &mut Vec<u8>,
+    quoted: &mut Vec<u8>,
+) -> bool {
     if std::rc::Rc::ptr_eq(node, marker) {
         serialize_into(quoted, node);
         return true;
     }
 
     if let NodeData::Element { name, .. } = &node.data {
-        if !subtree_contains(node, marker) {
+        if !ancestors.contains(&node_ptr(node)) {
             serialize_into(unique, node);
             return false;
         }
@@ -965,8 +1039,8 @@ fn split_node(node: &Handle, marker: &Handle, unique: &mut Vec<u8>, quoted: &mut
         for child in children.iter() {
             if split {
                 serialize_into(quoted, child);
-            } else if subtree_contains(child, marker) {
-                if !split_node(child, marker, unique, quoted) {
+            } else if ancestors.contains(&node_ptr(child)) {
+                if !split_node(child, marker, ancestors, unique, quoted) {
                     serialize_into(unique, child);
                 } else {
                     split = true;
@@ -1188,5 +1262,32 @@ mod tests {
     fn ignores_a_body_without_markers() {
         assert!(split_quoted_html("<p>Just a message.</p>").is_none());
     }
-}
 
+    #[test]
+    fn refuses_over_limit_input_before_parsing_the_split() {
+        let depth = 5_000;
+        let input = format!(
+            "<html><body>{}<p>reply</p><hr><p>From: a<br>Sent: b<br>To: c<br>Subject: d</p>{}</body></html>",
+            "<div>".repeat(depth),
+            "</div>".repeat(depth)
+        );
+        assert!(split_quoted_html(&input).is_none());
+        assert!(strip_leading_header(&input).is_none());
+    }
+
+    #[test]
+    fn leading_header_behind_many_wrappers_keeps_the_body() {
+        let depth = 40;
+        let input = format!(
+            "<html><body>{}<hr><div id=\"divRplyFwdMsg\"><p><b>From:</b> a<br><b>Sent:</b> b<br><b>To:</b> c<br><b>Subject:</b> d</p></div><p>forwarded body text</p>{}</body></html>",
+            "<span>".repeat(depth),
+            "</span>".repeat(depth)
+        );
+
+        let strip = strip_leading_header(&input).expect("leading header");
+        assert_eq!(strip.headers.from.as_deref(), Some("a"));
+        assert_eq!(strip.headers.subject.as_deref(), Some("d"));
+        assert!(strip.html.contains("forwarded body text"));
+        assert!(!strip.html.contains("From:"));
+    }
+}

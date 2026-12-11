@@ -20,12 +20,14 @@ import {
 } from 'lucide-react';
 import type { Contact, MailMessage } from '@/api/types';
 import { useApp } from '@/app/app-context';
+import { useAction, useRunAction } from '@/app/actions';
 import { useSettings } from '@/app/settings-context';
 import { useI18n } from '@/i18n/i18n';
 import { detectDirection } from '@/i18n/direction';
 import { navigate } from '@/router';
 import { useConversation, useMessageActions } from '@/data/hooks';
 import { isTrustedImageSender, setTrustedImageSender } from '@/api/attachments';
+import { selectionTextInside } from '@/lib/keymap';
 import { cn } from '@/lib/utils';
 import { Avatar } from '@/components/ui/avatar';
 import { CategoryChip } from '@/components/ui/badge';
@@ -59,6 +61,8 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
   } = useApp();
   const query = useConversation(activeAccountId, conversationId ?? null);
   const actions = useMessageActions();
+  const runAction = useRunAction();
+  const [moveOpen, setMoveOpen] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [allowedRemote, setAllowedRemote] = useState<Set<string>>(new Set());
   const [originalColors, setOriginalColors] = useState<Set<string>>(new Set());
@@ -113,44 +117,6 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
     return [...seen.values()];
   }, [messages, accountEmail]);
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (target && (target.isContentEditable || /^(input|textarea|select)$/i.test(target.tagName))) return;
-      if (event.metaKey || event.ctrlKey) {
-        if (event.key === '+' || event.key === '=') {
-          event.preventDefault();
-          setZoom((current) => Math.min(2, current + 0.1));
-        } else if (event.key === '-') {
-          event.preventDefault();
-          setZoom((current) => Math.max(0.5, current - 0.1));
-        } else if (event.key === '0') {
-          event.preventDefault();
-          setZoom(1);
-        }
-        return;
-      }
-      if (!messages.length) return;
-      if (event.key === 'n' || event.key === 'p') {
-        event.preventDefault();
-        setFocusIndex((current) => {
-          const next = Math.max(0, Math.min(messages.length - 1, current + (event.key === 'n' ? 1 : -1)));
-          const card = scrollRef.current?.querySelector(`[data-message-id="${CSS.escape(messages[next]!.id)}"]`);
-          card?.scrollIntoView({ block: 'nearest' });
-          return next;
-        });
-      } else if (event.key === 'Enter') {
-        const message = messages[focusIndex];
-        if (message) {
-          event.preventDefault();
-          toggleMessage(message.id);
-        }
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [messages, focusIndex]);
-
   if (!conversationId) {
     return (
       <div className="flex h-full flex-1 items-center justify-center bg-surface-default-primary">
@@ -185,6 +151,16 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
       return next;
     });
   };
+  const moveFocus = (delta: number) => {
+    setFocusIndex((current) => {
+      const next = Math.max(0, Math.min(messages.length - 1, current + delta));
+      const card = scrollRef.current?.querySelector(`[data-message-id="${CSS.escape(messages[next]!.id)}"]`);
+      card?.scrollIntoView({ block: 'nearest', behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      return next;
+    });
+  };
+  const zoomBy = (delta: number) => setZoom((current) => Math.max(0.5, Math.min(2, Number((current + delta).toFixed(1)))));
+  const zoomReset = () => setZoom(1);
   const expandAll = () => setExpanded(new Set(messages.map((message) => message.id)));
   const collapseAll = () => setExpanded(new Set());
 
@@ -252,20 +228,24 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
   };
 
   const archive = () => {
+    runAction('list-advance', 'list');
     void actions.archive.mutateAsync({ accountId: activeAccountId, ids: [summary.id] });
     toast(t('Archived'), { actionLabel: t('Undo') });
     navigate(`/mail/${encodeURIComponent(folderId)}`);
   };
 
   const remove = () => {
+    runAction('list-advance', 'list');
     void actions.remove.mutateAsync({ accountId: activeAccountId, ids: [summary.id] });
     toast(t('Deleted'), { actionLabel: t('Undo') });
     navigate(`/mail/${encodeURIComponent(folderId)}`);
   };
 
   const flag = () => {
-    void actions.toggleFlag.mutateAsync({ accountId: activeAccountId, ids: [summary.id] });
-    toast(t('Flag'));
+    void actions.toggleFlag.mutateAsync({ accountId: activeAccountId, ids: [summary.id] }).then(
+      () => toast(t('Flag')),
+      (error) => toast(error instanceof Error ? error.message : t('Something went wrong.'), { tone: 'negative' }),
+    );
   };
 
   const moveTo = (target: string) => {
@@ -313,15 +293,26 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
     document.dispatchEvent(new CustomEvent('mailagent:agent-context', { detail: message?.id ?? latest.id }));
   };
 
+  const askAi = () => {
+    const selected = selectionTextInside('[data-mail-reader]');
+    if (selected) {
+      setAgentOpen(true);
+      document.dispatchEvent(new CustomEvent('mailagent:ask-selection', { detail: selected }));
+      return true;
+    }
+    openAgent(latest);
+    return true;
+  };
+
   return (
-    <article aria-label={t('Message')} className="flex h-full min-w-0 flex-1 flex-col bg-surface-default-primary" dir="auto">
+    <article aria-label={t('Message')} data-mail-reader className="flex h-full min-w-0 flex-1 flex-col bg-surface-default-primary" dir="auto">
       <div className="flex h-[var(--toolbar-h)] shrink-0 items-center gap-0.5 border-b border-border-default-secondary px-2">
-        <Tooltip content={t('Reply')}><IconButton label={t('Reply')} onClick={() => replyDraft('reply', latest)}><Reply data-mirror-rtl /></IconButton></Tooltip>
-        <Tooltip content={t('Reply all')}><IconButton label={t('Reply all')} onClick={() => replyDraft('reply-all', latest)}><ReplyAll data-mirror-rtl /></IconButton></Tooltip>
-        <Tooltip content={t('Forward')}><IconButton label={t('Forward')} onClick={() => replyDraft('forward', latest)}><Forward data-mirror-rtl /></IconButton></Tooltip>
+        <Tooltip content={t('Reply')}><IconButton label={t('Reply')} onClick={() => void runAction('reply', 'reader')}><Reply data-mirror-rtl /></IconButton></Tooltip>
+        <Tooltip content={t('Reply all')}><IconButton label={t('Reply all')} onClick={() => void runAction('reply-all', 'reader')}><ReplyAll data-mirror-rtl /></IconButton></Tooltip>
+        <Tooltip content={t('Forward')}><IconButton label={t('Forward')} onClick={() => void runAction('forward', 'reader')}><Forward data-mirror-rtl /></IconButton></Tooltip>
         <span className="mx-1 h-5 w-px bg-border-default-secondary" />
-        <Tooltip content={t('Archive')}><IconButton label={t('Archive')} onClick={archive}><Archive /></IconButton></Tooltip>
-        <Tooltip content={t('Delete')}><IconButton label={t('Delete')} onClick={remove}><Trash2 /></IconButton></Tooltip>
+        <Tooltip content={t('Archive')}><IconButton label={t('Archive')} onClick={() => void runAction('archive', 'reader')}><Archive /></IconButton></Tooltip>
+        <Tooltip content={t('Delete')}><IconButton label={t('Delete')} onClick={() => void runAction('delete', 'reader')}><Trash2 /></IconButton></Tooltip>
         <DropdownMenu>
           <DropdownMenuTrigger asChild><IconButton label={t('Move to…')}><FolderInput /></IconButton></DropdownMenuTrigger>
           <DropdownMenuContent className="max-h-72 overflow-auto">
@@ -331,7 +322,7 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
-        <Tooltip content={t('Flag')}><IconButton label={t('Flag')} onClick={flag} tone={latest.flagged ? 'negative' : 'default'}><Flag className={cn(latest.flagged && 'fill-content-negative-primary')} /></IconButton></Tooltip>
+        <Tooltip content={t('Flag')}><IconButton label={t('Flag')} onClick={() => void runAction('flag', 'reader')} tone={latest.flagged ? 'negative' : 'default'}><Flag className={cn(latest.flagged && 'fill-content-negative-primary')} /></IconButton></Tooltip>
         <DropdownMenu>
           <DropdownMenuTrigger asChild><IconButton label={t('Categorize')}><Tag /></IconButton></DropdownMenuTrigger>
           <DropdownMenuContent>
@@ -341,7 +332,7 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
-        <Tooltip content={t('Mark unread')}><IconButton label={t('Mark unread')} onClick={() => markRead(false)}><MailOpen /></IconButton></Tooltip>
+        <Tooltip content={t('Mark unread')}><IconButton label={t('Mark unread')} onClick={() => void runAction('mark-unread', 'reader')}><MailOpen /></IconButton></Tooltip>
         <DropdownMenu>
           <DropdownMenuTrigger asChild><IconButton label={t('More')}><MoreHorizontal /></IconButton></DropdownMenuTrigger>
           <DropdownMenuContent align="start">
@@ -361,11 +352,11 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
           </DropdownMenuContent>
         </DropdownMenu>
         <div className="ms-auto flex items-center gap-1">
-          <Button variant="soft" size="sm" onClick={() => openAgent(latest)}>
+          <Button variant="soft" size="sm" onClick={() => void runAction('ask-ai', 'reader')}>
             <Sparkles className="size-4" /> {t('Ask AI')}
           </Button>
-          <IconButton label={t('Previous')} size="sm" onClick={() => document.dispatchEvent(new CustomEvent('mailagent:prev-message'))}><ArrowLeft data-mirror-rtl /></IconButton>
-          <IconButton label={t('Next')} size="sm" onClick={() => document.dispatchEvent(new CustomEvent('mailagent:next-message'))}><ArrowRight data-mirror-rtl /></IconButton>
+          <IconButton label={t('Previous')} size="sm" onClick={() => void runAction('previous', 'reader')}><ArrowLeft data-mirror-rtl /></IconButton>
+          <IconButton label={t('Next')} size="sm" onClick={() => void runAction('next', 'reader')}><ArrowRight data-mirror-rtl /></IconButton>
         </div>
       </div>
 
@@ -464,8 +455,116 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
           </div>
         </DialogContent>
       </Dialog>
+
+      <Dialog open={moveOpen} onOpenChange={setMoveOpen}>
+        <DialogContent width={420}>
+          <DialogHeader title={t('Move to…')} onClose={() => setMoveOpen(false)} closeLabel={t('Close')} />
+          <div className="space-y-1 px-4 py-3">
+            {folders.filter((item) => item.id !== folderId && item.accountId === activeAccountId).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setMoveOpen(false);
+                  moveTo(item.id);
+                }}
+                className="flex h-9 w-full items-center rounded-md px-2 text-start text-sm hover:bg-surface-hover"
+              >
+                {t(item.name)}
+              </button>
+            ))}
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      <ReaderKeyboardActions
+        next={() => moveFocus(1)}
+        previous={() => moveFocus(-1)}
+        open={() => {
+          const message = messages[focusIndex];
+          if (!message) return false;
+          toggleMessage(message.id);
+          return true;
+        }}
+        back={() => {
+          navigate(`/mail/${encodeURIComponent(folderId)}`);
+          return true;
+        }}
+        archive={archive}
+        remove={remove}
+        markRead={() => markRead(true)}
+        markUnread={() => markRead(false)}
+        flag={flag}
+        move={() => { setMoveOpen(true); return true; }}
+        reply={() => replyDraft('reply', latest)}
+        replyAll={() => replyDraft('reply-all', latest)}
+        forward={() => replyDraft('forward', latest)}
+        askAi={askAi}
+        zoomIn={() => zoomBy(0.1)}
+        zoomOut={() => zoomBy(-0.1)}
+        zoomReset={zoomReset}
+      />
     </article>
   );
+}
+
+function ReaderKeyboardActions({
+  next,
+  previous,
+  open,
+  back,
+  archive,
+  remove,
+  markRead,
+  markUnread,
+  flag,
+  move,
+  reply,
+  replyAll,
+  forward,
+  askAi,
+  zoomIn,
+  zoomOut,
+  zoomReset,
+}: {
+  next: () => void;
+  previous: () => void;
+  open: () => boolean;
+  back: () => boolean;
+  archive: () => void;
+  remove: () => void;
+  markRead: () => void;
+  markUnread: () => void;
+  flag: () => void;
+  move: () => boolean;
+  reply: () => void;
+  replyAll: () => void;
+  forward: () => void;
+  askAi: () => boolean;
+  zoomIn: () => void;
+  zoomOut: () => void;
+  zoomReset: () => void;
+}) {
+  useAction('next', next, { when: ['reader'] });
+  useAction('previous', previous, { when: ['reader'] });
+  useAction('reader-next', next, { when: ['reader'] });
+  useAction('reader-previous', previous, { when: ['reader'] });
+  useAction('open', open, { when: ['reader'] });
+  useAction('back', back, { when: ['reader'] });
+  useAction('archive', () => { archive(); return true; }, { when: ['reader'] });
+  useAction('delete', () => { remove(); return true; }, { when: ['reader'] });
+  useAction('mark-read', () => { markRead(); return true; }, { when: ['reader'] });
+  useAction('mark-unread', () => { markUnread(); return true; }, { when: ['reader'] });
+  useAction('flag', () => { flag(); return true; }, { when: ['reader'] });
+  useAction('move', move, { when: ['reader'] });
+  useAction('reply', () => { reply(); return true; }, { when: ['reader'] });
+  useAction('reply-all', () => { replyAll(); return true; }, { when: ['reader'] });
+  useAction('forward', () => { forward(); return true; }, { when: ['reader'] });
+  useAction('ask-ai', askAi, { when: ['reader'] });
+  useAction('zoom-in', () => { zoomIn(); return true; }, { when: ['reader'] });
+  useAction('zoom-out', () => { zoomOut(); return true; }, { when: ['reader'] });
+  useAction('zoom-reset', () => { zoomReset(); return true; }, { when: ['reader'] });
+  return null;
 }
 
 function ReaderSkeleton() {

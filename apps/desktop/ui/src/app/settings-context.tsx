@@ -27,13 +27,15 @@ export const defaultSettings: Settings = {
   markRead: 'after',
   undoSeconds: 5,
   warnExternal: true,
-  notifications: true,
-  notificationPreview: true,
+  notifications: false,
+  notificationPreview: false,
   agentInstructions: '',
   triage: true,
-  aiMode: 'local',
+  hideSecrets: true,
   providers: [],
   defaultModel: undefined,
+  shortcutScheme: 'standard',
+  singleKeyShortcuts: true,
 };
 
 function readInitialSettings(): Settings {

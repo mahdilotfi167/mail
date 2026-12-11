@@ -17,7 +17,7 @@ use crate::outbox::{
     OutboxEntry, OutboxStatus,
 };
 use crate::search::{DEFAULT_SEARCH_LIMIT, SearchHit, SearchQuery, SearchResult};
-use crate::sync::{SyncBatch, SyncChange, SyncCursor, SyncOutcome, SyncScope};
+use crate::sync::{NewMailRef, SyncBatch, SyncChange, SyncCursor, SyncOutcome, SyncScope};
 use crate::{StoreError, StoreKey, StoreResult};
 
 const FOLDER_COLUMNS: &str = "id, parent_id, display_name, folder_class, change_key, \
@@ -359,6 +359,50 @@ impl Store {
         Ok(())
     }
 
+    /// Persist a detail fetch only when the stored row still matches the
+    /// revision that was fetched.
+    ///
+    /// `expected_change_key` comes from the `GetItem` result. Inside the same
+    /// transaction the current row is compared; if a delta sync changed the
+    /// revision, read flag, folder or received time while the body was being
+    /// sanitized, nothing is written and `false` is returned. The header, body
+    /// and attachments still commit together.
+    pub fn put_details_if_current(
+        &self,
+        expected_change_key: Option<&str>,
+        item: &ItemRecord,
+        body: &MessageBody,
+        attachments: &[AttachmentRecord],
+    ) -> StoreResult<bool> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        let Some(current) = get_item_tx(&transaction, &item.id)? else {
+            // A newer sync deleted the item; do not resurrect it with a stale
+            // body write.
+            return Ok(false);
+        };
+        let same_key = expected_change_key
+            .map(|expected| current.change_key.as_deref() == Some(expected))
+            .unwrap_or(true);
+        let same_revision = same_key
+            && current.is_read == item.is_read
+            && current.folder_id == item.folder_id
+            && current.received_at == item.received_at
+            && current.subject == item.subject
+            && current.conversation_id == item.conversation_id
+            && current.sender == item.sender
+            && current.change_key == item.change_key;
+        if !same_revision {
+            return Ok(false);
+        }
+        let merged = merge_fetched_item(current, item, !attachments.is_empty());
+        upsert_item_tx(&transaction, &merged)?;
+        put_body_tx(&transaction, body)?;
+        replace_attachments_tx(&transaction, &item.id, attachments)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
     pub fn get_body(&self, item_id: &str) -> StoreResult<Option<MessageBody>> {
         let connection = self.lock()?;
         Ok(connection
@@ -623,11 +667,24 @@ impl Store {
             deleted_items: 0,
             upserted_folders: 0,
             deleted_folders: 0,
+            new_unread: Vec::new(),
         };
+        // A batch with no prior cursor is the first sync of its scope: even a
+        // caller that asked for reporting must not produce a burst of mail.
+        let report_new_unread = batch.report_new_unread && batch.expected_state.is_some();
 
         for change in &batch.changes {
             match change {
                 SyncChange::ItemUpserted { item } => {
+                    if report_new_unread {
+                        // The old row is read in this same transaction: no
+                        // second read can race with the decision or observe a
+                        // half batch.
+                        let existed = get_item_tx(&transaction, &item.id)?.is_some();
+                        if !existed && !item.is_read && !item.is_draft {
+                            outcome.new_unread.push(NewMailRef::from_item(item));
+                        }
+                    }
                     upsert_item_tx(&transaction, item)?;
                     outcome.upserted_items += 1;
                 }

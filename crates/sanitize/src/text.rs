@@ -28,9 +28,238 @@ pub(crate) fn html_to_plain_text(html: &str) -> String {
 
     let mut out = String::with_capacity(html.len().min(16 * 1024));
     render(&dom.document, &mut out);
+    drop_tree_iteratively(&dom.document);
     let cleaned = strip_unsafe_format_chars(&out);
     let model_text = normalize_arabic_presentation_forms(&cleaned);
     normalize_plain_text(&model_text)
+}
+
+/// Drops a parsed tree without recursing through its children.
+///
+/// `RcDom` owns children by `Rc`; dropping a very deep chain recursively would
+/// overflow the stack. Draining each node's children first turns the drop into
+/// a flat sequence.
+fn drop_tree_iteratively(root: &Handle) {
+    let mut nodes = vec![root.clone()];
+    while let Some(node) = nodes.pop() {
+        let mut children = node.children.borrow_mut();
+        nodes.extend(children.drain(..));
+    }
+}
+
+/// Tags whose text is code, CSS or fallback content, not reader content.
+///
+/// This mirrors the sanitizer's clean-content list so flattening a body before
+/// sanitization cannot leak script or style text into the plain-text copy.
+fn is_discarded_text_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "applet"
+            | "audio"
+            | "canvas"
+            | "embed"
+            | "frame"
+            | "frameset"
+            | "head"
+            | "iframe"
+            | "math"
+            | "noframes"
+            | "noscript"
+            | "object"
+            | "script"
+            | "source"
+            | "style"
+            | "svg"
+            | "template"
+            | "title"
+            | "track"
+            | "video"
+            | "xml"
+    )
+}
+
+/// Extracts plain text from an over-limit body without building a DOM.
+///
+/// The normal path parses sanitized HTML with `html5ever`, which is fine within
+/// the limits. A hostile shape that is already past those limits must not be
+/// parsed just to keep its text, so this scan is linear, iterative and bounded
+/// by the input length alone. It skips the same code/CSS/fallback tags as the
+/// renderer, then applies the same cleanup and normalisation.
+pub(crate) fn html_to_plain_text_linear(html: &str) -> String {
+    let bytes = html.as_bytes();
+    let length = bytes.len();
+    let mut out = String::with_capacity(html.len().min(16 * 1024));
+    let mut index = 0;
+
+    while index < length {
+        let Some(open) = find_byte(bytes, b'<', index) else {
+            decode_entities_into(&html[index..], &mut out);
+            break;
+        };
+        if open > index {
+            decode_entities_into(&html[index..open], &mut out);
+        }
+        index = open;
+
+        if starts_with(bytes, index, b"<!--") {
+            index = find_bytes(bytes, index + 4, b"-->").map_or(length, |end| end + 3);
+            continue;
+        }
+        if starts_with(bytes, index, b"<![CDATA[") {
+            index = find_bytes(bytes, index + 9, b"]]>").map_or(length, |end| end + 3);
+            continue;
+        }
+        if starts_with(bytes, index, b"<!") || starts_with(bytes, index, b"<?") {
+            index = find_byte(bytes, b'>', index + 2).map_or(length, |end| end + 1);
+            continue;
+        }
+
+        let closing = bytes.get(index + 1) == Some(&b'/');
+        let mut cursor = if closing { index + 2 } else { index + 1 };
+        let name_start = cursor;
+        while cursor < length && is_name_byte(bytes[cursor]) {
+            cursor += 1;
+        }
+        if cursor == name_start {
+            out.push('<');
+            index += 1;
+            continue;
+        }
+        let name = &bytes[name_start..cursor];
+
+        let mut quote = None;
+        let mut end = cursor;
+        while end < length {
+            let byte = bytes[end];
+            match quote {
+                Some(active) if byte == active => quote = None,
+                Some(_) => {}
+                None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+                None if byte == b'>' => break,
+                _ => {}
+            }
+            end += 1;
+        }
+        if end >= length {
+            break;
+        }
+        index = end + 1;
+
+        let tag = std::str::from_utf8(name)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if tag == "br" {
+            out.push('\n');
+            continue;
+        }
+        if !closing && tag == "li" {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("\u{2022} ");
+        }
+        if is_block(&tag) {
+            out.push('\n');
+        }
+
+        if !closing && is_discarded_text_tag(&tag) {
+            index = find_tag_close(bytes, index, name).unwrap_or(length);
+        }
+    }
+
+    let cleaned = strip_unsafe_format_chars(&out);
+    let model_text = normalize_arabic_presentation_forms(&cleaned);
+    normalize_plain_text(&model_text)
+}
+
+fn starts_with(bytes: &[u8], index: usize, needle: &[u8]) -> bool {
+    bytes
+        .get(index..index.saturating_add(needle.len()))
+        .is_some_and(|slice| slice == needle)
+}
+
+fn find_byte(bytes: &[u8], needle: u8, from: usize) -> Option<usize> {
+    bytes
+        .get(from..)?
+        .iter()
+        .position(|byte| *byte == needle)
+        .map(|position| position + from)
+}
+
+fn find_bytes(bytes: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
+    let haystack = bytes.get(from..)?;
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .map(|position| position + from)
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':' | b'_')
+}
+
+fn find_tag_close(bytes: &[u8], from: usize, name: &[u8]) -> Option<usize> {
+    let length = bytes.len();
+    let mut index = from;
+    while index + name.len() + 2 <= length {
+        if bytes[index] == b'<'
+            && bytes[index + 1] == b'/'
+            && bytes[index + 2..index + 2 + name.len()].eq_ignore_ascii_case(name)
+        {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn decode_entities_into(raw: &str, out: &mut String) {
+    let mut index = 0;
+    while let Some(offset) = raw[index..].find('&') {
+        let amp = index + offset;
+        out.push_str(&raw[index..amp]);
+
+        let rest = &raw[amp..];
+        let semicolon = rest
+            .as_bytes()
+            .iter()
+            .take(12)
+            .position(|byte| *byte == b';');
+        if let Some(end) = semicolon
+            && let Some(character) = decode_entity(&rest[1..end])
+        {
+            out.push(character);
+            index = amp + end + 1;
+            continue;
+        }
+
+        out.push('&');
+        index = amp + 1;
+    }
+    out.push_str(&raw[index..]);
+}
+
+fn decode_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => return Some('&'),
+        "lt" => return Some('<'),
+        "gt" => return Some('>'),
+        "quot" => return Some('"'),
+        "apos" | "#39" => return Some('\''),
+        "nbsp" => return Some(' '),
+        _ => {}
+    }
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+    }
+    if let Some(decimal) = entity.strip_prefix('#') {
+        return decimal.parse::<u32>().ok().and_then(char::from_u32);
+    }
+    None
 }
 
 fn render(root: &Handle, out: &mut String) {
@@ -47,6 +276,10 @@ fn render(root: &Handle, out: &mut String) {
                 NodeData::Text { contents } => out.push_str(&contents.borrow()),
                 NodeData::Element { name, .. } => {
                     let tag: &str = name.local.as_ref();
+
+                    if is_discarded_text_tag(tag) {
+                        continue;
+                    }
 
                     if tag == "br" {
                         out.push('\n');
@@ -230,5 +463,14 @@ mod tests {
              <table><tr><td>a</td><td>b</td></tr></table>",
         );
         assert_eq!(text, "one\n\ntwo\nthree\n\na | b");
+    }
+
+    #[test]
+    fn flattening_does_not_leak_script_or_style_text() {
+        let text = html_to_plain_text(
+            "<p>keep</p><script>alert('secret')</script>\
+             <style>body{background:url(x)}</style><title>hidden</title>",
+        );
+        assert_eq!(text, "keep");
     }
 }

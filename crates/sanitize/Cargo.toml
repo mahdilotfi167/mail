@@ -13,4 +13,5 @@ workspace = true
 ammonia = "4.2"
 html5ever = "0.40"
 markup5ever_rcdom = "0.40"
+regex = "1"
 unicode-normalization = "0.1"

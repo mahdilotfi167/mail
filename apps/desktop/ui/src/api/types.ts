@@ -97,6 +97,8 @@ export interface MailContent {
   quoted: QuotedMessage[];
   /** Original headers when this message is a forward that opened with them. */
   forwarded?: QuotedMessage['headers'];
+  /** The native sanitizer flattened an over-limit body to plain text. */
+  simplified?: boolean;
 }
 
 export interface QuotedMessage {
@@ -225,6 +227,7 @@ export interface SyncState {
   message: string;
   progress?: { done: number; total: number };
   lastSyncedAt?: Iso;
+  stream?: { state: 'connected' | 'connecting' | 'unavailable'; reason?: string };
 }
 
 export type ReadingPane = 'right' | 'bottom' | 'off';
@@ -235,6 +238,59 @@ export interface Provider {
   kind: 'local' | 'openai' | 'openrouter' | 'anthropic' | 'codex';
   model?: string;
   configured: boolean;
+}
+
+export type ProviderKind = 'codex' | 'openrouter' | 'custom';
+export type ProviderStatus = 'not-configured' | 'signed-out' | 'pending' | 'connected' | 'error';
+
+export interface ProviderView {
+  kind: ProviderKind;
+  name: string;
+  model: string;
+  baseUrl?: string;
+  preset?: string;
+  configured: boolean;
+  selected: boolean;
+  status: ProviderStatus;
+  host?: string;
+  local: boolean;
+  error?: string;
+}
+
+export interface ProviderList {
+  selected?: ProviderKind;
+  profiles: ProviderView[];
+  error?: string;
+}
+
+export interface ProviderSaveInput {
+  kind: ProviderKind;
+  name?: string;
+  baseUrl?: string;
+  model: string;
+  preset?: string;
+  apiKey?: string;
+}
+
+export interface ModelSummary {
+  id: string;
+  name: string;
+  description?: string;
+  contextWindow?: number;
+  tools: boolean;
+}
+
+export interface ProviderError {
+  code: string;
+  message: string;
+}
+
+export interface ProviderAuthView {
+  kind: ProviderKind;
+  status: 'signed-out' | 'pending' | 'connected' | 'error';
+  authorizeUrl?: string;
+  expiresAt?: number;
+  error?: string;
 }
 
 export interface Settings {
@@ -253,9 +309,11 @@ export interface Settings {
   notificationPreview: boolean;
   agentInstructions: string;
   triage: boolean;
-  aiMode: 'local' | 'cloud-redacted' | 'cloud';
+  hideSecrets: boolean;
   providers: Provider[];
   defaultModel?: string;
+  shortcutScheme?: 'standard' | 'outlook';
+  singleKeyShortcuts?: boolean;
 }
 
 export interface ToolLine {
@@ -454,7 +512,16 @@ export type MailRequest =
       /** SMTP mailbox; optional only when `username` is already a UPN. */
       mailbox?: string;
     }
-  | { op: 'onboarding_complete'; aiMode?: Settings['aiMode']; provider?: Id }
+  | { op: 'provider_list' }
+  | { op: 'provider_save'; profile: ProviderSaveInput }
+  | { op: 'provider_remove'; kind: ProviderKind }
+  | { op: 'provider_models'; kind: ProviderKind }
+  | { op: 'provider_test'; kind: ProviderKind }
+  | { op: 'provider_select'; kind?: ProviderKind | null }
+  | { op: 'provider_auth_start'; kind: ProviderKind }
+  | { op: 'provider_auth_status'; kind: ProviderKind }
+  | { op: 'provider_auth_cancel'; kind: ProviderKind }
+  | { op: 'onboarding_complete'; provider?: Id }
   | { op: 'simulate'; state: { offline?: boolean; banners?: Banner[]; sync?: SyncState } };
 
 export interface ComposerDraft {
@@ -510,6 +577,7 @@ export interface AgentThreadResponse {
 export interface AgentSendResponse {
   thread: AgentThread;
   pendingApproval?: Approval;
+  redactions?: { hidden: number; byCategory?: Record<string, number> };
 }
 export interface ActivityResponse {
   entries: ActivityEntry[];
@@ -604,6 +672,15 @@ export interface MailResponseMap {
   discover_account: DiscoverAccountResponse;
   connect_mock: ConnectMockResponse;
   connect_exchange: ConnectExchangeResponse;
+  provider_list: ProviderList;
+  provider_save: ProviderList;
+  provider_remove: ProviderList;
+  provider_models: { models: ModelSummary[]; error?: ProviderError };
+  provider_test: { ok: boolean; message?: string; error?: ProviderError };
+  provider_select: ProviderList;
+  provider_auth_start: ProviderAuthView;
+  provider_auth_status: ProviderAuthView;
+  provider_auth_cancel: ProviderAuthView;
   onboarding_complete: OnboardingCompleteResponse;
   simulate: { sync: SyncState; banners: Banner[] };
 }

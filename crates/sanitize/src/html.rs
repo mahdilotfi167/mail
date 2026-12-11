@@ -4,9 +4,10 @@ use std::collections::{HashMap, HashSet};
 use ammonia::{Builder, UrlRelative};
 
 use crate::SanitizedBody;
-use crate::dom::document_direction;
+use crate::dom::{document_direction, is_over_limit};
 use crate::format::strip_unsafe_format_chars;
-use crate::text::html_to_plain_text;
+use crate::text::{html_to_plain_text, html_to_plain_text_linear};
+use crate::text_to_paragraphs;
 
 /// Tags that can appear in a sanitized mail body.
 ///
@@ -644,6 +645,17 @@ fn valid_border(value: &str) -> bool {
 
 /// Sanitizes `input` and returns the allowlisted HTML fragment.
 pub(crate) fn sanitize_html(input: &str) -> String {
+    if is_over_limit(input) {
+        // Keep the text, drop the structure. The text walker is iterative, so
+        // this is safe for any nesting, and escaping the paragraphs keeps the
+        // result inert even though it never went through ammonia.
+        return text_to_paragraphs(&html_to_plain_text_linear(input));
+    }
+    sanitize_html_within_limits(input)
+}
+
+/// Sanitizes a body already known to be within the size limits.
+fn sanitize_html_within_limits(input: &str) -> String {
     // Document-level tags are stripped during fragment parsing, but a sender's
     // `<html dir>` or `<body dir>` still controls how the whole message reads.
     let document_dir = document_direction(input);
@@ -672,7 +684,13 @@ pub(crate) fn sanitize_html(input: &str) -> String {
 /// Sanitizes `input` once and derives both output forms from the same cleaned
 /// HTML, so display and model copies cannot drift apart.
 pub(crate) fn sanitize_body(input: &str) -> SanitizedBody {
-    let html = sanitize_html(input);
+    if is_over_limit(input) {
+        let text = html_to_plain_text_linear(input);
+        let html = text_to_paragraphs(&text);
+        return SanitizedBody { html, text };
+    }
+
+    let html = sanitize_html_within_limits(input);
     let text = html_to_plain_text(&html);
 
     SanitizedBody { html, text }

@@ -1,7 +1,10 @@
 //! Application service boundary shared by native entry points.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use agent_api::{
     AccountId, AgentEngine, ApprovalStore, AuditSink, ChatModel, Clock, ConversationStore,
@@ -14,9 +17,10 @@ use agent_service::{
 use mail_agent::{MemoryAudit, SqliteConversationStore};
 use mail_agent_engine_native::NativeEngine;
 use mail_agent_ews::EwsClient;
-use mail_agent_llm::{OpenAiCompatConfig, OpenAiCompatModel};
+use mail_agent_llm::{OpenAiCompatConfig, OpenAiCompatModel, RedactingModel, RedactionStats};
 use mail_agent_secrets::{KeyringStore, SecretStore};
-use mail_agent_store::{MessageBody, SearchQuery, Store};
+use mail_agent_store::{CURRENT_BODY_VERSION, MessageBody, SearchQuery, Store};
+use scheduler::{SyncConfig, SyncCoordinator, SyncRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -31,7 +35,10 @@ pub mod mailbox_settings;
 #[allow(dead_code)]
 mod presentation;
 pub use presentation::dangerous_attachment;
+mod providers;
+pub mod scheduler;
 mod settings;
+mod stream;
 #[allow(dead_code)]
 mod sync;
 #[allow(dead_code)]
@@ -61,6 +68,32 @@ enum Request {
     Ping {},
     UpdateSettings {
         patch: Value,
+    },
+    ProviderList {},
+    ProviderSave {
+        profile: providers::ProviderSaveRequest,
+    },
+    ProviderRemove {
+        kind: providers::ProviderKind,
+    },
+    ProviderModels {
+        kind: providers::ProviderKind,
+    },
+    ProviderTest {
+        kind: providers::ProviderKind,
+    },
+    ProviderSelect {
+        #[serde(default)]
+        kind: Option<providers::ProviderKind>,
+    },
+    ProviderAuthStart {
+        kind: providers::ProviderKind,
+    },
+    ProviderAuthStatus {
+        kind: providers::ProviderKind,
+    },
+    ProviderAuthCancel {
+        kind: providers::ProviderKind,
     },
     SaveDraft {
         draft: composer::ComposerDraft,
@@ -187,7 +220,9 @@ enum Request {
 
 pub struct Runtime {
     core: mail_agent_core::Runtime<()>,
-    mailbox: Arc<Mutex<Option<Mailbox>>>,
+    mailbox: Arc<Mutex<Option<Arc<Mailbox>>>>,
+    /// One coordinator per connected account. Replaced atomically on connect.
+    sync: Mutex<Option<SyncRuntime>>,
     agent: Mutex<Option<AgentRuntime>>,
     /// Serializes account replacement so a connect cannot race another connect.
     connect: Mutex<()>,
@@ -195,9 +230,32 @@ pub struct Runtime {
     /// the first answer already reflects a restored account.
     restored: tokio::sync::watch::Sender<bool>,
     secrets: Arc<dyn SecretStore>,
+    providers: Mutex<providers::ModelRegistry>,
+    provider_auth: providers::ProviderAuth,
+    hide_secrets: Arc<AtomicBool>,
+    redaction_stats: Arc<RedactionStats>,
     preferences: Mutex<Value>,
+    /// True while any app window has focus. The scheduler uses it for cadence.
+    app_active: Arc<std::sync::atomic::AtomicBool>,
+    /// UNIX milliseconds when this process opened its runtime. Notifications
+    /// never fire for mail older than this.
+    app_started_at_ms: i64,
     attachments: attachments::AttachmentCache,
     trusted_senders: Mutex<Vec<String>>,
+}
+
+struct SyncRuntime {
+    coordinator: SyncCoordinator,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for SyncRuntime {
+    fn drop(&mut self) {
+        self.coordinator.shutdown();
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
 }
 
 /// The non-secret details needed to reconnect the last production account at
@@ -247,6 +305,7 @@ struct AgentRuntime {
 enum AgentKind {
     MockExchangeSafeFixture,
     LocalModel,
+    Provider,
 }
 
 impl AgentKind {
@@ -254,6 +313,7 @@ impl AgentKind {
         match self {
             Self::MockExchangeSafeFixture => "mock-exchange-safe-fixture",
             Self::LocalModel => "local-model",
+            Self::Provider => "provider",
         }
     }
 }
@@ -265,11 +325,67 @@ struct Mailbox {
     email: String,
     display_name: String,
     sign_in_method: &'static str,
-    client: EwsClient,
+    /// Only network calls take this lock. Store reads never wait for a sync.
+    client: Mutex<EwsClient>,
     store: Arc<Store>,
 }
 
-struct MailboxDraftSink(Arc<Mutex<Option<Mailbox>>>);
+impl Mailbox {
+    fn account_id(&self) -> &str {
+        &self.id
+    }
+
+    /// Second client for the streaming worker. NTLM is connection-bound, so
+    /// the worker must not share the request client.
+    async fn fork_client(&self) -> Result<EwsClient, String> {
+        let client = self.client.lock().await;
+        client
+            .fork()
+            .map_err(|_| "Could not start the Exchange streaming client".to_owned())
+    }
+
+    /// Return a cached body without touching the network. A miss takes the
+    /// client lock only for the one `GetItem` that has to fetch it, then runs
+    /// the CPU sanitizer on its own 4 MiB-stack thread with no lock held.
+    async fn ensure_body(&self, item_id: &str) -> Result<Option<MessageBody>, sync::SyncError> {
+        if let Some(body) = self.store.get_body(item_id)?
+            && body.version >= CURRENT_BODY_VERSION
+        {
+            return Ok(Some(body));
+        }
+        // A delta sync may change the message while the body is sanitized. The
+        // conditional commit rejects that write; one retry picks up the new
+        // revision without ever exposing stale content as current.
+        for _ in 0..2 {
+            let item = {
+                let mut client = self.client.lock().await;
+                sync::SyncEngine::new(&mut client, &self.store)
+                    .fetch_item_details(item_id)
+                    .await?
+            };
+            let Some(item) = item else {
+                return Ok(None);
+            };
+            let existing = self.store.get_item(item_id)?;
+            let Some(prepared) =
+                sync::prepare_details_off_thread(item_id.to_owned(), item, existing)
+                    .await
+                    .map_err(|_| sync::SyncError::Sanitizer)?
+            else {
+                return Ok(None);
+            };
+            if sync::commit_details(&self.store, &prepared)? {
+                return Ok(Some(prepared.body));
+            }
+        }
+        Err(sync::SyncError::StaleDetails)
+    }
+}
+
+struct MailboxDraftSink {
+    mailbox: Arc<Mutex<Option<Arc<Mailbox>>>>,
+    sync: Option<SyncCoordinator>,
+}
 
 #[async_trait::async_trait]
 impl agent_bridge::DraftSink for MailboxDraftSink {
@@ -278,23 +394,33 @@ impl agent_bridge::DraftSink for MailboxDraftSink {
         account: &agent_api::AccountId,
         message: mail_agent_ews::NewMessage,
     ) -> Result<agent_bridge::SavedDraft, agent_bridge::DraftSinkError> {
-        let mut mailbox = self.0.lock().await;
-        let state = mailbox
-            .as_mut()
+        let state = self
+            .mailbox
+            .lock()
+            .await
+            .clone()
             .filter(|state| state.id == account.as_str())
             .ok_or_else(|| agent_bridge::DraftSinkError::definite("Mailbox is not connected"))?;
-        let saved = state
-            .client
-            .create_message(message, mail_agent_ews::SaveMode::SaveOnly)
-            .await
-            .map_err(|error| {
-                if error.may_have_succeeded() {
-                    agent_bridge::DraftSinkError::ambiguous("Check Drafts before trying again")
-                } else {
-                    agent_bridge::DraftSinkError::definite("Exchange rejected the draft")
-                }
-            })?;
-        let _ = refresh(state).await;
+        let saved = {
+            let mut client = state.client.lock().await;
+            client
+                .create_message(message, mail_agent_ews::SaveMode::SaveOnly)
+                .await
+                .map_err(|error| {
+                    if error.may_have_succeeded() {
+                        agent_bridge::DraftSinkError::ambiguous("Check Drafts before trying again")
+                    } else {
+                        agent_bridge::DraftSinkError::definite("Exchange rejected the draft")
+                    }
+                })?
+        };
+        if let Some(sync) = &self.sync {
+            // The approval must not return before the new draft is visible in
+            // the local store. This mirrors the post-write sync used by
+            // `Runtime::mutate`; the sync is read-only, so it never adds a
+            // second Exchange write or sends the draft.
+            let _ = sync.request(SyncRequest::All).await;
+        }
         Ok(agent_bridge::SavedDraft {
             draft_id: saved.id.id,
             change_key: saved.change_key.map(|key| key.0),
@@ -305,7 +431,7 @@ impl agent_bridge::DraftSink for MailboxDraftSink {
 /// Local-first reads fetch and sanitize a body only when the cache misses.
 struct MailboxBodyFetcher {
     account_id: String,
-    mailbox: Arc<Mutex<Option<Mailbox>>>,
+    mailbox: Arc<Mutex<Option<Arc<Mailbox>>>>,
 }
 
 #[async_trait::async_trait]
@@ -314,46 +440,56 @@ impl agent_bridge::MailBodyFetcher for MailboxBodyFetcher {
         &self,
         item_id: &str,
     ) -> Result<Option<MessageBody>, mail_agent::ReadError> {
-        let mut mailbox = self.mailbox.lock().await;
-        let state = mailbox
-            .as_mut()
+        let state = self
+            .mailbox
+            .lock()
+            .await
+            .clone()
             .filter(|state| state.id == self.account_id)
             .ok_or_else(|| mail_agent::ReadError::Failed("Mailbox is not connected".to_owned()))?;
-        sync::SyncEngine::new(&mut state.client, &state.store)
-            .ensure_body(item_id)
-            .await
-            .map_err(|_| {
-                mail_agent::ReadError::Failed("The message body could not be loaded".to_owned())
-            })
+        state.ensure_body(item_id).await.map_err(|_| {
+            mail_agent::ReadError::Failed("The message body could not be loaded".to_owned())
+        })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mock_agent(
     account_id: &str,
     account_email: &str,
-    mailbox: Arc<Mutex<Option<Mailbox>>>,
+    mailbox: Arc<Mutex<Option<Arc<Mailbox>>>>,
+    sync: Option<SyncCoordinator>,
     store: Arc<Store>,
     agent_store: Arc<SqliteConversationStore>,
+    hide_secrets: Arc<AtomicBool>,
+    redaction_stats: Arc<RedactionStats>,
 ) -> Result<AgentRuntime, String> {
     build_agent(
         account_id,
         account_email,
         mailbox,
+        sync,
         store,
         agent_store,
         AgentService::fixture_model(),
         AgentKind::MockExchangeSafeFixture,
+        hide_secrets,
+        redaction_stats,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_agent(
     account_id: &str,
     account_email: &str,
-    mailbox: Arc<Mutex<Option<Mailbox>>>,
+    mailbox: Arc<Mutex<Option<Arc<Mailbox>>>>,
+    sync: Option<SyncCoordinator>,
     store: Arc<Store>,
     agent_store: Arc<SqliteConversationStore>,
     model: Arc<dyn ChatModel>,
     kind: AgentKind,
+    hide_secrets: Arc<AtomicBool>,
+    redaction_stats: Arc<RedactionStats>,
 ) -> Result<AgentRuntime, String> {
     let account = AccountId::parse(account_id)
         .ok_or_else(|| "Invalid assistant account identifier".to_owned())?;
@@ -367,9 +503,18 @@ fn build_agent(
             mailbox: mailbox.clone(),
         })),
     );
-    let draft_sink: Arc<dyn agent_bridge::DraftSink> = Arc::new(MailboxDraftSink(mailbox));
+    let draft_sink: Arc<dyn agent_bridge::DraftSink> = Arc::new(MailboxDraftSink { mailbox, sync });
     let threads: Arc<dyn ThreadDirectory> = Arc::new(MemoryThreadDirectory::new());
     let engine: Arc<dyn AgentEngine> = Arc::new(NativeEngine::new());
+
+    // Hide secrets at the one choke point every model call passes through.
+    // Provider models arrive wrapped; wrapping again is idempotent and lets the
+    // shared switch and counter reach the fixture and local override too.
+    let model: Arc<dyn ChatModel> = Arc::new(
+        RedactingModel::new(model)
+            .with_enabled_flag(hide_secrets)
+            .with_stats(redaction_stats.clone()),
+    );
 
     let mut config = AgentServiceConfig::new(
         engine,
@@ -385,6 +530,7 @@ fn build_agent(
     );
     config.account_email = Some(account_email.to_owned());
     config.approval_actor_label = "desktop-approval-window".to_owned();
+    config.redaction_stats = Some(redaction_stats);
 
     Ok(AgentRuntime {
         service: AgentService::new(config),
@@ -394,6 +540,10 @@ fn build_agent(
 
 fn agent_unavailable() -> String {
     "The assistant is not configured for this mailbox. Start the app with a local model or connect Mock Exchange.".to_owned()
+}
+
+fn provider_env_override() -> bool {
+    std::env::var("MAIL_AGENT_LOCAL_MODEL").is_ok()
 }
 
 fn local_model_config(
@@ -444,14 +594,39 @@ impl Runtime {
         })?;
         let has_saved_session = SavedSession::path(&path).exists();
         let trusted_senders = load_trusted_senders(&path);
+        let preferences = settings::load(&path);
+        let hide_secrets = Arc::new(AtomicBool::new(
+            preferences
+                .get("hideSecrets")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        ));
+        let redaction_stats = Arc::new(RedactionStats::new());
+        let providers = providers::ModelRegistry::open(
+            &path,
+            secrets.clone(),
+            hide_secrets.clone(),
+            redaction_stats.clone(),
+        );
+        let provider_auth = providers::ProviderAuth::new(secrets.clone());
         Ok(Self {
             core: mail_agent_core::Runtime::new(path),
             mailbox: Arc::new(Mutex::new(None)),
+            sync: Mutex::new(None),
             agent: Mutex::new(None),
             connect: Mutex::new(()),
             restored: tokio::sync::watch::channel(!has_saved_session).0,
             secrets,
-            preferences: Mutex::new(settings::defaults()),
+            providers: Mutex::new(providers),
+            provider_auth,
+            hide_secrets,
+            redaction_stats,
+            preferences: Mutex::new(preferences),
+            app_active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            app_started_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or(0),
             attachments: attachments::AttachmentCache::new(),
             trusted_senders: Mutex::new(trusted_senders),
         })
@@ -459,6 +634,125 @@ impl Runtime {
 
     pub fn data_dir(&self) -> &std::path::Path {
         self.core.data_dir()
+    }
+
+    /// Subscribe the shell to sync events for the current account. A new
+    /// receiver is created per call; events are not replayed.
+    pub async fn subscribe_sync(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<scheduler::SyncEvent>> {
+        self.sync_coordinator()
+            .await
+            .map(|coordinator| coordinator.subscribe())
+    }
+
+    /// Public status snapshot for the shell's `mailagent://sync` payload.
+    pub async fn sync_state(&self) -> Option<scheduler::SyncState> {
+        self.sync_snapshot().await
+    }
+
+    pub fn is_app_active(&self) -> bool {
+        self.app_active.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// UNIX milliseconds when this process started. Notifications use it to
+    /// ignore mail that was already waiting in the mailbox.
+    pub fn app_started_at_ms(&self) -> i64 {
+        self.app_started_at_ms
+    }
+
+    /// Non-secret settings for the native notification center.
+    pub async fn preferences_snapshot(&self) -> Value {
+        self.preferences.lock().await.clone()
+    }
+
+    /// Clone the current mailbox only when it belongs to `account_id`.
+    async fn mailbox_for(&self, account_id: &str) -> Result<Arc<Mailbox>, String> {
+        self.mailbox
+            .lock()
+            .await
+            .clone()
+            .filter(|state| state.id == account_id)
+            .ok_or_else(|| "Mailbox is not connected".to_owned())
+    }
+
+    async fn sync_coordinator(&self) -> Option<SyncCoordinator> {
+        self.sync
+            .lock()
+            .await
+            .as_ref()
+            .map(|runtime| runtime.coordinator.clone())
+    }
+
+    async fn sync_snapshot(&self) -> Option<scheduler::SyncState> {
+        self.sync
+            .lock()
+            .await
+            .as_ref()
+            .map(|runtime| runtime.coordinator.snapshot())
+    }
+
+    /// Ask the coordinator for one sync and wait for its result.
+    async fn request_sync(&self, scope: SyncRequest) -> Result<scheduler::SyncReport, String> {
+        let sync = self
+            .sync_coordinator()
+            .await
+            .ok_or_else(|| "Mailbox is not connected".to_owned())?;
+        sync.request(scope).await.map_err(|failure| failure.message)
+    }
+
+    async fn persist_sync_paused(&self, paused: bool) -> Result<(), String> {
+        let mut preferences = self.preferences.lock().await;
+        preferences["syncPaused"] = json!(paused);
+        settings::save(self.data_dir(), &preferences);
+        Ok(())
+    }
+
+    async fn spawn_sync(
+        &self,
+        mailbox: Arc<Mailbox>,
+    ) -> (SyncCoordinator, Vec<tokio::task::JoinHandle<()>>) {
+        let preferences = self.preferences.lock().await.clone();
+        let paused = preferences
+            .get("syncPaused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let config = SyncConfig::from_preferences(&preferences);
+        let stream_mailbox = mailbox.clone();
+        let (coordinator, mut tasks) =
+            SyncCoordinator::spawn(mailbox, config, paused, self.app_active.clone());
+        tasks.push(tokio::spawn(crate::stream::run(
+            stream_mailbox,
+            coordinator.clone(),
+        )));
+        (coordinator, tasks)
+    }
+
+    async fn replace_sync(
+        &self,
+        coordinator: SyncCoordinator,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    ) {
+        let mut slot = self.sync.lock().await;
+        if let Some(previous) = slot.take() {
+            previous.coordinator.shutdown();
+            for task in &previous.tasks {
+                task.abort();
+            }
+        }
+        *slot = Some(SyncRuntime { coordinator, tasks });
+    }
+
+    /// Forward window focus from the shell. The scheduler owns the debounce and
+    /// the polling cadence; the shell only reports the boolean.
+    pub fn set_app_active(&self, active: bool) {
+        self.app_active
+            .store(active, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(slot) = self.sync.try_lock()
+            && let Some(runtime) = slot.as_ref()
+        {
+            runtime.coordinator.set_app_active(active);
+        }
     }
 
     /// Reconnect the last production account, if one was saved.
@@ -496,26 +790,40 @@ impl Runtime {
         }
     }
 
-    fn local_agent_for(
+    async fn local_agent_for(
         &self,
         account_id: &str,
         email: &str,
+        sync: Option<SyncCoordinator>,
         store: Arc<Store>,
         agent_store: Arc<SqliteConversationStore>,
     ) -> Result<Option<AgentRuntime>, String> {
-        let model = std::env::var("MAIL_AGENT_LOCAL_MODEL").ok();
-        let url = std::env::var("MAIL_AGENT_LOCAL_MODEL_URL").ok();
-        let Some(model) = local_model_config(model.as_deref(), url.as_deref())? else {
-            return Ok(None);
+        // A developer override always wins, including over a saved provider.
+        let override_model = std::env::var("MAIL_AGENT_LOCAL_MODEL").ok();
+        let model = if override_model.is_some() {
+            let url = std::env::var("MAIL_AGENT_LOCAL_MODEL_URL").ok();
+            let Some(model) = local_model_config(override_model.as_deref(), url.as_deref())? else {
+                return Ok(None);
+            };
+            (Arc::new(model) as Arc<dyn ChatModel>, AgentKind::LocalModel)
+        } else {
+            let selected = self.providers.lock().await.selected_model_or_none();
+            let Some(model) = selected else {
+                return Ok(None);
+            };
+            (model, AgentKind::Provider)
         };
         build_agent(
             account_id,
             email,
             self.mailbox.clone(),
+            sync,
             store,
             agent_store,
-            Arc::new(model),
-            AgentKind::LocalModel,
+            model.0,
+            model.1,
+            self.hide_secrets.clone(),
+            self.redaction_stats.clone(),
         )
         .map(Some)
     }
@@ -534,16 +842,20 @@ impl Runtime {
         if let Some(bytes) = self.attachments.get(&key) {
             return Ok(bytes);
         }
-        let mut mailbox = self.mailbox.lock().await;
-        let state = mailbox
-            .as_mut()
+        let state = self
+            .mailbox
+            .lock()
+            .await
+            .clone()
             .filter(|state| state.id == account_id)
             .ok_or("Mailbox is not connected")?;
-        let attachment = state
-            .client
-            .get_attachment(&mail_agent_ews::AttachmentId::new(attachment_id))
-            .await
-            .map_err(|_| "The attachment could not be loaded")?;
+        let attachment = {
+            let mut client = state.client.lock().await;
+            client
+                .get_attachment(&mail_agent_ews::AttachmentId::new(attachment_id))
+                .await
+                .map_err(|_| "The attachment could not be loaded")?
+        };
         let bytes = attachment.content.ok_or("The attachment has no content")?;
         self.attachments.put(key, bytes.clone());
         Ok(bytes)
@@ -610,13 +922,16 @@ impl Runtime {
         ) {
             let request: mailbox_settings::MailboxSettingsRequest =
                 serde_json::from_value(request).map_err(|_| "Invalid mailbox settings command")?;
-            let mut mailbox = self.mailbox.lock().await;
-            let state = mailbox
-                .as_mut()
+            let state = self
+                .mailbox
+                .lock()
+                .await
+                .clone()
                 .filter(|state| state.id == request.account_id())
                 .ok_or("Mailbox is not connected")?;
+            let mut client = state.client.lock().await;
             return request
-                .execute(&mut state.client)
+                .execute(&mut client)
                 .await
                 .map_err(|error| error.to_string());
         }
@@ -628,12 +943,9 @@ impl Runtime {
                 start,
                 end,
             } => {
-                let mut mailbox = self.mailbox.lock().await;
-                let state = mailbox
-                    .as_mut()
-                    .filter(|state| state.id == account_id)
-                    .ok_or("Mailbox is not connected")?;
-                let mut calendar = calendar::CalendarService::discover(&mut state.client)
+                let state = self.mailbox_for(&account_id).await?;
+                let mut client = state.client.lock().await;
+                let mut calendar = calendar::CalendarService::discover(&mut client)
                     .await
                     .map_err(|error| error.to_string())?;
                 let events = calendar
@@ -643,12 +955,9 @@ impl Runtime {
                 Ok(json!({"events": events}))
             }
             Request::SaveCalendarEvent { account_id, event } => {
-                let mut mailbox = self.mailbox.lock().await;
-                let state = mailbox
-                    .as_mut()
-                    .filter(|state| state.id == account_id)
-                    .ok_or("Mailbox is not connected")?;
-                let mut calendar = calendar::CalendarService::discover(&mut state.client)
+                let state = self.mailbox_for(&account_id).await?;
+                let mut client = state.client.lock().await;
+                let mut calendar = calendar::CalendarService::discover(&mut client)
                     .await
                     .map_err(|error| error.to_string())?;
                 let event = calendar
@@ -661,12 +970,9 @@ impl Runtime {
                 account_id,
                 event_id,
             } => {
-                let mut mailbox = self.mailbox.lock().await;
-                let state = mailbox
-                    .as_mut()
-                    .filter(|state| state.id == account_id)
-                    .ok_or("Mailbox is not connected")?;
-                let mut calendar = calendar::CalendarService::discover(&mut state.client)
+                let state = self.mailbox_for(&account_id).await?;
+                let mut client = state.client.lock().await;
+                let mut calendar = calendar::CalendarService::discover(&mut client)
                     .await
                     .map_err(|error| error.to_string())?;
                 calendar
@@ -677,21 +983,115 @@ impl Runtime {
             }
             Request::Ping {} => Ok(json!({ "status": "ok" })),
             Request::UpdateSettings { patch } => {
-                let mut preferences = self.preferences.lock().await;
-                settings::apply(&mut preferences, patch)?;
-                Ok(json!({"settings": *preferences}))
+                let (settings, paused_changed, paused) = {
+                    let mut preferences = self.preferences.lock().await;
+                    let was_paused = preferences
+                        .get("syncPaused")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    settings::apply(&mut preferences, patch)?;
+                    let paused = preferences
+                        .get("syncPaused")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    settings::save(self.data_dir(), &preferences);
+                    (preferences.clone(), was_paused != paused, paused)
+                };
+                self.hide_secrets.store(
+                    settings
+                        .get("hideSecrets")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true),
+                    Ordering::Relaxed,
+                );
+                if paused_changed && let Some(sync) = self.sync_coordinator().await {
+                    if paused {
+                        let _ = sync.pause().await;
+                    } else {
+                        let _ = sync.resume().await;
+                    }
+                }
+                Ok(json!({"settings": settings}))
+            }
+            Request::ProviderList {} => {
+                let list = self.providers.lock().await.list();
+                json_response(list)
+            }
+            Request::ProviderSave { profile } => {
+                let list = self.providers.lock().await.save(profile)?;
+                json_response(list)
+            }
+            Request::ProviderRemove { kind } => {
+                let list = self.providers.lock().await.remove(kind)?;
+                json_response(list)
+            }
+            Request::ProviderModels { kind } => {
+                let model = { self.providers.lock().await.catalog_model(kind)? };
+                match model.list_models().await {
+                    Ok(models) => Ok(json!({"models": models})),
+                    Err(error) => Ok(json!({
+                        "models": [],
+                        "error": providers::error_view(&error)
+                    })),
+                }
+            }
+            Request::ProviderTest { kind } => {
+                let model = { self.providers.lock().await.compat_model(kind)? };
+                match model.test_connection().await {
+                    Ok(_) => Ok(json!({
+                        "ok": true,
+                        "message": "Connection works. The model answered and called a test tool. You're ready to chat."
+                    })),
+                    Err(error) => Ok(json!({
+                        "ok": false,
+                        "error": providers::error_view(&error)
+                    })),
+                }
+            }
+            Request::ProviderSelect { kind } => {
+                if provider_env_override() {
+                    return Err(
+                        "The MAIL_AGENT_LOCAL_MODEL developer override is active. Remove it to use a provider."
+                            .into(),
+                    );
+                }
+                let (list, model) = {
+                    let registry = self.providers.lock().await;
+                    registry.select(kind)?
+                };
+                if let Some(model) = model {
+                    let agent = self.agent.lock().await;
+                    if let Some(runtime) = agent.as_ref() {
+                        runtime
+                            .service
+                            .set_model(model)
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
+                json_response(list)
+            }
+            Request::ProviderAuthStart { kind } => {
+                let view = self.provider_auth.start(kind).await?;
+                json_response(view)
+            }
+            Request::ProviderAuthStatus { kind } => {
+                let view = self.provider_auth.status(kind).await?;
+                json_response(view)
+            }
+            Request::ProviderAuthCancel { kind } => {
+                let view = self.provider_auth.cancel(kind).await?;
+                json_response(view)
             }
             Request::SaveDraft { draft } => {
-                let mut mailbox = self.mailbox.lock().await;
-                let state = mailbox
-                    .as_mut()
-                    .filter(|state| state.id == draft.account_id)
-                    .ok_or("Mailbox is not connected")?;
-                let saved = draft
-                    .save(&mut state.client)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let synced = refresh(state).await.is_ok();
+                let state = self.mailbox_for(&draft.account_id).await?;
+                let saved = {
+                    let mut client = state.client.lock().await;
+                    draft
+                        .save(&mut client)
+                        .await
+                        .map_err(|error| error.to_string())?
+                };
+                let synced = self.request_sync(SyncRequest::All).await.is_ok();
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
@@ -700,16 +1100,15 @@ impl Runtime {
                 )
             }
             Request::SendMessage { draft } => {
-                let mut mailbox = self.mailbox.lock().await;
-                let state = mailbox
-                    .as_mut()
-                    .filter(|state| state.id == draft.account_id)
-                    .ok_or("Mailbox is not connected")?;
-                let sent = draft
-                    .send(&mut state.client)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let synced = refresh(state).await.is_ok();
+                let state = self.mailbox_for(&draft.account_id).await?;
+                let sent = {
+                    let mut client = state.client.lock().await;
+                    draft
+                        .send(&mut client)
+                        .await
+                        .map_err(|error| error.to_string())?
+                };
+                let synced = self.request_sync(SyncRequest::All).await.is_ok();
                 Ok(json!({"messageId":sent.message_id,"undoSeconds":0,"needsReconcile":!synced}))
             }
             Request::ResolveRecipients { query } => {
@@ -722,11 +1121,7 @@ impl Runtime {
                 account_id,
                 conversation_id,
             } => {
-                let mut mailbox = self.mailbox.lock().await;
-                let state = mailbox
-                    .as_mut()
-                    .filter(|state| state.id == account_id)
-                    .ok_or("Mailbox is not connected")?;
+                let state = self.mailbox_for(&account_id).await?;
                 let items = state
                     .store
                     .list_conversation_items(&conversation_id)
@@ -736,7 +1131,7 @@ impl Runtime {
                 }
                 let mut messages = Vec::new();
                 for item in items {
-                    let body = sync::SyncEngine::new(&mut state.client, &state.store)
+                    let body = state
                         .ensure_body(&item.id)
                         .await
                         .map_err(|_| "Could not load the message body")?;
@@ -748,7 +1143,7 @@ impl Runtime {
                         &item,
                         body.as_ref(),
                         &attachments,
-                        &state.id,
+                        state.account_id(),
                         Some(state.email.as_str()),
                     ));
                 }
@@ -758,9 +1153,11 @@ impl Runtime {
                     .store
                     .list_conversation_items(&conversation_id)
                     .map_err(|_| "Could not read the conversation")?;
-                let summary =
-                    presentation::conversation_summary_from_store_items(&updated, &state.id)
-                        .ok_or("Conversation not found")?;
+                let summary = presentation::conversation_summary_from_store_items(
+                    &updated,
+                    state.account_id(),
+                )
+                .ok_or("Conversation not found")?;
                 // Hide quoted history that already has its own card.
                 presentation::dedupe_quoted(&mut messages);
                 Ok(json!({"summary": summary, "messages": messages}))
@@ -793,9 +1190,17 @@ impl Runtime {
                 self.mutate(account_id, ids, Mutation::Categories { add, remove })
                     .await
             }
-            // The EWS client does not model item:Flag yet (writes::ITEM_FLAG_SUPPORTED),
-            // so say so instead of reporting an invalid command.
-            Request::ToggleFlag { .. } => Err("Flagging messages is not supported yet".into()),
+            Request::ToggleFlag {
+                account_id,
+                ids,
+                value,
+            } => {
+                // The EWS client does not model item:Flag yet. Consume the
+                // parsed fields so the intentionally unsupported branch keeps
+                // the same IPC error without dead-code noise.
+                let _ = (account_id, ids, value);
+                Err("Flagging messages is not supported yet".into())
+            }
             Request::ArchiveMessages { account_id, ids } => {
                 self.mutate(account_id, ids, Mutation::Archive).await
             }
@@ -814,17 +1219,13 @@ impl Runtime {
                 account_id,
                 message_id,
             } => {
-                let mut mailbox = self.mailbox.lock().await;
-                let state = mailbox
-                    .as_mut()
-                    .filter(|state| state.id == account_id)
-                    .ok_or("Mailbox is not connected")?;
+                let state = self.mailbox_for(&account_id).await?;
                 let item = state
                     .store
                     .get_item(&message_id)
                     .map_err(|_| "Could not read the local message")?
                     .ok_or("Message not found")?;
-                let body = sync::SyncEngine::new(&mut state.client, &state.store)
+                let body = state
                     .ensure_body(&message_id)
                     .await
                     .map_err(|_| "Could not load the message body")?;
@@ -833,16 +1234,42 @@ impl Runtime {
                     .list_attachments(&message_id)
                     .map_err(|_| "Could not read attachments")?;
                 Ok(
-                    json!({"message": presentation::message_from_store(&item, body.as_ref(), &attachments, &state.id, Some(state.email.as_str()))}),
+                    json!({"message": presentation::message_from_store(&item, body.as_ref(), &attachments, state.account_id(), Some(state.email.as_str()))}),
                 )
             }
-            Request::SyncAction { action } if action == "now" || action == "resume" => {
-                let mut mailbox = self.mailbox.lock().await;
-                let state = mailbox.as_mut().ok_or("Mailbox is not connected")?;
-                refresh(state).await?;
-                Ok(json!({"sync":{"status":"idle","message":"Mailbox synchronized"}}))
-            }
-            Request::SyncAction { .. } => Err("Unsupported sync action".into()),
+            Request::SyncAction { action } => match action.as_str() {
+                "now" => {
+                    let sync = self
+                        .sync_coordinator()
+                        .await
+                        .ok_or("Mailbox is not connected")?;
+                    sync.sync_now().await.map_err(|failure| failure.message)?;
+                    Ok(
+                        json!({"sync":{"status":sync.status().as_str(),"message":"Mailbox synchronized"}}),
+                    )
+                }
+                "pause" => {
+                    let sync = self
+                        .sync_coordinator()
+                        .await
+                        .ok_or("Mailbox is not connected")?;
+                    sync.pause().await.map_err(|failure| failure.message)?;
+                    self.persist_sync_paused(true).await?;
+                    Ok(json!({"sync":{"status":"paused","message":"Background sync paused"}}))
+                }
+                "resume" => {
+                    let sync = self
+                        .sync_coordinator()
+                        .await
+                        .ok_or("Mailbox is not connected")?;
+                    sync.resume().await.map_err(|failure| failure.message)?;
+                    self.persist_sync_paused(false).await?;
+                    Ok(
+                        json!({"sync":{"status":sync.status().as_str(),"message":"Background sync resumed"}}),
+                    )
+                }
+                _ => Err("Unsupported sync action".into()),
+            },
             Request::Search {
                 account_id,
                 query,
@@ -852,13 +1279,9 @@ impl Runtime {
                 if server == Some(true) {
                     return Err("Server search is not available".into());
                 }
-                let mailbox = self.mailbox.lock().await;
-                let state = mailbox
-                    .as_ref()
-                    .filter(|state| state.id == account_id)
-                    .ok_or("Mailbox is not connected")?;
+                let state = self.mailbox_for(&account_id).await?;
                 let (items, total) = list_items(
-                    state,
+                    &state,
                     SearchQuery {
                         text: query,
                         limit: limit.unwrap_or(50).clamp(1, 100),
@@ -877,15 +1300,11 @@ impl Runtime {
                 sort,
                 focused,
             } => {
-                let mailbox = self.mailbox.lock().await;
-                let state = mailbox
-                    .as_ref()
-                    .filter(|state| state.id == account_id)
-                    .ok_or("Mailbox is not connected")?;
+                let state = self.mailbox_for(&account_id).await?;
                 let offset = offset.unwrap_or(0);
                 let _ = (sort, focused);
                 let (items, total) = list_items(
-                    state,
+                    &state,
                     SearchQuery {
                         text: query.unwrap_or_default(),
                         folder_id: Some(folder_id),
@@ -995,53 +1414,50 @@ impl Runtime {
                 }
                 let active_thread = agent_threads.first().cloned();
 
-                let (accounts, folders, calendars, connected) = {
-                    let mailbox = self.mailbox.lock().await;
-                    let state = mailbox
-                        .as_ref()
-                        .filter(|state| account_id.as_ref().is_none_or(|id| id == &state.id));
-                    let mut accounts = Vec::new();
-                    let mut folders = Vec::new();
-                    let mut calendars = Vec::new();
-                    let connected = state.is_some();
-                    if let Some(state) = state {
-                        accounts.push(json!({
-                            "id": state.id,
-                            "displayName": state.display_name,
-                            "email": state.email,
-                            "color": "blue",
-                            "server": state.endpoint,
-                            "signInMethod": state.sign_in_method,
-                            "status": "ok",
-                            "unread": 0
-                        }));
-                        for folder in state
-                            .store
-                            .list_folders()
-                            .map_err(|_| "Could not load folders")?
-                        {
-                            if folder.folder_class.as_deref() == Some("IPF.Appointment") {
-                                calendars.push(presentation::calendar_from_store_folder(
-                                    &folder,
-                                    presentation::CategoryColor::Blue,
-                                ));
-                                continue;
-                            }
-                            let label = folder.display_name.to_ascii_lowercase().replace(' ', "");
-                            let kind = if folder.id == state.inbox_id {
-                                presentation::FolderKind::Inbox
-                            } else {
-                                presentation::FolderKind::from_distinguished_id(&folder.id)
-                                    .or_else(|| {
-                                        presentation::FolderKind::from_distinguished_id(&label)
-                                    })
-                                    .unwrap_or(presentation::FolderKind::Custom)
-                            };
-                            folders.push(presentation::folder_from_store(&folder, &state.id, kind));
+                let state = self
+                    .mailbox
+                    .lock()
+                    .await
+                    .clone()
+                    .filter(|state| account_id.as_ref().is_none_or(|id| id == &state.id));
+                let mut accounts = Vec::new();
+                let mut folders = Vec::new();
+                let mut calendars = Vec::new();
+                let connected = state.is_some();
+                if let Some(state) = state.as_ref() {
+                    accounts.push(json!({
+                        "id": state.id,
+                        "displayName": state.display_name,
+                        "email": state.email,
+                        "color": "blue",
+                        "server": state.endpoint,
+                        "signInMethod": state.sign_in_method,
+                        "status": "ok",
+                        "unread": 0
+                    }));
+                    for folder in state
+                        .store
+                        .list_folders()
+                        .map_err(|_| "Could not load folders")?
+                    {
+                        if folder.folder_class.as_deref() == Some("IPF.Appointment") {
+                            calendars.push(presentation::calendar_from_store_folder(
+                                &folder,
+                                presentation::CategoryColor::Blue,
+                            ));
+                            continue;
                         }
+                        let label = folder.display_name.to_ascii_lowercase().replace(' ', "");
+                        let kind = if folder.id == state.inbox_id {
+                            presentation::FolderKind::Inbox
+                        } else {
+                            presentation::FolderKind::from_distinguished_id(&folder.id)
+                                .or_else(|| presentation::FolderKind::from_distinguished_id(&label))
+                                .unwrap_or(presentation::FolderKind::Custom)
+                        };
+                        folders.push(presentation::folder_from_store(&folder, &state.id, kind));
                     }
-                    (accounts, folders, calendars, connected)
-                };
+                }
                 let preferences = self.preferences.lock().await.clone();
                 let mut banners = Vec::new();
                 if agent_mode == Some(AgentKind::MockExchangeSafeFixture.label()) {
@@ -1057,13 +1473,26 @@ impl Runtime {
                         "message": "The assistant is using an explicitly configured model on this computer. Only enable this for a model server you trust."
                     }));
                 }
+                let sync = self
+                    .sync_snapshot()
+                    .await
+                    .map(|state| {
+                        json!({
+                            "status": state.status.as_str(),
+                            "lastSyncedAt": state.last_synced_at,
+                            "lastError": state.last_error,
+                            "paused": state.paused,
+                            "stream": state.stream
+                        })
+                    })
+                    .unwrap_or_else(|| json!({"status": "idle", "message": "Ready"}));
                 Ok(json!({
                     "accounts": accounts,
                     "folders": folders,
                     "categories": [],
                     "calendars": calendars,
                     "settings": preferences,
-                    "sync": {"status": "idle", "message": "Ready"},
+                    "sync": sync,
                     "onboarding": {"complete": connected, "step": 1},
                     "agent": {
                         "threads": agent_threads,
@@ -1091,27 +1520,45 @@ impl Runtime {
                     SqliteConversationStore::open(&db_path, &key)
                         .map_err(|_| "Could not open the assistant store".to_owned())?,
                 );
-                let mut state = Mailbox {
+                let state = Mailbox {
                     id: account_id.clone(),
                     inbox_id: inbox.id.as_str().to_owned(),
                     endpoint,
                     email: "demo@example.test".to_owned(),
                     display_name: "Mock Exchange".to_owned(),
                     sign_in_method: "basic",
-                    client,
+                    client: Mutex::new(client),
                     store: store.clone(),
                 };
-                refresh(&mut state).await?;
+                refresh(&state).await?;
                 let encrypted = state.store.cipher_version().ok().flatten().is_some();
-                let version = state.client.server_version();
+                let version = {
+                    let client = state.client.lock().await;
+                    client.server_version().map(str::to_owned)
+                };
                 let response = json!({"status": "ok", "inboxId": inbox.id.as_str(), "encrypted": encrypted, "serverVersion": version});
-                let agent = build_mock_agent(
+                let state = Arc::new(state);
+                let (sync, tasks) = self.spawn_sync(state.clone()).await;
+                sync.record_synced();
+                let agent = match build_mock_agent(
                     &account_id,
                     "demo@example.test",
                     self.mailbox.clone(),
+                    Some(sync.clone()),
                     store,
                     agent_store,
-                )?;
+                    self.hide_secrets.clone(),
+                    self.redaction_stats.clone(),
+                ) {
+                    Ok(agent) => agent,
+                    Err(error) => {
+                        for task in &tasks {
+                            task.abort();
+                        }
+                        return Err(error);
+                    }
+                };
+                self.replace_sync(sync, tasks).await;
                 let mut agent_slot = self.agent.lock().await;
                 *self.mailbox.lock().await = Some(state);
                 *agent_slot = Some(agent);
@@ -1218,13 +1665,19 @@ impl Runtime {
         if query.len() > 320 {
             return Err("Recipient query is too long".into());
         }
-        let mut mailbox = self.mailbox.lock().await;
-        let state = mailbox.as_mut().ok_or("Mailbox is not connected")?;
-        let contacts = state
-            .client
-            .resolve_names(query)
+        let state = self
+            .mailbox
+            .lock()
             .await
-            .map_err(|_| "Could not search the directory")?;
+            .clone()
+            .ok_or("Mailbox is not connected")?;
+        let contacts = {
+            let mut client = state.client.lock().await;
+            client
+                .resolve_names(query)
+                .await
+                .map_err(|_| "Could not search the directory")?
+        };
         Ok(contacts
             .iter()
             .map(presentation::contact_from_ews)
@@ -1240,11 +1693,7 @@ impl Runtime {
         if ids.is_empty() || ids.len() > 50 {
             return Err("Select between one and 50 messages".into());
         }
-        let mut mailbox = self.mailbox.lock().await;
-        let state = mailbox
-            .as_mut()
-            .filter(|state| state.id == account_id)
-            .ok_or("Mailbox is not connected")?;
+        let state = self.mailbox_for(&account_id).await?;
         let mut seen = std::collections::HashSet::new();
         let mut targets = Vec::new();
         for id in ids {
@@ -1290,27 +1739,30 @@ impl Runtime {
         } else {
             None
         };
-        let mut writer = writes::UserMailbox::new(&mut state.client);
-        let report = match mutation {
-            Mutation::Read(true) => writer.mark_read(&targets).await,
-            Mutation::Read(false) => writer.mark_unread(&targets).await,
-            Mutation::Categories { add, remove } => {
-                writer.categorize(&targets, &add, &remove).await
-            }
-            Mutation::Archive => writer.archive(&targets).await,
-            Mutation::Delete => writer.delete_messages(&targets).await,
-            Mutation::Move(_) => {
-                writer
-                    .move_to_folder(
-                        &targets,
-                        mail_agent_ews::FolderRef::id(
-                            destination.as_ref().ok_or("Destination folder not found")?,
-                        ),
-                    )
-                    .await
+        let report = {
+            let mut client = state.client.lock().await;
+            let mut writer = writes::UserMailbox::new(&mut client);
+            match mutation {
+                Mutation::Read(true) => writer.mark_read(&targets).await,
+                Mutation::Read(false) => writer.mark_unread(&targets).await,
+                Mutation::Categories { add, remove } => {
+                    writer.categorize(&targets, &add, &remove).await
+                }
+                Mutation::Archive => writer.archive(&targets).await,
+                Mutation::Delete => writer.delete_messages(&targets).await,
+                Mutation::Move(_) => {
+                    writer
+                        .move_to_folder(
+                            &targets,
+                            mail_agent_ews::FolderRef::id(
+                                destination.as_ref().ok_or("Destination folder not found")?,
+                            ),
+                        )
+                        .await
+                }
             }
         };
-        let synced = refresh(state).await.is_ok();
+        let synced = self.request_sync(SyncRequest::All).await.is_ok();
         if report.updated == 0 && report.has_failures() {
             return Err(if report.needs_reconcile {
                 "Exchange may have applied the change; check the mailbox before retrying"
@@ -1376,21 +1828,59 @@ impl Runtime {
         });
         let account_id = identity.account_id.clone();
         let email = identity.mailbox.clone();
-        let mut state = Mailbox {
+        let state = Mailbox {
             id: account_id.clone(),
             inbox_id: inbox.id.as_str().to_owned(),
             endpoint: identity.endpoint.to_string(),
             email: email.clone(),
             display_name: identity.display_name,
             sign_in_method: "ntlm",
-            client,
+            client: Mutex::new(client),
             store: store.clone(),
         };
-        let sync = match refresh(&mut state).await {
-            Ok(()) => json!({"status": "idle", "message": "Mailbox synchronized"}),
-            Err(message) => json!({"status": "error", "message": message}),
+        let (sync, initial_synced) = match refresh(&state).await {
+            Ok(()) => (
+                json!({"status": "idle", "message": "Mailbox synchronized"}),
+                true,
+            ),
+            Err(message) => (json!({"status": "error", "message": message}), false),
         };
-        let agent = self.local_agent_for(&account_id, &email, store, agent_store)?;
+
+        let state = Arc::new(state);
+        let (coordinator, tasks) = self.spawn_sync(state.clone()).await;
+        if initial_synced {
+            coordinator.record_synced();
+        }
+        let agent = match self
+            .local_agent_for(
+                &account_id,
+                &email,
+                Some(coordinator.clone()),
+                store,
+                agent_store,
+            )
+            .await
+        {
+            Ok(agent) => agent,
+            Err(error) => {
+                for task in &tasks {
+                    task.abort();
+                }
+                return Err(error);
+            }
+        };
+        SavedSession {
+            endpoint: endpoint.to_owned(),
+            username: username.to_owned(),
+            domain: domain.map(str::to_owned),
+            mailbox: mailbox.map(str::to_owned),
+        }
+        .save(self.data_dir())
+        .inspect_err(|_| {
+            for task in &tasks {
+                task.abort();
+            }
+        })?;
         let response = json!({
             "status": "ok",
             "accountId": &account_id,
@@ -1401,14 +1891,7 @@ impl Runtime {
             "sync": sync
         });
 
-        SavedSession {
-            endpoint: endpoint.to_owned(),
-            username: username.to_owned(),
-            domain: domain.map(str::to_owned),
-            mailbox: mailbox.map(str::to_owned),
-        }
-        .save(self.data_dir())?;
-
+        self.replace_sync(coordinator, tasks).await;
         // Match AgentSend and the draft sink: claim the agent slot before the
         // mailbox so a new connection cannot leave an old agent attached.
         let mut agent_slot = self.agent.lock().await;
@@ -1418,8 +1901,10 @@ impl Runtime {
     }
 }
 
-async fn refresh(state: &mut Mailbox) -> Result<(), String> {
-    let report = sync::SyncEngine::new(&mut state.client, &state.store)
+async fn refresh(state: &Mailbox) -> Result<(), String> {
+    let mut client = state.client.lock().await;
+    let report = sync::SyncEngine::new(&mut client, &state.store)
+        .with_new_mail_filter(state.inbox_id.as_str(), state.email.as_str())
         .sync_all()
         .await
         .map_err(|_| "Could not synchronize the mailbox")?;
@@ -1882,8 +2367,7 @@ mod tests {
                     .unwrap_or(&Vec::new())
                     .clone()
             })
-            .find(|attachment| attachment["inline"] == true)
-            .map(|attachment| attachment.clone());
+            .find(|attachment| attachment["inline"] == true);
         assert!(
             inline_attachment.is_some(),
             "inline attachment must be presented"
@@ -1968,5 +2452,133 @@ mod tests {
             writes_before_failure + 1
         );
         assert!(runtime.dispatch(json!({"op":"get_conversation","accountId":"other","conversationId":conversation_id})).await.is_err());
+    }
+
+    async fn connected_mock() -> (
+        mock_exchange::MockServer,
+        tempfile::TempDir,
+        Runtime,
+        String,
+        String,
+    ) {
+        let server = mock_exchange::MockServer::start(mock_exchange::MockConfig {
+            auth: mock_exchange::AuthMode::None,
+            ..mock_exchange::MockConfig::default()
+        })
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open_with_secrets(
+            dir.path().into(),
+            Arc::new(mail_agent_secrets::MemoryStore::default()),
+        )
+        .unwrap();
+        let connected = runtime
+            .dispatch(json!({"op":"connect_mock", "endpoint": server.endpoint().as_str()}))
+            .await
+            .unwrap();
+        let inbox_id = connected["inboxId"].as_str().unwrap().to_owned();
+        let bootstrap = runtime.dispatch(json!({"op":"bootstrap"})).await.unwrap();
+        let account_id = bootstrap["accounts"][0]["id"].as_str().unwrap().to_owned();
+        (server, dir, runtime, account_id, inbox_id)
+    }
+
+    async fn wait_for_sync_items(server: &mock_exchange::MockServer, after: u64) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while server.exchange().sync_items_started() <= after {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a SyncFolderItems request should reach the mock");
+    }
+
+    #[tokio::test]
+    async fn reads_return_while_a_sync_is_blocked_on_the_mock() {
+        let (server, _dir, runtime, account_id, inbox_id) = connected_mock().await;
+        let before = server.exchange().sync_items_started();
+        server.exchange().delay_sync_items(1, 1_000);
+
+        let syncing = runtime.dispatch(json!({"op":"sync_action","action":"now"}));
+        let reading = async {
+            wait_for_sync_items(&server, before).await;
+            tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                list_inbox(&runtime, &account_id, &inbox_id),
+            )
+            .await
+            .expect("a store read must not wait for the sync's client lock")
+        };
+        let (sync_result, read_result) = tokio::join!(syncing, reading);
+        sync_result.unwrap();
+        let page = read_result;
+        assert!(page["items"].as_array().is_some());
+        assert!(
+            page["total"].as_u64().is_some(),
+            "the read must return a complete store page"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_inbox_requests_while_one_runs_add_one_sync() {
+        let (server, _dir, runtime, _account_id, _inbox_id) = connected_mock().await;
+        let coordinator = runtime.sync_coordinator().await.expect("coordinator");
+        let before = server.exchange().sync_items_started();
+        server.exchange().delay_sync_items(1, 300);
+
+        let first = tokio::spawn({
+            let coordinator = coordinator.clone();
+            async move { coordinator.request(SyncRequest::Inbox).await }
+        });
+        wait_for_sync_items(&server, before).await;
+
+        let (second, third) = tokio::join!(
+            coordinator.request(SyncRequest::Inbox),
+            coordinator.request(SyncRequest::Inbox)
+        );
+        second.expect("second request");
+        third.expect("third request");
+        first.await.unwrap().expect("first request");
+
+        assert_eq!(
+            server.exchange().sync_items_started() - before,
+            2,
+            "the duplicate Inbox requests share one extra run"
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_stops_background_sync_but_sync_now_still_runs() {
+        let (server, _dir, runtime, _account_id, _inbox_id) = connected_mock().await;
+        let coordinator = runtime.sync_coordinator().await.expect("coordinator");
+
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"pause"}))
+            .await
+            .unwrap();
+        assert!(coordinator.is_paused());
+
+        let before = server.exchange().sync_items_started();
+        coordinator.try_request(SyncRequest::Inbox);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(
+            server.exchange().sync_items_started(),
+            before,
+            "background work must not run while paused"
+        );
+
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
+        assert!(server.exchange().sync_items_started() > before);
+
+        let resumed_at = server.exchange().sync_items_started();
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"resume"}))
+            .await
+            .unwrap();
+        assert!(!coordinator.is_paused());
+        wait_for_sync_items(&server, resumed_at).await;
     }
 }

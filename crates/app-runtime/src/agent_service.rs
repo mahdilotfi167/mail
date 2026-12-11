@@ -67,7 +67,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use agent_api::{
@@ -83,6 +83,8 @@ use mail_agent::{
     AuthorizationService, DefaultPolicy, MailReadProvider, ScopedContextPolicy, WriteExecutor,
     authorization::StaticClassifier, read_tool_specs,
 };
+use mail_agent_llm::RedactionStats;
+use mail_agent_sanitize::secrets::RedactionCounts;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -319,6 +321,29 @@ pub struct AgentSendResponse {
     pub thread: AgentThread,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_approval: Option<UiApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redactions: Option<RedactionView>,
+}
+
+/// Display-safe counts for the "N secrets hidden" line.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedactionView {
+    pub hidden: usize,
+    #[serde(default)]
+    pub by_category: BTreeMap<String, usize>,
+}
+
+impl From<RedactionCounts> for RedactionView {
+    fn from(counts: RedactionCounts) -> Self {
+        Self {
+            hidden: counts.total(),
+            by_category: counts
+                .iter()
+                .map(|(category, count)| (category.label().to_owned(), count))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +439,7 @@ pub struct AgentServiceConfig {
     pub context: Option<Arc<dyn ContextPolicy>>,
     pub account_email: Option<String>,
     pub approval_actor_label: String,
+    pub redaction_stats: Option<Arc<RedactionStats>>,
 }
 
 impl AgentServiceConfig {
@@ -445,6 +471,7 @@ impl AgentServiceConfig {
             context: None,
             account_email: None,
             approval_actor_label: "approval-window".to_owned(),
+            redaction_stats: None,
         }
     }
 }
@@ -482,7 +509,8 @@ impl Drop for ActiveRun<'_> {
 /// The complete UI controller for one signed-in account.
 pub struct AgentService {
     engine: Arc<dyn AgentEngine>,
-    model: Arc<dyn ChatModel>,
+    /// The current provider. A running turn keeps the `Arc` it started with.
+    model: RwLock<Arc<dyn ChatModel>>,
     store: Arc<dyn ConversationStore>,
     approvals: Arc<dyn ApprovalStore>,
     threads: Arc<dyn ThreadDirectory>,
@@ -495,6 +523,7 @@ pub struct AgentService {
     limits: RunLimits,
     context: Arc<dyn ContextPolicy>,
     approval_actor_label: String,
+    redaction_stats: Option<Arc<RedactionStats>>,
     active: Mutex<HashMap<ThreadId, ActiveRunState>>,
     demo_models: Mutex<HashMap<ThreadId, Arc<dyn ChatModel>>>,
 }
@@ -516,6 +545,7 @@ impl AgentService {
             context,
             account_email,
             approval_actor_label,
+            redaction_stats,
         } = config;
 
         let reviews: Arc<dyn agent_api::ReviewSource> =
@@ -535,7 +565,7 @@ impl AgentService {
 
         Self {
             engine,
-            model,
+            model: RwLock::new(model),
             store,
             approvals,
             threads,
@@ -548,6 +578,7 @@ impl AgentService {
             limits,
             context: context.unwrap_or_else(|| Arc::new(ScopedContextPolicy::new())),
             approval_actor_label,
+            redaction_stats,
             active: Mutex::new(HashMap::new()),
             demo_models: Mutex::new(HashMap::new()),
         }
@@ -619,8 +650,26 @@ impl AgentService {
         &self,
         request: AgentSendRequest,
     ) -> Result<AgentSendResponse, AgentServiceError> {
-        self.send_with_model(request, self.model.clone(), false)
+        self.send_with_model(request, self.current_model()?, false)
             .await
+    }
+
+    /// Hot-swap the provider. A turn that already started keeps its old
+    /// `Arc<dyn ChatModel>`; the next turn uses `model`.
+    pub fn set_model(&self, model: Arc<dyn ChatModel>) -> Result<(), AgentServiceError> {
+        let mut current = self
+            .model
+            .write()
+            .map_err(|_| AgentServiceError::Unavailable)?;
+        *current = model;
+        Ok(())
+    }
+
+    fn current_model(&self) -> Result<Arc<dyn ChatModel>, AgentServiceError> {
+        self.model
+            .read()
+            .map(|model| model.clone())
+            .map_err(|_| AgentServiceError::Unavailable)
     }
 
     /// Fixture-only deterministic draft demo.
@@ -700,6 +749,9 @@ impl AgentService {
             );
         }
 
+        if let Some(stats) = &self.redaction_stats {
+            stats.reset();
+        }
         let run = self.begin(&thread)?;
         if fixture_demo {
             self.set_demo_model(&thread, model.clone())?;
@@ -716,6 +768,11 @@ impl AgentService {
         ))
         .await;
         drop(run);
+        let redactions = self
+            .redaction_stats
+            .as_ref()
+            .map(|stats| RedactionView::from(stats.snapshot()))
+            .filter(|view| view.hidden > 0);
 
         let conversation = match self.conversation(&thread).await {
             Ok(conversation) => conversation,
@@ -747,6 +804,7 @@ impl AgentService {
         Ok(AgentSendResponse {
             thread: thread_view(&thread, &conversation, created_at_ms, &pending),
             pending_approval: pending.first().map(agent_bridge::approval_view),
+            redactions,
         })
     }
 
@@ -835,7 +893,7 @@ impl AgentService {
             Err(AgentServiceError::Busy) => return self.stale_result().await,
             Err(error) => return Err(error),
         };
-        let ctx = self.run_context(&thread, run.token(), self.model_for(&thread));
+        let ctx = self.run_context(&thread, run.token(), self.model_for(&thread)?);
         let events = drain(self.engine.resume(ctx, run_id, vec![decision])).await;
         drop(run);
 
@@ -977,12 +1035,16 @@ impl AgentService {
         }
     }
 
-    fn model_for(&self, thread: &ThreadId) -> Arc<dyn ChatModel> {
-        self.demo_models
+    fn model_for(&self, thread: &ThreadId) -> Result<Arc<dyn ChatModel>, AgentServiceError> {
+        if let Some(model) = self
+            .demo_models
             .lock()
             .ok()
             .and_then(|models| models.get(thread).cloned())
-            .unwrap_or_else(|| self.model.clone())
+        {
+            return Ok(model);
+        }
+        self.current_model()
     }
 }
 

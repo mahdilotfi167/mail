@@ -13,9 +13,10 @@ import {
   Workflow,
 } from 'lucide-react';
 import { useApp } from '@/app/app-context';
+import { useRunAction } from '@/app/actions';
 import { useSettings } from '@/app/settings-context';
 import { useI18n } from '@/i18n/i18n';
-import { navigate } from '@/router';
+import { navigate, useRoute } from '@/router';
 import { usePeople, useSearch } from '@/data/hooks';
 import { formatShortcut, shortcuts } from '@/lib/shortcuts';
 import { Dialog, DialogContent } from '@/components/ui/dialog';
@@ -30,6 +31,8 @@ export function CommandPalette() {
   const { t, bdi } = useI18n();
   const { commandOpen, setCommandOpen, activeAccountId, setAgentOpen, selectOnly, simulateError, setShowOnboarding, toast } = useApp();
   const { settings, setSettings } = useSettings();
+  const runAction = useRunAction();
+  const route = useRoute();
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -48,10 +51,10 @@ export function CommandPalette() {
 
   const items = useMemo<Item[]>(() => {
     const list: Item[] = [
-      { id: 'new', label: t('New message'), group: t('Actions'), hint: formatShortcut('Mod+N', isMac), icon: <Plus />, run: () => { setCommandOpen(false); document.dispatchEvent(new CustomEvent('mailagent:compose-new')); } },
-      { id: 'agent-toggle', label: t('Agent'), group: t('Actions'), hint: formatShortcut('Mod+KeyJ', isMac), icon: <Sparkles />, run: () => { setAgentOpen(true); setCommandOpen(false); } },
-      { id: 'archive', label: t('Archive'), group: t('Actions'), hint: formatShortcut('KeyE', isMac), icon: <Archive />, run: () => { setCommandOpen(false); document.dispatchEvent(new CustomEvent('mailagent:archive-current')); } },
-      { id: 'settings', label: t('Settings'), group: t('Actions'), hint: formatShortcut('Mod+Comma', isMac), icon: <Settings />, run: () => { setCommandOpen(false); navigate('/settings/appearance'); } },
+      { id: 'new', label: t('New message'), group: t('Actions'), hint: formatShortcut('Mod+N', isMac), icon: <Plus />, run: () => { setCommandOpen(false); runAction('new-message', 'global'); } },
+      { id: 'agent-toggle', label: t('Agent'), group: t('Actions'), hint: formatShortcut('Mod+KeyJ', isMac), icon: <Sparkles />, run: () => { setCommandOpen(false); runAction('toggle-agent', 'global'); } },
+      { id: 'archive', label: t('Archive'), group: t('Actions'), hint: formatShortcut('KeyE', isMac), icon: <Archive />, run: () => { setCommandOpen(false); runAction('archive', route.name === 'mail' ? (route.conversationId ? 'reader' : 'list') : 'global'); } },
+      { id: 'settings', label: t('Settings'), group: t('Actions'), hint: formatShortcut('Mod+Comma', isMac), icon: <Settings />, run: () => { setCommandOpen(false); runAction('settings', 'global'); } },
       { id: 'theme-light', label: `${t('Theme')}: ${t('Light')}`, group: t('Actions'), icon: settings.theme === 'light' ? <Check /> : undefined, run: () => { setSettings({ theme: 'light' }); setCommandOpen(false); } },
       { id: 'theme-dark', label: `${t('Theme')}: ${t('Dark')}`, group: t('Actions'), icon: settings.theme === 'dark' ? <Check /> : undefined, run: () => { setSettings({ theme: 'dark' }); setCommandOpen(false); } },
       { id: 'theme-system', label: `${t('Theme')}: ${t('System')}`, group: t('Actions'), icon: settings.theme === 'system' ? <Check /> : undefined, run: () => { setSettings({ theme: 'system' }); setCommandOpen(false); } },
@@ -61,11 +64,11 @@ export function CommandPalette() {
       { id: 'signin', label: t('Show sign-in error'), group: t('Actions'), run: () => { setCommandOpen(false); void simulateError('sign-in'); } },
       { id: 'connection', label: t('Show connection error'), group: t('Actions'), run: () => { setCommandOpen(false); void simulateError('connection'); } },
       { id: 'certificate', label: t('Show certificate error'), group: t('Actions'), run: () => { setCommandOpen(false); void simulateError('certificate'); } },
-      { id: 'inbox', label: t('Inbox'), group: t('Go to'), icon: <Mail />, run: () => { setCommandOpen(false); navigate('/mail/f-inbox'); } },
-      { id: 'drafts', label: t('Drafts'), group: t('Go to'), icon: <Mail />, run: () => { setCommandOpen(false); navigate('/mail/f-drafts'); } },
-      { id: 'sent', label: t('Sent'), group: t('Go to'), icon: <Mail />, run: () => { setCommandOpen(false); navigate('/mail/f-sent'); } },
-      { id: 'calendar', label: t('Calendar'), group: t('Go to'), icon: <CalendarDays />, run: () => { setCommandOpen(false); navigate('/calendar/week'); } },
-      { id: 'people', label: t('People'), group: t('Go to'), icon: <Users />, run: () => { setCommandOpen(false); navigate('/people'); } },
+      { id: 'inbox', label: t('Inbox'), group: t('Go to'), icon: <Mail />, run: () => { setCommandOpen(false); runAction('go-inbox', 'global'); } },
+      { id: 'drafts', label: t('Drafts'), group: t('Go to'), icon: <Mail />, run: () => { setCommandOpen(false); runAction('go-drafts', 'global'); } },
+      { id: 'sent', label: t('Sent'), group: t('Go to'), icon: <Mail />, run: () => { setCommandOpen(false); runAction('go-sent', 'global'); } },
+      { id: 'calendar', label: t('Calendar'), group: t('Go to'), icon: <CalendarDays />, run: () => { setCommandOpen(false); runAction('go-calendar', 'global'); } },
+      { id: 'people', label: t('People'), group: t('Go to'), icon: <Users />, run: () => { setCommandOpen(false); runAction('go-people', 'global'); } },
       { id: 'tasks', label: t('Tasks'), group: t('Go to'), icon: <ListChecks />, run: () => { setCommandOpen(false); navigate('/tasks'); } },
       { id: 'automations', label: t('Automations'), group: t('Go to'), icon: <Workflow />, run: () => { setCommandOpen(false); navigate('/automations'); } },
     ];
@@ -107,7 +110,7 @@ export function CommandPalette() {
       });
     }
     return filtered.sort((a, b) => groups.indexOf(a.group) - groups.indexOf(b.group));
-  }, [t, isMac, settings.theme, setSettings, setCommandOpen, setAgentOpen, setShowOnboarding, simulateError, toast, people.data, search.data, query]);
+  }, [t, isMac, settings.theme, setSettings, setCommandOpen, setAgentOpen, setShowOnboarding, simulateError, toast, people.data, search.data, query, runAction, route]);
 
   const grouped = useMemo(() => {
     const map = new Map<string, Item[]>();

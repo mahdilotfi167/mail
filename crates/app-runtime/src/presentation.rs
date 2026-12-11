@@ -239,6 +239,10 @@ pub struct MailContent {
     /// body opened with them. Shown as UI, not as content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded: Option<QuotedHeaders>,
+    /// True when the native sanitizer flattened an over-limit body to plain
+    /// paragraphs. The UI shows a quiet notice with its text.
+    #[serde(default)]
+    pub simplified: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -749,6 +753,8 @@ pub(crate) struct StoredMailParts {
     pub quoted: Vec<StoredQuotedPart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded: Option<StoredQuotedHeaders>,
+    #[serde(default)]
+    pub simplified: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -801,6 +807,7 @@ pub(crate) fn stored_parts_json(parts: &mail_agent_sanitize::MailContentParts) -
             cc: headers.cc.clone(),
             subject: headers.subject.clone(),
         }),
+        simplified: parts.simplified,
     };
     serde_json::to_string(&stored)
         .unwrap_or_else(|_| "{\"split\":\"none\",\"quoted\":[]}".to_owned())
@@ -824,6 +831,7 @@ fn content_from_store(body: Option<&store::MessageBody>) -> MailContent {
             split: ContentSplit::None,
             quoted: Vec::new(),
             forwarded: None,
+            simplified: false,
         };
     };
     let has_unique = body
@@ -846,11 +854,17 @@ fn content_from_store(body: Option<&store::MessageBody>) -> MailContent {
         split: ContentSplit::None,
         quoted: Vec::new(),
         forwarded: None,
+        simplified: false,
     };
     let stored_parts = body
         .parts_json
         .as_deref()
         .and_then(|json| serde_json::from_str::<StoredMailParts>(json).ok());
+    // A simplified body still says so even when its text is empty (for example
+    // a message that was only an oversized image).
+    content.simplified = stored_parts
+        .as_ref()
+        .is_some_and(|stored| stored.simplified);
     // A forward with nothing written in it has an empty unique part on
     // purpose. Falling back to the full body would print its headers again.
     let empty_forward = !has_unique
@@ -1057,6 +1071,7 @@ pub fn message_from_ews(
         split: ContentSplit::None,
         quoted: Vec::new(),
         forwarded: None,
+        simplified: false,
     };
     let from = item
         .from
@@ -1807,6 +1822,7 @@ mod tests {
                 },
             }],
             forwarded: None,
+            simplified: false,
         };
         let body = store::MessageBody {
             item_id: "msg-1".to_owned(),
@@ -1833,6 +1849,33 @@ mod tests {
     }
 
     #[test]
+    fn carries_simplified_from_stored_parts_to_the_reader() {
+        let raw = format!("{}deep text{}", "<div>".repeat(200), "</div>".repeat(200));
+        let parts = mail_agent_sanitize::sanitize_mail(&raw, None);
+        assert!(parts.simplified);
+        let body = store::MessageBody {
+            item_id: "msg-1".to_owned(),
+            html: Some(parts.full_html.clone()),
+            text: Some(parts.full_text.clone()),
+            unique_html: Some(parts.unique_html.clone()),
+            unique_text: Some(parts.unique_text.clone()),
+            parts_json: Some(stored_parts_json(&parts)),
+            version: 5,
+            ..store::MessageBody::default()
+        };
+        let item = item("conv-1", "msg-1");
+        let message = message_from_store(&item, Some(&body), &[], "acct-1", None);
+        assert!(message.content.simplified);
+        assert!(
+            message
+                .content
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("deep text"))
+        );
+    }
+
+    #[test]
     fn maps_forwarded_headers_from_the_sanitizer_to_the_message() {
         let raw = r#"<html><body><div id="divRplyFwdMsg"><p><b>From:</b> Sara Ahmadi &lt;sara@example.test&gt;<br><b>Sent:</b> Tuesday<br><b>To:</b> Mina &lt;mina@example.test&gt;; Devops<br><b>Cc:</b> Hossein<br><b>Subject:</b> Budget</p></div><p>The forwarded text.</p></body></html>"#;
         let parts = mail_agent_sanitize::sanitize_mail(raw, None);
@@ -1848,7 +1891,11 @@ mod tests {
         };
         let item = item("conv-1", "msg-1");
         let message = message_from_store(&item, Some(&body), &[], "acct-1", None);
-        let forwarded = message.content.forwarded.clone().expect("forwarded headers");
+        let forwarded = message
+            .content
+            .forwarded
+            .clone()
+            .expect("forwarded headers");
         assert_eq!(
             forwarded.from.as_ref().map(|from| from.email.as_str()),
             Some("sara@example.test")
@@ -1895,7 +1942,10 @@ mod tests {
 
     #[test]
     fn a_message_without_a_forward_has_no_forwarded_subject() {
-        assert_eq!(forwarded_subject(Some("{\"split\":\"none\",\"quoted\":[]}")), None);
+        assert_eq!(
+            forwarded_subject(Some("{\"split\":\"none\",\"quoted\":[]}")),
+            None
+        );
         assert_eq!(forwarded_subject(None), None);
         assert_eq!(forwarded_subject(Some("not json")), None);
     }

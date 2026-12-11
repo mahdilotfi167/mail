@@ -37,7 +37,10 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
         return candidate;
     }
     let path = Path::new(name);
-    let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("attachment");
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("attachment");
     let extension = path.extension().and_then(|extension| extension.to_str());
     for index in 2..10_000 {
         let name = match extension {
@@ -64,7 +67,9 @@ pub async fn get_attachment_bytes(
     message_id: String,
 ) -> Result<tauri::ipc::Response, String> {
     let _ = message_id;
-    let bytes = runtime.attachment_bytes(&account_id, &attachment_id).await?;
+    let bytes = runtime
+        .attachment_bytes(&account_id, &attachment_id)
+        .await?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -89,7 +94,9 @@ pub async fn save_attachment(
     let path = path
         .into_path()
         .map_err(|_| "The save location could not be used".to_owned())?;
-    let bytes = runtime.attachment_bytes(&account_id, &attachment_id).await?;
+    let bytes = runtime
+        .attachment_bytes(&account_id, &attachment_id)
+        .await?;
     std::fs::write(&path, bytes).map_err(|_| "The attachment could not be saved".to_owned())?;
     Ok(Some(path.to_string_lossy().into_owned()))
 }
@@ -114,8 +121,7 @@ pub async fn save_attachments(
             .attachment_bytes(&account_id, &attachment.id)
             .await?;
         let path = unique_path(&folder, &safe_file_name(&attachment.name));
-        std::fs::write(&path, bytes)
-            .map_err(|_| format!("Could not save {}", attachment.name))?;
+        std::fs::write(&path, bytes).map_err(|_| format!("Could not save {}", attachment.name))?;
         saved.push(path.to_string_lossy().into_owned());
     }
     let _ = message_id;
@@ -134,7 +140,9 @@ pub async fn open_attachment(
     if is_dangerous(&name) && !confirmed_dangerous {
         return Err("This attachment type needs confirmation before opening".into());
     }
-    let bytes = runtime.attachment_bytes(&account_id, &attachment_id).await?;
+    let bytes = runtime
+        .attachment_bytes(&account_id, &attachment_id)
+        .await?;
     let dir = open_dir();
     std::fs::create_dir_all(&dir).map_err(|_| "Could not create the temp folder".to_owned())?;
     #[cfg(unix)]

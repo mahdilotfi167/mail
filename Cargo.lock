@@ -1652,15 +1652,21 @@ version = "0.1.0"
 dependencies = [
  "async-stream",
  "async-trait",
+ "base64 0.22.1",
  "futures",
+ "getrandom 0.3.4",
  "mail-agent-api",
+ "mail-agent-sanitize",
+ "mail-agent-secrets",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -1670,6 +1676,7 @@ dependencies = [
  "ammonia",
  "html5ever",
  "markup5ever_rcdom",
+ "regex",
  "unicode-normalization",
 ]
 
@@ -1788,6 +1795,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "futures-util",
  "roxmltree",
  "serde",
  "serde_json",

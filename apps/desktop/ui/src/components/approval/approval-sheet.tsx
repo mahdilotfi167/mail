@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, Info, ShieldAlert, ShieldCheck, Users, X } from 'lucide-react';
 import type { Approval } from '@/api/types';
+import { useAction } from '@/app/actions';
 import { useI18n } from '@/i18n/i18n';
 import { detectDirection } from '@/i18n/direction';
 import { Avatar } from '@/components/ui/avatar';
@@ -87,19 +88,16 @@ export function ApprovalSheet({
     }
   };
 
-  useEffect(() => {
-    const handler = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !isExpired) {
-        event.preventDefault();
-        void decide('deny');
-      } else if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !disabled) {
-        event.preventDefault();
-        void decide('approve');
-      }
-    };
-    window.addEventListener('keydown', handler);
-    return () => window.removeEventListener('keydown', handler);
-  });
+  useAction('deny', () => {
+    if (isExpired) return false;
+    void decide('deny');
+    return true;
+  }, { when: ['dialog'] });
+  useAction('send', () => {
+    if (disabled) return false;
+    void decide('approve');
+    return true;
+  }, { when: ['dialog'] });
 
   return (
     <div className={cn('flex flex-col bg-surface-default-primary', embedded ? 'max-h-[80vh]' : 'h-full')}>

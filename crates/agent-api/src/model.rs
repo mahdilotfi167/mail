@@ -190,6 +190,26 @@ pub trait ChatModel: Send + Sync {
     ) -> Result<BoxStream<'static, Result<ModelEvent, LlmError>>, LlmError>;
 }
 
+/// A shared model is itself a model.
+///
+/// This lets a decorator or a hot-swap slot hold `Arc<dyn ChatModel>` without
+/// throwing away the trait, while a running turn keeps the `Arc` it started
+/// with.
+#[async_trait]
+impl<T: ChatModel + ?Sized> ChatModel for std::sync::Arc<T> {
+    fn info(&self) -> &ModelInfo {
+        (**self).info()
+    }
+
+    async fn stream(
+        &self,
+        request: ChatRequest,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<ModelEvent, LlmError>>, LlmError> {
+        (**self).stream(request, cancel).await
+    }
+}
+
 /// Whether a message role is sent as a separate system turn.
 pub fn is_system_role(role: Role) -> bool {
     matches!(role, Role::System)

@@ -30,6 +30,19 @@ Use `http://127.0.0.1:8080/EWS/Exchange.asmx` as the mock endpoint. The service 
 
 The focused runtime smoke also injects a server failure on send and checks that the runtime makes exactly one write attempt. Desktop UI type checking, the design-token check, all 14 UI tests, and the production frontend build passed. The UI tests include the metadata-only Exchange form and its initial-sync error state.
 
+## Four-spec desktop rollout (December 11)
+
+Validation on `platform/spec-rollout` used one heavy job at a time, one CPU, and a 3 GiB memory cap. The final Linux debug executable passed all 10 native WebDriver checks in separate approve and deny runs against Mock Exchange. The Rust integration test separately verified that approval saves exactly one draft without sending and denial writes nothing.
+
+- Desktop UI: 115 tests passed, including keyboard range selection and reader fallback. Type checking, token lint, capability checks, and the production UI bundle passed.
+- Runtime: 112 unit tests and 10 integration tests passed, including streaming delivery and polling fallback against Mock Exchange. The same run passed 25 store tests, including rejection of stale message details after a newer sync. Strict Clippy passed for the store, runtime, and provider crates, including their test targets.
+- Providers: 28 tests passed, including redaction before transmission and synthetic OpenRouter callback validation. Live OpenRouter sign-in was not exercised; Codex sign-in is not implemented.
+- Sanitizer: 86 unit tests, four performance-budget checks, one doctest, and strict Clippy passed. The optional release scaling probe was not run.
+
+After the Rust cleanup, the full locked workspace suite passed (350 tests, including two doctests; four ignored). The live Exchange test was not run in this rollout.
+
+Native OS notification delivery and click-through, Windows accelerators, macOS menus, and the cross-platform attachment/link checks are still unverified. No package from this rollout has been published.
+
 ## Architecture gates
 
 - **R1 — Exchange NTLM (live, 2026-12-09):** The [read-only diagnostic](../tools/spike-ntlm/README.md) ran successfully against `https://email.bluteam.ir/EWS/Exchange.asmx` both with proxies disabled and with the host's default proxy configuration. Each run completed one Inbox `GetFolder` and 20 `FindItem` requests with one connection, one NTLM handshake, and zero reauths (21 HTTP 200 responses and one HTTP 401 challenge). The production EWS client initially received HTTP 411; explicitly framing the empty NTLM negotiation request with `Content-Length: 0` fixed it, and its own read-only `GetFolder` integration test passed on both routes. No writes were performed or mailbox data printed. The default-configuration run does not establish that traffic took a particular proxy route, and reconnect after a real server reset is still only simulated in loopback tests. These checks do not exercise native Tauri sign-in.

@@ -15,7 +15,9 @@ use futures::{StreamExt, stream::BoxStream};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::catalog::{self, ConnectionReport, ModelSummary};
 use crate::config::{OpenAiCompatConfig, redacted_url};
+use crate::http::{map_reqwest_error, map_status, reject_redirect};
 
 /// The OpenAI-compatible model.
 #[derive(Clone)]
@@ -102,6 +104,42 @@ impl OpenAiCompatModel {
         &self.config
     }
 
+    pub(crate) fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    pub(crate) fn provider_headers(
+        &self,
+        mut builder: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        if let Some(key) = &self.config.api_key
+            && !key.is_empty()
+        {
+            builder = builder.header("authorization", format!("Bearer {key}"));
+        }
+        for (name, value) in &self.config.headers {
+            builder = builder.header(name, value);
+        }
+        builder
+    }
+
+    /// Load the provider's model catalog.
+    ///
+    /// The request uses the same hardened client as chat: redirects are never
+    /// followed, timeouts apply, and the body is bounded. Provider error text
+    /// is never surfaced.
+    pub async fn list_models(&self) -> Result<Vec<ModelSummary>, LlmError> {
+        catalog::list_models(self).await
+    }
+
+    /// Run a tiny generation plus a tool-call probe.
+    ///
+    /// Success means the model both answered and emitted a tool call. The
+    /// probe never retries and never logs a prompt or response.
+    pub async fn test_connection(&self) -> Result<ConnectionReport, LlmError> {
+        catalog::test_connection(self).await
+    }
+
     async fn send(&self, request: ChatRequest) -> Result<reqwest::Response, LlmError> {
         let body = build_body(&self.config, &request);
         let mut builder = self
@@ -119,12 +157,7 @@ impl OpenAiCompatModel {
         }
         let response = builder.send().await.map_err(map_reqwest_error)?;
         let status = response.status();
-        if status.is_redirection() {
-            return Err(
-                LlmError::new(LlmErrorKind::Other, "provider redirects are not followed")
-                    .status(status.as_u16()),
-            );
-        }
+        reject_redirect(status)?;
         if !status.is_success() {
             // Never read or surface the provider body: it can contain the
             // prompt, the completion, account data or the request id.
@@ -551,50 +584,4 @@ fn map_finish(reason: &str) -> FinishReason {
         "content_filter" => FinishReason::ContentFilter,
         other => FinishReason::Other(other.to_owned()),
     }
-}
-
-fn map_reqwest_error(error: reqwest::Error) -> LlmError {
-    // `reqwest::Error` can include the request URL. The URL is validated and
-    // carries no key, but a transport message is not useful to the caller, so
-    // keep a stable message for the UI and logs.
-    if error.is_timeout() {
-        return LlmError::new(LlmErrorKind::Timeout, "the provider request timed out").retryable();
-    }
-    if error.is_connect() {
-        return LlmError::new(LlmErrorKind::Network, "could not connect to the provider")
-            .retryable();
-    }
-    LlmError::new(LlmErrorKind::Network, "the provider request failed")
-}
-
-fn map_status(status: u16) -> LlmError {
-    let (kind, message) = match status {
-        300..=399 => (LlmErrorKind::Other, "provider redirects are not followed"),
-        401 | 403 => (
-            LlmErrorKind::Authentication,
-            "provider authentication failed",
-        ),
-        408 | 504 => (LlmErrorKind::Timeout, "the provider request timed out"),
-        429 => (
-            LlmErrorKind::RateLimited,
-            "the provider rate limit was reached",
-        ),
-        500..=599 => (LlmErrorKind::Provider, "the provider request failed"),
-        400..=499 => (
-            LlmErrorKind::InvalidRequest,
-            "the provider rejected the request",
-        ),
-        _ => (
-            LlmErrorKind::Other,
-            "the provider returned an unexpected status",
-        ),
-    };
-    let mut error = LlmError::new(kind, message).status(status);
-    if matches!(
-        kind,
-        LlmErrorKind::Timeout | LlmErrorKind::RateLimited | LlmErrorKind::Provider
-    ) {
-        error = error.retryable();
-    }
-    error
 }

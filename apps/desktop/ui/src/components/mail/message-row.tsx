@@ -32,10 +32,12 @@ const triageLabels: Record<NonNullable<ConversationSummary['aiTriage']>, string>
 export function MessageRow({
   item,
   selected,
+  cursor,
   compact,
   focused,
   onOpen,
   onSelect,
+  onReply,
   onArchive,
   onDelete,
   onToggleRead,
@@ -47,10 +49,12 @@ export function MessageRow({
 }: {
   item: ConversationSummary;
   selected: boolean;
+  cursor?: boolean;
   compact: boolean;
   focused?: boolean;
   onOpen: () => void;
   onSelect: (mode: 'single' | 'toggle' | 'range') => void;
+  onReply?: (kind: 'reply' | 'reply-all' | 'forward') => void;
   onArchive?: () => void;
   onDelete?: () => void;
   onToggleRead?: () => void;
@@ -94,10 +98,12 @@ export function MessageRow({
     <ContextMenu>
       <ContextMenuTrigger asChild>
         <div
+          id={`message-row-${item.id}`}
           role="option"
           aria-selected={selected}
-          tabIndex={focused ? 0 : -1}
+          aria-current={focused ? 'true' : undefined}
           data-message-id={item.id}
+          tabIndex={-1}
           draggable
           onDragStart={(event) => {
             const ids = selected ? (allIds ?? [item.id]) : [item.id];
@@ -118,7 +124,7 @@ export function MessageRow({
               event.preventDefault();
               onOpen();
             }
-            if (event.key === 'x') {
+            if (event.code === 'KeyX') {
               event.preventDefault();
               onSelect('toggle');
             }
@@ -126,7 +132,7 @@ export function MessageRow({
           className={cn(
             'group/row relative cursor-default border-b border-border-default-secondary outline-none transition-colors',
             selected ? 'bg-surface-selected row-selected-bar' : 'hover:bg-surface-hover',
-            focused && 'focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus-ring',
+            cursor && 'ring-2 ring-inset ring-focus-ring',
           )}
           style={{ height: compact ? '36px' : '76px' }}
         >
@@ -190,9 +196,9 @@ export function MessageRow({
       </ContextMenuTrigger>
       <ContextMenuContent>
         <ContextMenuItem icon={<Mail />} onSelect={onOpen}>{t('Open')}</ContextMenuItem>
-        <ContextMenuItem icon={<SquarePen />} onSelect={() => document.dispatchEvent(new CustomEvent('mailagent:reply', { detail: item.id }))}>{t('Reply')}</ContextMenuItem>
-        <ContextMenuItem onSelect={() => document.dispatchEvent(new CustomEvent('mailagent:reply-all', { detail: item.id }))}>{t('Reply all')}</ContextMenuItem>
-        <ContextMenuItem onSelect={() => document.dispatchEvent(new CustomEvent('mailagent:forward', { detail: item.id }))}>{t('Forward')}</ContextMenuItem>
+        <ContextMenuItem icon={<SquarePen />} onSelect={() => onReply?.('reply')}>{t('Reply')}</ContextMenuItem>
+        <ContextMenuItem onSelect={() => onReply?.('reply-all')}>{t('Reply all')}</ContextMenuItem>
+        <ContextMenuItem onSelect={() => onReply?.('forward')}>{t('Forward')}</ContextMenuItem>
         <ContextMenuSeparator />
         <ContextMenuItem icon={unread ? <MailOpen /> : <Mail />} onSelect={onToggleRead}>{unread ? t('Mark as read') : t('Mark as unread')}</ContextMenuItem>
         <ContextMenuItem icon={<Flag />} onSelect={onFlag}>{t('Flag')}</ContextMenuItem>
