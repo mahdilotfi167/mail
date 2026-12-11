@@ -78,6 +78,12 @@ enum Request {
     },
     ProviderModels {
         kind: providers::ProviderKind,
+        #[serde(default)]
+        base_url: Option<String>,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        api_key: Option<String>,
     },
     ProviderTest {
         kind: providers::ProviderKind,
@@ -88,8 +94,13 @@ enum Request {
     },
     ProviderAuthStart {
         kind: providers::ProviderKind,
+        #[serde(default)]
+        device: bool,
     },
     ProviderAuthStatus {
+        kind: providers::ProviderKind,
+    },
+    ProviderAuthOpen {
         kind: providers::ProviderKind,
     },
     ProviderAuthCancel {
@@ -328,6 +339,7 @@ struct Mailbox {
     /// Only network calls take this lock. Store reads never wait for a sync.
     client: Mutex<EwsClient>,
     store: Arc<Store>,
+    agent_store: Arc<SqliteConversationStore>,
 }
 
 impl Mailbox {
@@ -607,8 +619,9 @@ impl Runtime {
             secrets.clone(),
             hide_secrets.clone(),
             redaction_stats.clone(),
-        );
-        let provider_auth = providers::ProviderAuth::new(secrets.clone());
+        )?;
+        let provider_auth =
+            providers::ProviderAuth::new(secrets.clone(), providers.codex_sessions());
         Ok(Self {
             core: mail_agent_core::Runtime::new(path),
             mailbox: Arc::new(Mutex::new(None)),
@@ -828,6 +841,84 @@ impl Runtime {
         .map(Some)
     }
 
+    async fn agent_for_mock(
+        &self,
+        account_id: &str,
+        sync: Option<SyncCoordinator>,
+        store: Arc<Store>,
+        agent_store: Arc<SqliteConversationStore>,
+    ) -> Result<AgentRuntime, String> {
+        if let Some(agent) = self
+            .local_agent_for(
+                account_id,
+                "demo@example.test",
+                sync.clone(),
+                store.clone(),
+                agent_store.clone(),
+            )
+            .await?
+        {
+            return Ok(agent);
+        }
+        build_mock_agent(
+            account_id,
+            "demo@example.test",
+            self.mailbox.clone(),
+            sync,
+            store,
+            agent_store,
+            self.hide_secrets.clone(),
+            self.redaction_stats.clone(),
+        )
+    }
+
+    /// Called with the connection lock so a mailbox cannot change underneath
+    /// the provider switch. No mailbox connection or network call is needed.
+    async fn apply_provider_model(&self, model: Option<Arc<dyn ChatModel>>) -> Result<(), String> {
+        let mailbox = self.mailbox.lock().await.clone();
+        let Some(mailbox) = mailbox else {
+            return Ok(());
+        };
+        let sync = self.sync_coordinator().await;
+        let mut agent = self.agent.lock().await;
+        if let Some(model) = model {
+            if let Some(runtime) = agent.as_mut() {
+                runtime
+                    .service
+                    .set_model(model)
+                    .map_err(|error| error.to_string())?;
+                runtime.kind = AgentKind::Provider;
+            } else {
+                *agent = Some(build_agent(
+                    &mailbox.id,
+                    &mailbox.email,
+                    self.mailbox.clone(),
+                    sync,
+                    mailbox.store.clone(),
+                    mailbox.agent_store.clone(),
+                    model,
+                    AgentKind::Provider,
+                    self.hide_secrets.clone(),
+                    self.redaction_stats.clone(),
+                )?);
+            }
+        } else if mailbox.id.starts_with("mock-") {
+            *agent = Some(build_mock_agent(
+                &mailbox.id,
+                &mailbox.email,
+                self.mailbox.clone(),
+                sync,
+                mailbox.store.clone(),
+                mailbox.agent_store.clone(),
+                self.hide_secrets.clone(),
+                self.redaction_stats.clone(),
+            )?);
+        } else {
+            *agent = None;
+        }
+        Ok(())
+    }
+
     /// Raw bytes for one attachment, cached in memory for repeat opens.
     pub async fn attachment_bytes(
         &self,
@@ -1018,16 +1109,63 @@ impl Runtime {
                 json_response(list)
             }
             Request::ProviderSave { profile } => {
-                let list = self.providers.lock().await.save(profile)?;
+                let _connect = self.connect.lock().await;
+                let kind = profile.kind;
+                let registry = self.providers.lock().await;
+                let mut list = registry.save(profile)?;
+                // A saved provider becomes the active one. The developer
+                // override keeps its model and leaves the selection alone.
+                let model = if provider_env_override() {
+                    None
+                } else {
+                    let (selected, model) = registry.select(Some(kind))?;
+                    list = selected;
+                    Some(model)
+                };
+                drop(registry);
+                if let Some(model) = model {
+                    self.apply_provider_model(model).await?;
+                }
                 json_response(list)
             }
             Request::ProviderRemove { kind } => {
-                let list = self.providers.lock().await.remove(kind)?;
+                let _connect = self.connect.lock().await;
+                self.provider_auth.cancel(kind).await?;
+                let registry = self.providers.lock().await;
+                let was_selected = registry.selected() == Some(kind);
+                if kind == providers::ProviderKind::Codex {
+                    registry
+                        .codex_sessions()
+                        .disconnect()
+                        .await
+                        .map_err(|error| error.message)?;
+                }
+                let list = registry.remove(kind)?;
+                drop(registry);
+                if was_selected && !provider_env_override() {
+                    self.apply_provider_model(None).await?;
+                }
                 json_response(list)
             }
-            Request::ProviderModels { kind } => {
-                let model = { self.providers.lock().await.catalog_model(kind)? };
-                match model.list_models().await {
+            Request::ProviderModels {
+                kind,
+                base_url,
+                preset,
+                api_key,
+            } => {
+                let result = if kind == providers::ProviderKind::Codex {
+                    let model = { self.providers.lock().await.codex_model(true)? };
+                    model.list_models().await
+                } else {
+                    let draft = providers::CatalogDraft {
+                        base_url,
+                        preset,
+                        api_key,
+                    };
+                    let model = { self.providers.lock().await.catalog_model(kind, draft)? };
+                    model.list_models().await
+                };
+                match result {
                     Ok(models) => Ok(json!({"models": models})),
                     Err(error) => Ok(json!({
                         "models": [],
@@ -1036,11 +1174,17 @@ impl Runtime {
                 }
             }
             Request::ProviderTest { kind } => {
-                let model = { self.providers.lock().await.compat_model(kind)? };
-                match model.test_connection().await {
+                let result = if kind == providers::ProviderKind::Codex {
+                    let model = { self.providers.lock().await.codex_model(false)? };
+                    model.test_connection().await
+                } else {
+                    let model = { self.providers.lock().await.compat_model(kind)? };
+                    model.test_connection().await
+                };
+                match result {
                     Ok(_) => Ok(json!({
                         "ok": true,
-                        "message": "Connection works. The model answered and called a test tool. You're ready to chat."
+                        "message": "Connection works. The model called the test tool. You're ready to chat."
                     })),
                     Err(error) => Ok(json!({
                         "ok": false,
@@ -1055,26 +1199,20 @@ impl Runtime {
                             .into(),
                     );
                 }
+                let _connect = self.connect.lock().await;
                 let (list, model) = {
                     let registry = self.providers.lock().await;
                     registry.select(kind)?
                 };
-                if let Some(model) = model {
-                    let agent = self.agent.lock().await;
-                    if let Some(runtime) = agent.as_ref() {
-                        runtime
-                            .service
-                            .set_model(model)
-                            .map_err(|error| error.to_string())?;
-                    }
-                }
+                self.apply_provider_model(model).await?;
                 json_response(list)
             }
-            Request::ProviderAuthStart { kind } => {
-                let view = self.provider_auth.start(kind).await?;
+            Request::ProviderAuthStart { kind, device } => {
+                let _connect = self.connect.lock().await;
+                let view = self.provider_auth.start(kind, device).await?;
                 json_response(view)
             }
-            Request::ProviderAuthStatus { kind } => {
+            Request::ProviderAuthStatus { kind } | Request::ProviderAuthOpen { kind } => {
                 let view = self.provider_auth.status(kind).await?;
                 json_response(view)
             }
@@ -1529,6 +1667,7 @@ impl Runtime {
                     sign_in_method: "basic",
                     client: Mutex::new(client),
                     store: store.clone(),
+                    agent_store: agent_store.clone(),
                 };
                 refresh(&state).await?;
                 let encrypted = state.store.cipher_version().ok().flatten().is_some();
@@ -1540,16 +1679,10 @@ impl Runtime {
                 let state = Arc::new(state);
                 let (sync, tasks) = self.spawn_sync(state.clone()).await;
                 sync.record_synced();
-                let agent = match build_mock_agent(
-                    &account_id,
-                    "demo@example.test",
-                    self.mailbox.clone(),
-                    Some(sync.clone()),
-                    store,
-                    agent_store,
-                    self.hide_secrets.clone(),
-                    self.redaction_stats.clone(),
-                ) {
+                let agent = match self
+                    .agent_for_mock(&account_id, Some(sync.clone()), store, agent_store)
+                    .await
+                {
                     Ok(agent) => agent,
                     Err(error) => {
                         for task in &tasks {
@@ -1837,6 +1970,7 @@ impl Runtime {
             sign_in_method: "ntlm",
             client: Mutex::new(client),
             store: store.clone(),
+            agent_store: agent_store.clone(),
         };
         let (sync, initial_synced) = match refresh(&state).await {
             Ok(()) => (

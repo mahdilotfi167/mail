@@ -186,8 +186,10 @@ export function useProviderActions() {
     remove: useMutation({ mutationFn: (kind: ProviderKind) => mailCommand('provider_remove', { kind }), onSuccess: refresh }),
     select: useMutation({ mutationFn: (kind: ProviderKind | null) => mailCommand('provider_select', { kind }), onSuccess: refresh }),
     test: useMutation({ mutationFn: (kind: ProviderKind) => mailCommand('provider_test', { kind }) }),
-    models: useMutation({ mutationFn: (kind: ProviderKind) => mailCommand('provider_models', { kind }) }),
-    authStart: useMutation({ mutationFn: (kind: ProviderKind) => mailCommand('provider_auth_start', { kind }) }),
+    models: useMutation({
+      mutationFn: (input: { kind: ProviderKind; baseUrl?: string; preset?: string; apiKey?: string }) => mailCommand('provider_models', input),
+    }),
+    authStart: useMutation({ mutationFn: ({ kind, device }: { kind: ProviderKind; device?: boolean }) => mailCommand('provider_auth_start', { kind, device }) }),
     authStatus: useMutation({ mutationFn: (kind: ProviderKind) => mailCommand('provider_auth_status', { kind }) }),
     authCancel: useMutation({ mutationFn: (kind: ProviderKind) => mailCommand('provider_auth_cancel', { kind }), onSuccess: refresh }),
   };

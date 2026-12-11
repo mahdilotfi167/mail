@@ -365,6 +365,9 @@ pub struct CalendarEvent {
     pub attendees: Option<Vec<Contact>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    /// The event body prepared like a mail body: sanitized HTML plus text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<MailContent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub online_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

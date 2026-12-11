@@ -1011,7 +1011,17 @@ export function calendarEvents(): CalendarEvent[] {
     events.push({ id, calendarId, title, start: start.toISOString(), end: end.toISOString(), ...extra });
   };
   add('e-1', 'cal-work', 'Weekly sync', 1, 10, 0.75, { location: 'Room 2', attendees: [contacts.omid, contacts.roya] });
-  add('e-2', 'cal-work', 'Design review', 1, 12, 1, { location: 'Figma', attendees: [contacts.roya] });
+  add('e-2', 'cal-work', 'Design review', 1, 12, 1, {
+    location: 'Figma',
+    attendees: [contacts.roya],
+    notes: 'سلام دوستان\nAgenda: review the new calendar.',
+    content: {
+      html: '<p dir="rtl"><span lang="fa">سلام دوستان</span></p><p>Agenda: <b>review</b> the new calendar.</p>',
+      text: 'سلام دوستان\nAgenda: review the new calendar.',
+      split: 'none',
+      quoted: [],
+    },
+  });
   add('e-3', 'cal-work', 'Atlas launch review', 3, 8.5, 1, { location: 'Room 4 · Blue team', attendees: [contacts.omid, contacts.roya, contacts.sara], response: 'needs-action' });
   add('e-4', 'cal-personal', 'Dentist', 2, 15, 1, { location: 'Valiasr St.' });
   add('e-5', 'cal-work', 'Finance sign-off', 3, 11, 0.5, { location: 'Online', onlineUrl: 'https://teams.example.com/finance' });

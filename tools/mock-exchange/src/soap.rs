@@ -50,13 +50,68 @@ pub fn error(action: &str, code: &str, message: &str) -> String {
     )
 }
 
-pub fn item_xml(
-    mailbox: &Mailbox,
-    item: &ItemRecord,
-    base_shape: &str,
-    _body_type: &str,
-) -> String {
+pub fn item_xml(mailbox: &Mailbox, item: &ItemRecord, base_shape: &str, body_type: &str) -> String {
+    // Exchange converts the stored body to the requested type. HTML stays HTML
+    // only when the caller asks for it.
+    if body_type != "HTML" && item.body_type == "HTML" {
+        let mut converted = item.clone();
+        converted.body = html_to_text(&item.body);
+        converted.body_type = "Text".to_owned();
+        return render_item(mailbox, &converted, base_shape, true);
+    }
     render_item(mailbox, item, base_shape, true)
+}
+
+/// A small HTML to text conversion for the mock: drops `<head>`, `<style>`
+/// and `<script>` content, turns block ends into line breaks, decodes the
+/// common entities.
+fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('>') else {
+            rest = "";
+            break;
+        };
+        let tag = rest[start + 1..start + end].trim().to_ascii_lowercase();
+        rest = &rest[start + end + 1..];
+        let name: String = tag
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if !tag.starts_with('/') && matches!(name.as_str(), "head" | "style" | "script") {
+            let close = format!("</{name}");
+            let lower = rest.to_ascii_lowercase();
+            match lower.find(&close) {
+                Some(at) => {
+                    rest = &rest[at..];
+                }
+                None => rest = "",
+            }
+        } else if matches!(
+            name.as_str(),
+            "br" | "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3"
+        ) {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
 }
 
 pub fn sync_item_xml(mailbox: &Mailbox, item: &ItemRecord, base_shape: &str) -> String {

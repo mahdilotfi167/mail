@@ -159,12 +159,10 @@ fn clean_text(value: &str, limit: usize) -> String {
 
 /// Run a tiny generation and a required tool call.
 ///
-/// The model must both produce text and emit a tool call for this to pass. It
-/// confirms that the endpoint speaks Chat Completions, that streaming works,
-/// and that tools are usable by the agent.
-pub(crate) async fn test_connection(
-    model: &OpenAiCompatModel,
-) -> Result<ConnectionReport, LlmError> {
+/// The model must emit the requested tool call for this to pass; text is
+/// optional. It confirms that the endpoint speaks its protocol, that streaming
+/// works, and that tools are usable by the agent.
+pub(crate) async fn test_connection(model: &dyn ChatModel) -> Result<ConnectionReport, LlmError> {
     let probe = ToolSpec {
         name: "mail_agent_probe".into(),
         description: "Confirm that tool calling works. Call it with ok set to true.".into(),
@@ -219,11 +217,15 @@ pub(crate) async fn test_connection(
             .retryable());
         }
     };
-    if !report.answered || !report.called_tool {
-        return Err(LlmError::new(
-            LlmErrorKind::Provider,
-            "the model did not answer and call a test tool",
-        ));
+    // The probe forces a tool call, and a forced call usually has no prose
+    // with it. The agent needs tools, so the call is the only requirement.
+    if !report.called_tool {
+        let message = if report.answered {
+            "the model replied but did not call the test tool; choose a model that supports tools"
+        } else {
+            "the model returned an empty response and did not call the test tool"
+        };
+        return Err(LlmError::new(LlmErrorKind::Provider, message));
     }
     Ok(report)
 }
@@ -277,5 +279,70 @@ mod tests {
         let models = normalize_models(&value, &model("custom".into()));
         assert_eq!(models.len(), 1);
         assert!(models[0].tools);
+    }
+
+    struct Scripted {
+        info: agent_api::ModelInfo,
+        events: Vec<ModelEvent>,
+    }
+
+    #[async_trait::async_trait]
+    impl ChatModel for Scripted {
+        fn info(&self) -> &agent_api::ModelInfo {
+            &self.info
+        }
+
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<futures::stream::BoxStream<'static, Result<ModelEvent, LlmError>>, LlmError>
+        {
+            let events: Vec<_> = self.events.iter().cloned().map(Ok).collect();
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    async fn probe(events: Vec<ModelEvent>) -> Result<ConnectionReport, LlmError> {
+        test_connection(&Scripted {
+            info: agent_api::ModelInfo::default(),
+            events,
+        })
+        .await
+    }
+
+    fn tool_call() -> ModelEvent {
+        ModelEvent::ToolCallEnd {
+            index: 0,
+            call: agent_api::ToolCall::new(
+                agent_api::ToolCallId::parse("call_1"),
+                "mail_agent_probe",
+                json!({ "ok": true }),
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forced_tool_call_without_prose_passes_the_probe() {
+        let report = probe(vec![tool_call()]).await.unwrap();
+        assert!(report.called_tool);
+        assert!(!report.answered);
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_a_tool_call_names_the_missing_call() {
+        let error = probe(vec![ModelEvent::TextDelta {
+            text: "Sure.".into(),
+        }])
+        .await
+        .unwrap_err();
+        assert!(error.message.contains("did not call the test tool"));
+        assert!(error.message.contains("replied"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_stream_is_reported_as_empty() {
+        let error = probe(Vec::new()).await.unwrap_err();
+        assert!(error.message.contains("empty response"));
     }
 }

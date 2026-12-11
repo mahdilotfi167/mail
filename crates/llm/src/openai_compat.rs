@@ -449,7 +449,7 @@ fn tool_value(spec: &ToolSpec) -> Value {
     })
 }
 
-fn tool_choice_name(choice: ToolChoice) -> &'static str {
+pub(crate) fn tool_choice_name(choice: ToolChoice) -> &'static str {
     match choice {
         ToolChoice::Auto => "auto",
         ToolChoice::None => "none",

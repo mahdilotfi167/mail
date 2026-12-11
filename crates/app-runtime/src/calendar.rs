@@ -54,12 +54,12 @@
 use std::fmt;
 
 use mail_agent_ews::{
-    CalendarView, DeleteMode, EwsClient, FindItemsOptions, FolderId, FolderRef, Item, ItemBody,
-    ItemChange, ItemId, ItemKind, ItemShape, MailError, Mailbox, NewCalendarEvent,
+    BodyType, CalendarView, DeleteMode, EwsClient, FindItemsOptions, FolderId, FolderRef, Item,
+    ItemBody, ItemChange, ItemId, ItemKind, ItemShape, MailError, Mailbox, NewCalendarEvent,
 };
 use serde::Deserialize;
 
-use crate::presentation::{CalendarEvent, Contact, MeetingResponse};
+use crate::presentation::{CalendarEvent, Contact, ContentSplit, MailContent, MeetingResponse};
 use crate::writes::WriteFailure;
 
 /// Maximum number of items requested for one calendar view.
@@ -107,6 +107,10 @@ pub struct CalendarEventInput {
     pub attendees: Option<Vec<Contact>>,
     #[serde(default)]
     pub notes: Option<String>,
+    /// Read-only rendering of the body. The UI echoes whole events back on a
+    /// move, so it is accepted and ignored; `notes` is the only body input.
+    #[serde(default)]
+    pub content: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     pub online_url: Option<String>,
     /// Optional EWS reminder in minutes. The UI may omit it.
@@ -240,7 +244,13 @@ impl CalendarEventInput {
             },
         );
         change.subject = Some(self.title.trim().to_owned());
-        change.body = Some(ItemBody::text(self.notes.clone().unwrap_or_default()));
+        // Notes are shown as plain text, so writing them back would flatten a
+        // formatted body. Only replace the body when the text really changed.
+        if normalized_notes(self.notes.as_deref())
+            != normalized_notes(notes_from_body(item.body.as_ref()).as_deref())
+        {
+            change.body = Some(ItemBody::text(self.notes.clone().unwrap_or_default()));
+        }
         change.start = Some(self.start.clone());
         change.end = Some(self.end.clone());
         change.is_all_day = Some(self.is_all_day());
@@ -265,6 +275,7 @@ impl CalendarEventInput {
             location: self.location.filter(|value| !value.trim().is_empty()),
             attendees,
             notes: self.notes.filter(|value| !value.trim().is_empty()),
+            content: None,
             online_url: self.online_url.filter(|value| !value.trim().is_empty()),
             response: self.response,
             tentative: self.tentative,
@@ -422,7 +433,7 @@ impl<'a> CalendarService<'a> {
         let folder = FolderId::new(self.calendar_id.clone());
         let options = FindItemsOptions::new()
             .calendar_view(CalendarView::new(start, end, CALENDAR_PAGE_SIZE))
-            .shape(ItemShape::all_properties());
+            .shape(ItemShape::all_properties().html_body());
         let found = self
             .client
             .find_items(FolderRef::id(&folder), options)
@@ -499,7 +510,10 @@ impl<'a> CalendarService<'a> {
     async fn load_event(&mut self, event_id: &str) -> Result<Item, CalendarError> {
         let item = self
             .client
-            .get_item(&ItemId::new(event_id), ItemShape::all_properties())
+            .get_item(
+                &ItemId::new(event_id),
+                ItemShape::all_properties().html_body(),
+            )
             .await
             .map_err(CalendarError::read)?
             .ok_or(CalendarError::ItemNotFound)?;
@@ -572,6 +586,7 @@ pub fn event_from_item(item: &Item, calendar_id: &str) -> Result<CalendarEvent, 
         .filter(|value| !value.trim().is_empty())
         .ok_or(CalendarError::Invalid("The event has no end time."))?;
     let attendees = attendees_from_mailboxes(&item.required_attendees, &item.optional_attendees);
+    let content = content_from_body(item.body.as_ref());
     Ok(CalendarEvent {
         id: item.id.id.clone(),
         calendar_id: calendar_id.to_owned(),
@@ -590,16 +605,53 @@ pub fn event_from_item(item: &Item, calendar_id: &str) -> Result<CalendarEvent, 
             .clone()
             .filter(|value| !value.trim().is_empty()),
         attendees,
-        notes: item
-            .body
-            .as_ref()
-            .map(|body| body.value.trim().to_owned())
-            .filter(|value| !value.is_empty()),
+        notes: notes_from_body(item.body.as_ref()),
+        content,
         online_url: None,
         response: None,
         tentative: None,
         declined: None,
     })
+}
+
+/// Sanitize an event body with the same code that prepares mail bodies. The
+/// whole body is kept: an invitation is not a reply, so nothing is split off.
+fn content_from_body(body: Option<&ItemBody>) -> Option<MailContent> {
+    let body = body?;
+    let (html, text, simplified) = match body.kind {
+        BodyType::Html => {
+            let parts = mail_agent_sanitize::sanitize_mail(&body.value, None);
+            (
+                Some(parts.full_html),
+                parts.full_text.trim().to_owned(),
+                parts.simplified,
+            )
+        }
+        BodyType::Text => (None, body.value.trim().to_owned(), false),
+    };
+    let html = html.filter(|value| !value.trim().is_empty());
+    if html.is_none() && text.is_empty() {
+        return None;
+    }
+    Some(MailContent {
+        html,
+        text: Some(text).filter(|value| !value.is_empty()),
+        split: ContentSplit::None,
+        quoted: Vec::new(),
+        forwarded: None,
+        simplified,
+    })
+}
+
+/// The plain-text notes shown in the editor.
+fn notes_from_body(body: Option<&ItemBody>) -> Option<String> {
+    content_from_body(body).and_then(|content| content.text)
+}
+
+fn normalized_notes(notes: Option<&str>) -> Option<String> {
+    notes
+        .map(|value| value.replace("\r\n", "\n").trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn attendees_from_mailboxes(required: &[Mailbox], optional: &[Mailbox]) -> Option<Vec<Contact>> {
@@ -824,6 +876,7 @@ mod tests {
             location: Some("Room 2".to_owned()),
             attendees: Some(vec![contact("Sara Ahmadi", "sara@example.test")]),
             notes: Some("Synthetic calendar test".to_owned()),
+            content: None,
             online_url: None,
             reminder_minutes: Some(10),
             response: None,
@@ -950,6 +1003,114 @@ mod tests {
             .await
             .unwrap();
         assert!(after.is_empty());
+    }
+
+    const HTML_NOTES: &str = "<html><head><style>p { margin: 0 }</style></head><body dir=\"ltr\"><p dir=\"RTL\" style=\"text-align:right\"><span lang=\"AR-SA\">سلام دوستان</span></p><p>Agenda &amp; goals</p><script>alert(1)</script></body></html>";
+
+    fn event_with_body(body: ItemBody) -> NewCalendarEvent {
+        NewCalendarEvent {
+            subject: "Beyond Scrum".to_owned(),
+            body,
+            start: "2026-12-15T08:00:00Z".to_owned(),
+            end: "2026-12-15T09:00:00Z".to_owned(),
+            location: None,
+            required_attendees: Vec::new(),
+            optional_attendees: Vec::new(),
+            is_all_day: false,
+            reminder_minutes: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn html_event_bodies_use_the_mail_sanitizer() {
+        let (_server, mut client) = mock_client().await;
+        client
+            .create_calendar_event(event_with_body(ItemBody::html(HTML_NOTES)))
+            .await
+            .unwrap();
+        let mut calendar = CalendarService::discover(&mut client).await.unwrap();
+        let list = calendar
+            .list("2026-12-15T00:00:00Z", "2026-12-16T00:00:00Z")
+            .await
+            .unwrap();
+        let content = list[0].content.as_ref().expect("event content");
+        let html = content.html.as_deref().expect("sanitized html");
+        assert!(html.contains("سلام دوستان"));
+        assert!(!html.contains("<script") && !html.contains("alert(1)"));
+        assert!(!html.contains("margin: 0"), "style sheets are not content");
+        let text = content.text.as_deref().unwrap();
+        assert!(text.contains("سلام دوستان") && text.contains("Agenda & goals"));
+        assert!(!text.contains('<') && !text.contains("&amp;"));
+        assert_eq!(list[0].notes.as_deref(), Some(text));
+        assert_eq!(content.split, ContentSplit::None);
+    }
+
+    #[tokio::test]
+    async fn plain_text_event_bodies_have_text_content_only() {
+        let (_server, mut client) = mock_client().await;
+        client
+            .create_calendar_event(event_with_body(ItemBody::text("Bring slides")))
+            .await
+            .unwrap();
+        let mut calendar = CalendarService::discover(&mut client).await.unwrap();
+        let list = calendar
+            .list("2026-12-15T00:00:00Z", "2026-12-16T00:00:00Z")
+            .await
+            .unwrap();
+        let content = list[0].content.as_ref().unwrap();
+        assert_eq!(content.html, None);
+        assert_eq!(content.text.as_deref(), Some("Bring slides"));
+        assert_eq!(list[0].notes.as_deref(), Some("Bring slides"));
+
+        let empty = event_with_body(ItemBody::text(""));
+        assert!(content_from_body(Some(&empty.body)).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_update_that_keeps_the_notes_keeps_the_formatted_body() {
+        let (_server, mut client) = mock_client().await;
+        client
+            .create_calendar_event(event_with_body(ItemBody::html(HTML_NOTES)))
+            .await
+            .unwrap();
+        let mut calendar = CalendarService::discover(&mut client).await.unwrap();
+        let shown = calendar
+            .list("2026-12-15T00:00:00Z", "2026-12-16T00:00:00Z")
+            .await
+            .unwrap()
+            .remove(0);
+
+        // The editor sends back the notes it was given with a new title.
+        let mut keep = input("Renamed", &shown.start, &shown.end);
+        keep.id = Some(shown.id.clone());
+        keep.notes = shown.notes.clone();
+        calendar.save(&keep).await.unwrap();
+        let item = calendar.load_event(&shown.id).await.unwrap();
+        let body = item.body.expect("body");
+        assert_eq!(item.subject.as_deref(), Some("Renamed"));
+        assert_eq!(body.kind, BodyType::Html, "body must not be flattened");
+        assert!(body.value.contains("alert(1)") || body.value.contains("سلام"));
+
+        // A real edit still replaces the body.
+        let mut edit = keep.clone();
+        edit.notes = Some("New notes".to_owned());
+        calendar.save(&edit).await.unwrap();
+        let body = calendar.load_event(&shown.id).await.unwrap().body.unwrap();
+        assert_eq!(
+            (body.kind, body.value.as_str()),
+            (BodyType::Text, "New notes")
+        );
+    }
+
+    #[test]
+    fn accepts_an_echoed_content_field_without_using_it() {
+        let input: CalendarEventInput = serde_json::from_value(serde_json::json!({
+            "id": "e1", "calendarId": "c1", "title": "T",
+            "start": "2026-12-15T08:00:00Z", "end": "2026-12-15T09:00:00Z",
+            "notes": "n", "content": {"html": "<p>x</p>", "split": "none", "quoted": []}
+        }))
+        .unwrap();
+        assert!(input.validate().is_ok());
     }
 
     #[tokio::test]

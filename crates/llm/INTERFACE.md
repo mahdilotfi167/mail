@@ -69,8 +69,11 @@ redaction, and users must still be told what leaves the computer.
 - `OpenAiCompatModel::list_models()` loads `GET {base}/models` with the same
   hardened client as chat, a 2 MiB body cap and typed errors. OpenRouter
   entries are sorted with tool-capable models first and carry a `tools` flag.
-- `OpenAiCompatModel::test_connection()` streams a tiny turn that must both
-  answer and call a probe tool. It has a 45-second bound and never retries.
+- `OpenAiCompatModel::test_connection()` streams a tiny turn with a forced
+  probe tool and passes when the model calls it; prose is optional because a
+  forced call usually has none. A failure says whether the model replied
+  without calling the tool or returned nothing. It has a 45-second bound and
+  never retries. `CodexModel::test_connection()` runs the same probe.
 - `mail_agent_llm::auth` provides PKCE S256, random state, a one-shot loopback
   callback (loopback only, `Host` and `state` checks, fixed error pages) and
   OpenRouter's code-for-key exchange. `auth::openrouter::authorize_url()` builds

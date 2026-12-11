@@ -188,3 +188,32 @@ async fn paginates_dump_sync_and_rejects_non_loopback_bindings() {
     assert!(last.includes_last_item_in_range);
     assert!(first.items.iter().all(|item| item.id != last.items[0].id));
 }
+
+#[tokio::test]
+async fn converts_html_bodies_to_text_unless_html_is_requested() {
+    let server = server().await;
+    let mut ews = client(&server);
+    let inbox = ews
+        .sync_folder_items(FolderRef::distinguished("inbox"), None)
+        .await
+        .unwrap();
+    let id = &inbox.items[0].id;
+    let text = ews
+        .get_item(id, ItemShape::all_properties())
+        .await
+        .unwrap()
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(text.kind, BodyType::Text);
+    assert!(text.value.contains("سلام") && !text.value.contains('<'));
+    let html = ews
+        .get_item(id, ItemShape::all_properties().html_body())
+        .await
+        .unwrap()
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(html.kind, BodyType::Html);
+    assert!(html.value.contains("<p>"));
+}

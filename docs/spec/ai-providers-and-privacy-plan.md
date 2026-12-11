@@ -1,6 +1,18 @@
 # Spec: AI provider connection, Codex browser sign-in, and automatic secret hiding
 
-Status: proposal, not started. Written to be split between coding agents.
+Status: Codex is implemented as a desktop provider and shows no "experimental"
+badge in the UI. Browser callback, device-code fallback, token rotation, catalog
+and Responses streaming are covered by local mocks. Live compatibility and
+wide-release review are still pending (§8.6) and remain a release gate. Section
+1 records the state when this plan was written.
+
+Provider settings UX (supersedes the original form where they differ): there is
+no provider display name and no "Use this provider" button. Models load by
+themselves once a provider can be reached and are picked from a searchable
+dropdown, with a refresh button. An OpenAI-compatible server whose catalog
+fails falls back to a typed model ID. Clicking a provider that is authorized
+and has a saved model selects it; saving a provider selects it. Each
+provider's credentials and model stay saved while another is selected.
 
 Scope: the model layer (`crates/llm`, `crates/sanitize`), the runtime (`crates/app-runtime`), the
 Tauri shell (`apps/desktop/src-tauri`) and the UI (`apps/desktop/ui`). The legacy extension
@@ -184,11 +196,13 @@ Port these rules from `legacy/extension/src/providers/*`:
 
 - **Model catalog:** `GET {base}/models`, normalized to `{ id, name, description, contextWindow,
   tools }`. OpenRouter results are filtered or sorted by `supported_parameters` containing `tools`,
-  and a model without tool support shows a warning, because the agent needs tools. The model ID is
-  always editable, and a failed catalog never erases the saved selection.
+  and a model without tool support shows a warning, because the agent needs tools. The model is
+  picked from the catalog; only an OpenAI-compatible server whose catalog fails accepts a typed ID.
+  A failed catalog never erases the saved selection.
 - **Test connection:** disabled until the form is saved and clean ("Save your changes before
-  testing the connection."). It runs a short generation **and** a tool-call probe. Success text:
-  "Connection works. The model answered and called a test tool. You're ready to chat."
+  testing the connection."). It forces a tool call and passes when the model makes it, because
+  prose is optional with a forced call. Success text: "Connection works. The model called the
+  test tool. You're ready to chat."
 - **Transport hardening:** no redirects, no cookies, bounded response sizes and deadlines, and no
   automatic retry of anything that costs money or rotates a token. This already holds in
   `crates/llm`. Apply the same to the new calls.
@@ -313,7 +327,7 @@ this is a second `ChatModel` implementation in `crates/llm`.
   empty catalog gives a clear message ("Codex backend changed or your plan lacks this model"), never
   a silent failure.
 
-### 8.6 Spike first (blocks the rest of this phase)
+### 8.6 Live validation (required before non-experimental release)
 
 PLAN-platform R6 already says: if Codex alone fails, keep it out of v1.
 
@@ -324,10 +338,12 @@ PLAN-platform R6 already says: if Codex alone fails, keep it out of v1.
 | **C3** | Refresh rotation under two concurrent requests keeps the session. | Mock first, then live. |
 
 Do not run C1 to C3 without the owner's go-ahead. They use a real account and a real subscription.
-Everything else is built and tested against mocks first (section 9).
+The experimental build is tested against local HTTP fixtures first (section 9).
+Passing those tests does not establish that the real endpoints accept the
+client or that a given subscription has access.
 
-Codex stays labeled **experimental**. The backend is unofficial and ToS-sensitive, as PLAN.md
-recorded. OpenAI also documents an official "Sign in with ChatGPT" path for open-source apps.
+The UI no longer labels Codex experimental, but the backend is still unofficial and
+ToS-sensitive, as PLAN.md recorded. OpenAI also documents an official "Sign in with ChatGPT" path for open-source apps.
 Re-check its current terms before a wide release.
 
 ---

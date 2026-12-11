@@ -9,6 +9,7 @@
 //! [`mail_agent_secrets::SecretValue`], which redacts itself in `Debug` and
 //! zeroizes on drop.
 
+pub mod codex;
 pub mod openrouter;
 
 use std::time::Duration;
@@ -52,6 +53,8 @@ pub enum AuthError {
     StateMismatch,
     #[error("the provider reported a sign-in error")]
     Provider,
+    #[error("Codex is not enabled for this workspace.")]
+    CodexEntitlement,
     #[error("the sign-in response was invalid")]
     Response,
     #[error("the sign-in request failed")]
@@ -72,6 +75,7 @@ impl AuthError {
             Self::InvalidPath => "invalid_path",
             Self::StateMismatch => "state",
             Self::Provider => "provider",
+            Self::CodexEntitlement => "codex_entitlement",
             Self::Response => "response",
             Self::Network => "network",
         }
@@ -128,9 +132,14 @@ pub fn random_state() -> Result<String, AuthError> {
 }
 
 /// The result of one accepted loopback callback.
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CallbackOutcome {
     pub code: String,
+}
+
+impl std::fmt::Debug for CallbackOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CallbackOutcome([REDACTED])")
+    }
 }
 
 /// A one-shot loopback listener for an OAuth callback.
@@ -138,6 +147,7 @@ pub struct LoopbackCallback {
     listener: TcpListener,
     port: u16,
     path: &'static str,
+    host: &'static str,
 }
 
 impl LoopbackCallback {
@@ -145,6 +155,14 @@ impl LoopbackCallback {
     ///
     /// Port `0` asks the OS for a free port and is useful in tests.
     pub async fn bind(ports: &[u16]) -> Result<Self, AuthError> {
+        Self::bind_at(ports, "localhost", "/callback").await
+    }
+
+    async fn bind_at(
+        ports: &[u16],
+        host: &'static str,
+        path: &'static str,
+    ) -> Result<Self, AuthError> {
         for &port in ports {
             if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
                 let port = listener
@@ -154,7 +172,8 @@ impl LoopbackCallback {
                 return Ok(Self {
                     listener,
                     port,
-                    path: "/callback",
+                    path,
+                    host,
                 });
             }
         }
@@ -168,14 +187,13 @@ impl LoopbackCallback {
 
     /// The redirect URI to register with the provider.
     pub fn redirect_uri(&self) -> String {
-        format!("http://localhost:{}{}", self.port, self.path)
+        format!("http://{}:{}{}", self.host, self.port, self.path)
     }
 
     /// Wait for one callback with the expected state.
     ///
-    /// Wrong paths and hosts end the flow with an error. A wrong or missing
-    /// `state` answers 400 and keeps the listener open until the deadline, so
-    /// an unrelated local request cannot consume the flow.
+    /// Invalid requests do not consume the flow. Only an authenticated
+    /// callback (matching state) can complete or report a provider rejection.
     pub async fn wait(
         &self,
         expected_state: &str,
@@ -194,9 +212,11 @@ impl LoopbackCallback {
                 accepted = self.listener.accept() => accepted,
             };
             let (socket, _) = accept.map_err(|_| AuthError::Listener)?;
-            let handled =
-                tokio::time::timeout(CALLBACK_READ_TIMEOUT, self.handle(socket, expected_state))
-                    .await;
+            let handled = tokio::select! {
+                _ = cancel.cancelled() => return Err(AuthError::Cancelled),
+                _ = tokio::time::sleep_until(deadline) => return Err(AuthError::Timeout),
+                result = tokio::time::timeout(CALLBACK_READ_TIMEOUT, self.handle(socket, expected_state)) => result,
+            };
             match handled {
                 Ok(Handled::Accepted(outcome)) => return Ok(outcome),
                 Ok(Handled::Retry) => continue,
@@ -210,37 +230,57 @@ impl LoopbackCallback {
     async fn handle(&self, mut socket: TcpStream, expected_state: &str) -> Handled {
         let Some((method, target, host)) = read_request(&mut socket).await else {
             respond(&mut socket, "400 Bad Request", "Invalid sign-in request.").await;
-            return Handled::Reject(AuthError::InvalidCallback);
+            return Handled::Retry;
         };
         if method != "GET" {
             respond(&mut socket, "405 Method Not Allowed", "Use GET.").await;
-            return Handled::Reject(AuthError::InvalidCallback);
+            return Handled::Retry;
         }
-        let local_ip = format!("127.0.0.1:{}", self.port);
-        let local_host = format!("localhost:{}", self.port);
-        if !host.eq_ignore_ascii_case(&local_ip) && !host.eq_ignore_ascii_case(&local_host) {
+        let expected_host = format!("{}:{}", self.host, self.port);
+        if !host.eq_ignore_ascii_case(&expected_host) {
             respond(&mut socket, "400 Bad Request", "Invalid sign-in host.").await;
-            return Handled::Reject(AuthError::InvalidHost);
+            return Handled::Retry;
+        }
+        if target.split('?').next() != Some(self.path) {
+            respond(&mut socket, "404 Not Found", "Not found.").await;
+            return Handled::Retry;
         }
         let Ok(url) = Url::parse(&format!("http://{host}{target}")) else {
             respond(&mut socket, "400 Bad Request", "Invalid sign-in request.").await;
-            return Handled::Reject(AuthError::InvalidCallback);
+            return Handled::Retry;
         };
         if url.path() != self.path {
             respond(&mut socket, "404 Not Found", "Not found.").await;
-            return Handled::Reject(AuthError::InvalidPath);
+            return Handled::Retry;
         }
 
         let mut code = None;
         let mut state = None;
         let mut provider_error = false;
+        let mut missing_entitlement = false;
         for (name, value) in url.query_pairs() {
             match name.as_ref() {
-                "code" => code = Some(value.into_owned()),
-                "state" => state = Some(value.into_owned()),
+                "code" if code.is_none() => code = Some(value.into_owned()),
+                "state" if state.is_none() => state = Some(value.into_owned()),
+                "code" | "state" => {
+                    respond(
+                        &mut socket,
+                        "400 Bad Request",
+                        "Duplicate sign-in parameter.",
+                    )
+                    .await;
+                    return Handled::Retry;
+                }
                 "error" => provider_error = true,
+                "error_description" if self.path == codex::protocol::CALLBACK_PATH => {
+                    missing_entitlement |= value.contains("missing_codex_entitlement");
+                }
                 _ => {}
             }
+        }
+        if state.as_deref() != Some(expected_state) {
+            respond(&mut socket, "400 Bad Request", "Invalid sign-in state.").await;
+            return Handled::Retry;
         }
         if provider_error {
             respond(
@@ -249,11 +289,11 @@ impl LoopbackCallback {
                 "The provider reported a sign-in error. Return to Mail Agent.",
             )
             .await;
-            return Handled::Reject(AuthError::Provider);
-        }
-        if state.as_deref() != Some(expected_state) {
-            respond(&mut socket, "400 Bad Request", "Invalid sign-in state.").await;
-            return Handled::Retry;
+            return Handled::Reject(if missing_entitlement {
+                AuthError::CodexEntitlement
+            } else {
+                AuthError::Provider
+            });
         }
         let Some(code) = code.filter(|code| !code.is_empty()) else {
             respond(&mut socket, "400 Bad Request", "Missing sign-in code.").await;
@@ -292,15 +332,23 @@ async fn read_request(socket: &mut TcpStream) -> Option<(String, String, String)
             break;
         }
     }
-    let request = String::from_utf8(buffer).ok()?;
+    let end = buffer.windows(4).position(|window| window == b"\r\n\r\n")?;
+    if end + 4 > MAX_HEADER_BYTES {
+        return None;
+    }
+    let request = std::str::from_utf8(&buffer[..end]).ok()?;
     let mut lines = request.split("\r\n");
     let mut first = lines.next()?.split_whitespace();
     let method = first.next()?.to_owned();
     let target = first.next()?.to_owned();
-    let host = lines
+    let mut hosts = lines
         .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
-        .map(|(_, value)| value.trim().to_owned())?;
+        .filter(|(name, _)| name.eq_ignore_ascii_case("host"));
+    let (_, host) = hosts.next()?;
+    if hosts.next().is_some() {
+        return None;
+    }
+    let host = host.trim().to_owned();
     Some((method, target, host))
 }
 
@@ -310,7 +358,7 @@ async fn respond(socket: &mut TcpStream, status: &str, message: &str) {
          <body><p>{message}</p></body></html>"
     );
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n\
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -398,6 +446,7 @@ mod tests {
         let listener = LoopbackCallback::bind(&[0]).await.unwrap();
         let port = listener.port();
         let cancel = CancellationToken::new();
+        let stop = cancel.clone();
         let task =
             tokio::spawn(
                 async move { listener.wait("state", cancel, Duration::from_secs(5)).await },
@@ -412,8 +461,20 @@ mod tests {
         let mut response = String::new();
         socket.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 400"));
-        let error = task.await.unwrap().unwrap_err();
-        assert_eq!(error, AuthError::InvalidHost);
+        let mut stalled = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stalled
+            .write_all(b"GET /callback HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        stop.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error, AuthError::Cancelled);
     }
 
     fn port_of(redirect: &str) -> u16 {

@@ -15,6 +15,7 @@
 
 pub mod auth;
 pub mod catalog;
+pub mod codex;
 pub mod config;
 pub mod openai_compat;
 pub mod redacting;
@@ -25,3 +26,6 @@ pub use openai_compat::OpenAiCompatModel;
 pub use redacting::{RedactingModel, RedactionStats};
 
 mod http;
+
+#[cfg(test)]
+mod mock_http;

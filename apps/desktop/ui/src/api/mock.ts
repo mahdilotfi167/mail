@@ -108,7 +108,8 @@ class MockRuntime {
   private undo = new Map<string, () => void>();
   private providerSelected: ProviderKind | undefined = 'openrouter';
   private authKind: ProviderKind | undefined;
-  private authPolls = 0;
+  private authDevice = false;
+  private authExpiresAt = 0;
   private providers: ProviderView[] = [
     { kind: 'codex', name: 'OpenAI Codex', model: '', configured: false, selected: false, status: 'not-configured', local: false },
     { kind: 'openrouter', name: 'OpenRouter', model: 'anthropic/claude-sonnet-4', configured: true, selected: true, status: 'connected', host: 'openrouter.ai', local: false },
@@ -145,6 +146,18 @@ class MockRuntime {
     };
   }
 
+  private pendingAuth(kind: ProviderKind) {
+    return {
+      kind,
+      status: 'pending' as const,
+      authorizeUrl: kind === 'codex'
+        ? this.authDevice ? 'https://auth.openai.com/codex/device' : 'https://auth.openai.com/oauth/authorize'
+        : 'https://openrouter.ai/auth?callback_url=http%3A%2F%2Flocalhost%3A49152%2Fcallback&code_challenge=preview&code_challenge_method=S256',
+      userCode: this.authDevice ? 'DEMO-CODE' : undefined,
+      expiresAt: this.authExpiresAt,
+    };
+  }
+
   private saveProvider(input: ProviderSaveInput): ProviderList {
     const existing = this.providers.find((profile) => profile.kind === input.kind);
     let host: string | undefined;
@@ -156,19 +169,26 @@ class MockRuntime {
       }
     } else if (input.kind === 'openrouter') {
       host = 'openrouter.ai';
+    } else if (input.kind === 'codex') {
+      if (existing?.status !== 'connected') throw new Error('Authorize with OpenAI first.');
+      host = 'chatgpt.com';
     }
     const next: ProviderView = {
       kind: input.kind,
-      name: input.name?.trim() || existing?.name || (input.kind === 'custom' ? 'OpenAI-compatible' : input.kind === 'codex' ? 'OpenAI Codex' : 'OpenRouter'),
+      name: input.kind === 'custom' ? 'OpenAI-compatible' : input.kind === 'codex' ? 'OpenAI Codex' : 'OpenRouter',
       model: input.model.trim(),
       baseUrl: input.kind === 'custom' ? input.baseUrl?.trim() || undefined : undefined,
       preset: input.kind === 'custom' ? input.preset || undefined : undefined,
       configured: true,
       selected: input.kind === this.providerSelected,
       status: 'connected',
+      email: existing?.email,
+      plan: existing?.plan,
       host,
       local: input.kind === 'custom' && /^(ollama|lmstudio|vllm)$/.test(input.preset ?? ''),
     };
+    // A saved provider becomes the active one, as in the native runtime.
+    this.providerSelected = input.kind;
     this.providers = this.providers.map((profile) => (profile.kind === input.kind ? next : profile));
     return this.providerList();
   }
@@ -549,7 +569,7 @@ class MockRuntime {
       case 'provider_remove': {
         this.providers = this.providers.map((profile) =>
           profile.kind === request.kind
-            ? { ...profile, model: '', baseUrl: undefined, preset: undefined, configured: false, selected: false, status: 'not-configured' as const, host: undefined, error: undefined }
+            ? { ...profile, model: '', baseUrl: undefined, preset: undefined, configured: false, selected: false, status: 'not-configured' as const, host: undefined, error: undefined, email: undefined, plan: undefined }
             : profile,
         );
         if (this.providerSelected === request.kind) this.providerSelected = undefined;
@@ -561,11 +581,6 @@ class MockRuntime {
           const profile = this.providers.find((item) => item.kind === request.kind);
           if (!profile?.configured) throw new Error('Save the provider before selecting it.');
           this.providerSelected = request.kind;
-          this.providers = this.providers.map((item) =>
-            item.kind === request.kind && item.kind === 'codex'
-              ? { ...item, status: 'pending' as const }
-              : item,
-          );
         } else {
           this.providerSelected = undefined;
         }
@@ -573,41 +588,50 @@ class MockRuntime {
       }
 
       case 'provider_models': {
-        const models: ModelSummary[] = [
-          { id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4', contextWindow: 200000, tools: true },
-          { id: 'openai/gpt-4o-mini', name: 'GPT-4o mini', contextWindow: 128000, tools: true },
-          { id: 'meta/llama-plain', name: 'Llama (no tools)', contextWindow: 32768, tools: false },
-        ];
+        if (request.kind === 'custom') {
+          return { models: [], error: { code: 'provider', message: 'The server did not list its models.' } };
+        }
+        const models: ModelSummary[] = request.kind === 'codex'
+          ? [
+              { id: 'test-codex-model', name: 'Test Codex Model', contextWindow: 272000, tools: true },
+              { id: 'test-codex-mini', name: 'Test Codex Mini', contextWindow: 128000, tools: true },
+            ]
+          : [
+              { id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4', contextWindow: 200000, tools: true },
+              { id: 'openai/gpt-4o-mini', name: 'GPT-4o mini', contextWindow: 128000, tools: true },
+              { id: 'meta/llama-plain', name: 'Llama (no tools)', contextWindow: 32768, tools: false },
+            ];
         return { models };
       }
 
       case 'provider_test':
-        return { ok: true, message: "Connection works. The model answered and called a test tool. You're ready to chat." };
+        return { ok: true, message: "Connection works. The model called the test tool. You're ready to chat." };
 
       case 'provider_auth_start':
-        if (request.kind !== 'openrouter') throw new Error('This sign-in method is not available in this build.');
+        if (request.kind === 'custom') throw new Error('This sign-in method is not available in this build.');
         this.authKind = request.kind;
-        this.authPolls = 0;
-        return {
-          kind: request.kind,
-          status: 'pending' as const,
-          authorizeUrl: 'https://openrouter.ai/auth?callback_url=http%3A%2F%2Flocalhost%3A49152%2Fcallback&code_challenge=preview&code_challenge_method=S256',
-          expiresAt: Date.now() + 5 * 60_000,
-        };
+        this.authDevice = request.kind === 'codex' && !!request.device;
+        this.authExpiresAt = Date.now() + 5 * 60_000;
+        return this.pendingAuth(request.kind);
+
+      case 'provider_auth_open':
+        return this.authKind === request.kind ? this.pendingAuth(request.kind) : { kind: request.kind, status: 'signed-out' as const };
 
       case 'provider_auth_status': {
         if (this.authKind !== request.kind) return { kind: request.kind, status: 'signed-out' as const };
-        this.authPolls += 1;
-        if (this.authPolls < 2) return { kind: request.kind, status: 'pending' as const };
         this.authKind = undefined;
+        if (Date.now() >= this.authExpiresAt) return { kind: request.kind, status: 'error' as const, error: 'Sign-in timed out.' };
         this.providers = this.providers.map((profile) =>
-          profile.kind === request.kind ? { ...profile, configured: true, status: 'connected' as const } : profile,
+          profile.kind === request.kind ? {
+            ...profile, configured: request.kind === 'openrouter' || profile.configured, status: 'connected' as const,
+            ...(request.kind === 'codex' ? { host: 'chatgpt.com', email: 'demo@example.test', plan: 'Demo' } : {}),
+          } : profile,
         );
         return { kind: request.kind, status: 'connected' as const };
       }
 
       case 'provider_auth_cancel':
-        this.authKind = undefined;
+        if (this.authKind === request.kind) this.authKind = undefined;
         return { kind: request.kind, status: 'signed-out' as const };
 
       case 'update_settings': {

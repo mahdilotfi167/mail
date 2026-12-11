@@ -14,7 +14,8 @@ use std::{
 use agent_api::ChatModel;
 use mail_agent_llm::{
     OpenAiCompatConfig, OpenAiCompatModel, RedactingModel, RedactionStats,
-    auth::{AuthError, LoopbackCallback, Pkce, openrouter, random_state},
+    auth::{AuthError, LoopbackCallback, Pkce, codex, openrouter, random_state},
+    codex::CodexModel,
 };
 use mail_agent_secrets::{SecretKey, SecretStore, SecretStoreExt};
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,6 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const PROVIDERS_FILE: &str = "providers.json";
-const MAX_NAME: usize = 120;
 const MAX_MODEL: usize = 200;
 const MAX_BASE_URL: usize = 2048;
 const MAX_KEY: usize = 4096;
@@ -58,10 +58,6 @@ impl ProviderKind {
             Self::Custom => Some(SecretKey::new("llm/custom", "default/api-key")),
         }
     }
-
-    fn codex_session_secret(self) -> Option<SecretKey> {
-        matches!(self, Self::Codex).then(|| SecretKey::new("llm/codex", "default/session"))
-    }
 }
 
 /// Display status, matching the extension's pill vocabulary.
@@ -80,7 +76,11 @@ pub enum ProviderStatus {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderProfile {
     pub kind: ProviderKind,
-    pub name: String,
+    /// Files written before the display name was removed still carry it. It is
+    /// read so they keep loading and is never written back.
+    #[serde(default, rename = "name", skip_serializing)]
+    #[allow(dead_code)]
+    legacy_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     pub model: String,
@@ -108,6 +108,10 @@ pub struct ProviderView {
     pub local: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
 }
 
 /// The list response for the settings UI.
@@ -130,13 +134,22 @@ pub struct ProviderList {
 pub struct ProviderSaveRequest {
     pub kind: ProviderKind,
     #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
     pub base_url: Option<String>,
     pub model: String,
     #[serde(default)]
     pub preset: Option<String>,
     #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+/// Unsaved form values used to read a model catalog.
+///
+/// Like [`ProviderSaveRequest`], this has no `Debug` or `Serialize`
+/// implementation so a typed key cannot be formatted into a log.
+#[derive(Default)]
+pub struct CatalogDraft {
+    pub base_url: Option<String>,
+    pub preset: Option<String>,
     pub api_key: Option<String>,
 }
 
@@ -161,6 +174,7 @@ pub struct ModelRegistry {
     secrets: Arc<dyn SecretStore>,
     hide_secrets: Arc<AtomicBool>,
     redaction_stats: Arc<RedactionStats>,
+    codex: Arc<codex::Sessions>,
     state: RwLock<ProviderState>,
 }
 
@@ -172,7 +186,7 @@ impl ModelRegistry {
         secrets: Arc<dyn SecretStore>,
         hide_secrets: Arc<AtomicBool>,
         redaction_stats: Arc<RedactionStats>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let path = data_dir.join(PROVIDERS_FILE);
         let (file, load_error) = match load_file(&path) {
             Ok(file) => (file, None),
@@ -182,17 +196,23 @@ impl ModelRegistry {
             ),
             Err(()) => (ProviderFile::default(), None),
         };
-        Self {
+        let codex = Arc::new(codex::Sessions::new(secrets.clone()).map_err(|error| error.message)?);
+        Ok(Self {
             path,
             secrets,
             hide_secrets,
             redaction_stats,
+            codex,
             state: RwLock::new(ProviderState {
                 file,
                 current: None,
                 load_error,
             }),
-        }
+        })
+    }
+
+    pub fn codex_sessions(&self) -> Arc<codex::Sessions> {
+        self.codex.clone()
     }
 
     /// The selected profile kind, if any.
@@ -221,16 +241,15 @@ impl ModelRegistry {
     /// Save a profile, optionally replacing or deleting its key.
     pub fn save(&self, request: ProviderSaveRequest) -> Result<ProviderList, String> {
         let kind = request.kind;
-        if matches!(kind, ProviderKind::Codex) {
-            return Err("Codex sign-in is not available in this build.".into());
+        if kind == ProviderKind::Codex {
+            if request.api_key.is_some() || request.base_url.is_some() || request.preset.is_some() {
+                return Err("Codex does not accept a custom URL or API key.".into());
+            }
+            self.codex
+                .identity()
+                .map_err(|error| error.message)?
+                .ok_or("Authorize with OpenAI first.")?;
         }
-        let name = request
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(clean_name)
-            .unwrap_or_else(|| kind.label().to_owned());
         let model = clean_model(&request.model)?;
         let base_url = (kind == ProviderKind::Custom)
             .then(|| {
@@ -248,7 +267,7 @@ impl ModelRegistry {
 
         let profile = ProviderProfile {
             kind,
-            name,
+            legacy_name: None,
             base_url,
             model,
             preset: preset.clone(),
@@ -285,9 +304,6 @@ impl ModelRegistry {
         if let Some(secret_key) = kind.api_key_secret() {
             let _ = self.secrets.as_ref().delete(&secret_key);
         }
-        if let Some(secret_key) = kind.codex_session_secret() {
-            let _ = self.secrets.as_ref().delete(&secret_key);
-        }
         Ok(self.list())
     }
 
@@ -316,7 +332,10 @@ impl ModelRegistry {
 
     /// Build a model for `kind`, enforcing a key for hosted providers.
     pub fn build_model(&self, kind: ProviderKind) -> Result<Arc<dyn ChatModel>, String> {
-        let model = self.compat_model(kind)?;
+        let model: Arc<dyn ChatModel> = match kind {
+            ProviderKind::Codex => Arc::new(self.codex_model(false)?),
+            _ => Arc::new(self.compat_model(kind)?),
+        };
         Ok(Arc::new(
             RedactingModel::new(model)
                 .with_enabled_flag(self.hide_secrets.clone())
@@ -324,24 +343,67 @@ impl ModelRegistry {
         ))
     }
 
-    /// Build a catalog-only model. OpenRouter can list models after browser
-    /// sign-in before the user has picked a model ID for the profile.
-    pub(crate) fn catalog_model(&self, kind: ProviderKind) -> Result<OpenAiCompatModel, String> {
-        let has_profile = {
-            let state = self.read();
-            state.file.profiles.contains_key(&kind)
+    pub(crate) fn codex_model(&self, catalog: bool) -> Result<CodexModel, String> {
+        let id = self
+            .read()
+            .file
+            .profiles
+            .get(&ProviderKind::Codex)
+            .map(|p| p.model.clone())
+            .or_else(|| catalog.then(|| "catalog".into()))
+            .ok_or("Save the provider before using it.")?;
+        CodexModel::new(id, self.codex.clone()).map_err(|error| error.message)
+    }
+
+    /// Build a catalog-only model from the saved profile plus any unsaved form
+    /// values. A model has to be chosen before a profile can be saved, so the
+    /// catalog must be readable from a key or URL that is not saved yet.
+    pub(crate) fn catalog_model(
+        &self,
+        kind: ProviderKind,
+        draft: CatalogDraft,
+    ) -> Result<OpenAiCompatModel, String> {
+        let saved = self.read().file.profiles.get(&kind).cloned();
+        let typed_key = draft
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        if let Some(key) = typed_key
+            && (key.len() > MAX_KEY || key.chars().any(char::is_control))
+        {
+            return Err("The API key is not valid.".into());
+        }
+        let key = match typed_key {
+            Some(key) => Some(key.to_owned()),
+            None => self.read_key(kind)?.filter(|key| !key.trim().is_empty()),
         };
-        if has_profile {
-            return self.compat_model(kind);
-        }
-        if kind != ProviderKind::OpenRouter {
-            return Err("Save the provider before loading models.".into());
-        }
-        let key = self
-            .read_key(kind)?
-            .filter(|key| !key.trim().is_empty())
-            .ok_or_else(|| "Add an OpenRouter API key first.".to_owned())?;
-        let config = OpenAiCompatConfig::openrouter(key, "catalog");
+        let config = match kind {
+            ProviderKind::Codex => return Err("Codex uses its own catalog.".into()),
+            ProviderKind::OpenRouter => {
+                let key = key.ok_or_else(|| "Add an OpenRouter API key first.".to_owned())?;
+                OpenAiCompatConfig::openrouter(key, "catalog")
+            }
+            ProviderKind::Custom => {
+                let profile = ProviderProfile {
+                    kind,
+                    legacy_name: None,
+                    base_url: draft
+                        .base_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|url| !url.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| saved.as_ref().and_then(|p| p.base_url.clone())),
+                    model: "catalog".into(),
+                    preset: match draft.preset.as_deref() {
+                        Some(_) => normalize_preset(draft.preset.as_deref()),
+                        None => saved.as_ref().and_then(|p| p.preset.clone()),
+                    },
+                };
+                build_config(&profile, key.as_deref())?
+            }
+        };
         OpenAiCompatModel::new(config).map_err(|error| provider_error(error.kind, &error.message))
     }
 
@@ -362,7 +424,7 @@ impl ModelRegistry {
                     .ok_or_else(|| "Add an OpenRouter API key first.".to_owned())?,
             ),
             ProviderKind::Codex => {
-                return Err("Codex sign-in is not available in this build.".into());
+                return Err("Codex uses the Responses API.".into());
             }
         };
         let config = build_config(&profile, key.as_deref())?;
@@ -389,6 +451,28 @@ impl ModelRegistry {
         profile: Option<&ProviderProfile>,
         selected: Option<ProviderKind>,
     ) -> ProviderView {
+        if kind == ProviderKind::Codex {
+            let (status, identity, error) = match self.codex.identity() {
+                Ok(Some(identity)) => (ProviderStatus::Connected, Some(identity), None),
+                Ok(None) => (ProviderStatus::SignedOut, None, None),
+                Err(error) => (ProviderStatus::Error, None, Some(error.message)),
+            };
+            return ProviderView {
+                kind,
+                name: kind.label().into(),
+                model: profile.map_or_else(String::new, |p| p.model.clone()),
+                base_url: None,
+                preset: None,
+                configured: profile.is_some(),
+                selected: selected == Some(kind),
+                status,
+                host: Some("chatgpt.com".into()),
+                local: false,
+                error,
+                email: identity.as_ref().and_then(|i| i.email.clone()),
+                plan: identity.and_then(|i| i.plan),
+            };
+        }
         let Some(profile) = profile else {
             let mut view = ProviderView {
                 kind,
@@ -402,6 +486,8 @@ impl ModelRegistry {
                 host: None,
                 local: false,
                 error: None,
+                email: None,
+                plan: None,
             };
             // OpenRouter can finish OAuth before a model is chosen. Show the
             // saved key as authorized without inventing a profile or model.
@@ -415,14 +501,12 @@ impl ModelRegistry {
             return view;
         };
 
-        let mut status = ProviderStatus::NotConfigured;
+        let status;
         let mut error = None;
         let mut local = is_local_preset(profile);
         let mut host = host_for(profile, &mut local);
 
-        if kind == ProviderKind::Codex {
-            // Codex sign-in is not implemented in this build.
-        } else if kind == ProviderKind::OpenRouter {
+        if kind == ProviderKind::OpenRouter {
             match self.read_key(kind) {
                 Ok(Some(key)) if !key.trim().is_empty() => status = ProviderStatus::Connected,
                 Ok(_) => status = ProviderStatus::NotConfigured,
@@ -442,7 +526,7 @@ impl ModelRegistry {
 
         ProviderView {
             kind,
-            name: profile.name.clone(),
+            name: kind.label().into(),
             model: profile.model.clone(),
             base_url: (kind == ProviderKind::Custom)
                 .then(|| profile.base_url.clone())
@@ -456,6 +540,8 @@ impl ModelRegistry {
             host,
             local,
             error,
+            email: None,
+            plan: None,
         }
     }
 
@@ -533,12 +619,10 @@ fn persist(path: &Path, file: &ProviderFile) -> Result<(), String> {
 }
 
 fn validate_profile(profile: &ProviderProfile) -> Result<(), String> {
-    if profile.name.len() > MAX_NAME || profile.name.chars().any(char::is_control) {
-        return Err("The provider name is not valid.".into());
-    }
     let model = clean_model(&profile.model)?;
     match profile.kind {
-        ProviderKind::Codex => Err("Codex sign-in is not available in this build.".into()),
+        ProviderKind::Codex if profile.base_url.is_none() && profile.preset.is_none() => Ok(()),
+        ProviderKind::Codex => Err("Codex does not accept a custom URL or preset.".into()),
         ProviderKind::OpenRouter => {
             if profile.base_url.is_some() {
                 return Err("OpenRouter does not use a custom base URL.".into());
@@ -568,7 +652,7 @@ fn build_config(
     let model = clean_model(&profile.model)?;
     let mut config = match profile.kind {
         ProviderKind::Codex => {
-            return Err("Codex sign-in is not available in this build.".into());
+            return Err("Codex uses the Responses API.".into());
         }
         ProviderKind::OpenRouter => OpenAiCompatConfig::openrouter(api_key.unwrap_or(""), model),
         ProviderKind::Custom => {
@@ -578,7 +662,7 @@ fn build_config(
                 config = config.local_only();
             }
             config.provider = "custom".into();
-            config.display_name = profile.name.clone();
+            config.display_name = profile.kind.label().into();
             config
         }
     };
@@ -675,10 +759,6 @@ fn host_for(profile: &ProviderProfile, local: &mut bool) -> Option<String> {
     Some(host.to_owned())
 }
 
-fn clean_name(name: &str) -> String {
-    name.chars().take(MAX_NAME).collect()
-}
-
 fn clean_model(model: &str) -> Result<String, String> {
     let model = model.trim();
     if model.is_empty() || model.len() > MAX_MODEL || model.chars().any(char::is_control) {
@@ -728,9 +808,10 @@ pub struct ProviderAuthView {
     pub expires_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
 }
 
-#[derive(Clone)]
 struct AuthStatus {
     kind: Option<ProviderKind>,
     phase: ProviderStatus,
@@ -738,6 +819,8 @@ struct AuthStatus {
     expires_at: Option<i64>,
     error: Option<String>,
     cancel: Option<CancellationToken>,
+    attempt: String,
+    user_code: Option<String>,
 }
 
 impl Default for AuthStatus {
@@ -749,6 +832,8 @@ impl Default for AuthStatus {
             expires_at: None,
             error: None,
             cancel: None,
+            attempt: String::new(),
+            user_code: None,
         }
     }
 }
@@ -761,11 +846,12 @@ impl AuthStatus {
             authorize_url: self.authorize_url.clone(),
             expires_at: self.expires_at,
             error: self.error.clone(),
+            user_code: self.user_code.clone(),
         }
     }
 }
 
-/// The runtime-owned OpenRouter browser sign-in flow.
+/// Runtime-owned provider sign-in; one pending attempt at a time.
 ///
 /// The webview starts it, polls `status`, and may cancel. The authorize URL is
 /// display-safe: it carries the PKCE challenge and a random state, never the
@@ -773,54 +859,78 @@ impl AuthStatus {
 #[derive(Clone)]
 pub struct ProviderAuth {
     secrets: Arc<dyn SecretStore>,
+    codex: Arc<codex::Sessions>,
     state: Arc<AsyncMutex<AuthStatus>>,
 }
 
 impl ProviderAuth {
-    pub fn new(secrets: Arc<dyn SecretStore>) -> Self {
+    pub fn new(secrets: Arc<dyn SecretStore>, codex: Arc<codex::Sessions>) -> Self {
         Self {
             secrets,
+            codex,
             state: Arc::new(AsyncMutex::new(AuthStatus::default())),
         }
     }
 
-    pub async fn start(&self, kind: ProviderKind) -> Result<ProviderAuthView, String> {
-        if kind != ProviderKind::OpenRouter {
+    pub async fn start(
+        &self,
+        kind: ProviderKind,
+        device: bool,
+    ) -> Result<ProviderAuthView, String> {
+        if kind == ProviderKind::Custom || (device && kind != ProviderKind::Codex) {
             return Err("This sign-in method is not available in this build.".into());
         }
-        {
-            let state = self.state.lock().await;
-            if state.kind == Some(kind) && state.phase == ProviderStatus::Pending {
+        let mut state = self.state.lock().await;
+        if state.phase == ProviderStatus::Pending {
+            if state.kind == Some(kind) && !device {
                 return Ok(state.view(kind));
             }
+            if state.kind != Some(kind) {
+                return Err("Cancel the other provider sign-in before starting a new one.".into());
+            }
+            if let Some(cancel) = state.cancel.take() {
+                cancel.cancel();
+            }
+            *state = AuthStatus::default();
         }
 
         let pkce = Pkce::generate().map_err(auth_error)?;
-        let expected_state = random_state().map_err(auth_error)?;
-        let callback = LoopbackCallback::bind(&[0]).await.map_err(auth_error)?;
-        let redirect_uri = callback.redirect_uri();
-        let authorize_url =
-            openrouter::authorize_url(Some(redirect_uri.as_str()), &pkce, &expected_state)
-                .map_err(auth_error)?;
-        let verifier = pkce.verifier().to_owned();
-        let cancel = CancellationToken::new();
-        let expires_at = now_ms().saturating_add(5 * 60 * 1000);
-        let view = {
-            let mut state = self.state.lock().await;
-            *state = AuthStatus {
-                kind: Some(kind),
-                phase: ProviderStatus::Pending,
-                authorize_url: Some(authorize_url),
-                expires_at: Some(expires_at),
-                error: None,
-                cancel: Some(cancel.clone()),
-            };
-            state.view(kind)
+        let attempt = random_state().map_err(auth_error)?;
+        let callback = match (kind, device) {
+            (ProviderKind::Codex, true) => None,
+            (ProviderKind::Codex, false) => match codex::bind_browser().await {
+                Ok(callback) => Some(callback),
+                Err(AuthError::Listener) => None,
+                Err(error) => return Err(auth_error(error)),
+            },
+            _ => Some(LoopbackCallback::bind(&[0]).await.map_err(auth_error)?),
         };
+        let authorize_url = match (&callback, kind) {
+            (Some(callback), ProviderKind::Codex) => {
+                Some(codex::authorize_url(callback, &pkce, &attempt).to_string())
+            }
+            (Some(callback), _) => Some(
+                openrouter::authorize_url(Some(&callback.redirect_uri()), &pkce, &attempt)
+                    .map_err(auth_error)?,
+            ),
+            (None, _) => None,
+        };
+        let cancel = CancellationToken::new();
+        *state = AuthStatus {
+            kind: Some(kind),
+            phase: ProviderStatus::Pending,
+            authorize_url,
+            expires_at: Some(now_ms().saturating_add(5 * 60 * 1000)),
+            error: None,
+            cancel: Some(cancel.clone()),
+            attempt: attempt.clone(),
+            user_code: None,
+        };
+        let view = state.view(kind);
+        drop(state);
         let task = self.clone();
         tokio::spawn(async move {
-            task.run(callback, expected_state, verifier, cancel, kind)
-                .await;
+            task.run(callback, attempt, pkce, cancel, kind).await;
         });
         Ok(view)
     }
@@ -830,13 +940,7 @@ impl ProviderAuth {
         if state.kind == Some(kind) {
             Ok(state.view(kind))
         } else {
-            Ok(ProviderAuthView {
-                kind,
-                status: ProviderStatus::SignedOut,
-                authorize_url: None,
-                expires_at: None,
-                error: None,
-            })
+            Ok(AuthStatus::default().view(kind))
         }
     }
 
@@ -846,88 +950,105 @@ impl ProviderAuth {
             if let Some(cancel) = state.cancel.take() {
                 cancel.cancel();
             }
-            state.phase = ProviderStatus::SignedOut;
-            state.authorize_url = None;
-            state.expires_at = None;
-            state.error = None;
+            *state = AuthStatus::default();
         }
-        Ok(state.view(kind))
+        Ok(AuthStatus::default().view(kind))
     }
 
     async fn run(
         &self,
-        callback: LoopbackCallback,
-        expected_state: String,
-        verifier: String,
+        callback: Option<LoopbackCallback>,
+        attempt: String,
+        pkce: Pkce,
         cancel: CancellationToken,
         kind: ProviderKind,
     ) {
-        let outcome = callback
-            .wait(&expected_state, cancel, std::time::Duration::from_secs(300))
-            .await;
-        match outcome {
-            Ok(outcome) => match openrouter::exchange_key(&outcome.code, &verifier).await {
-                Ok(secret) => {
-                    let key = SecretKey::new("llm/openrouter", "default/api-key");
-                    if self.secrets.as_ref().set(&key, &secret).is_ok() {
-                        self.finish(kind, ProviderStatus::Connected, None).await;
-                    } else {
-                        self.finish(
-                            kind,
-                            ProviderStatus::Error,
-                            Some("The API key could not be saved in the OS keychain.".to_owned()),
-                        )
-                        .await;
-                    }
-                    drop(secret);
-                }
-                Err(error) => {
-                    let message = if error.kind == agent_api::LlmErrorKind::Authentication {
-                        "OpenRouter rejected the sign-in."
-                    } else {
-                        "OpenRouter sign-in failed."
-                    };
-                    self.finish(kind, ProviderStatus::Error, Some(message.to_owned()))
-                        .await;
-                }
-            },
-            Err(AuthError::Cancelled) => {
-                self.finish(kind, ProviderStatus::SignedOut, None).await;
-            }
-            Err(AuthError::Timeout) => {
-                self.finish(
-                    kind,
-                    ProviderStatus::Error,
-                    Some("OpenRouter sign-in timed out.".to_owned()),
-                )
-                .await;
-            }
-            Err(_) => {
-                self.finish(
-                    kind,
-                    ProviderStatus::Error,
-                    Some("OpenRouter sign-in failed.".to_owned()),
-                )
-                .await;
-            }
+        enum Credentials {
+            Codex(codex::Session),
+            OpenRouter(mail_agent_secrets::SecretValue),
         }
-    }
-
-    async fn finish(&self, kind: ProviderKind, phase: ProviderStatus, error: Option<String>) {
+        let flow = async {
+            if let Some(callback) = callback {
+                let result = callback
+                    .wait(&attempt, cancel.clone(), codex::LOGIN_TIMEOUT)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let redirect = callback.redirect_uri();
+                drop(callback);
+                if kind == ProviderKind::Codex {
+                    self.codex
+                        .exchange_browser(&result.code, &pkce, &redirect)
+                        .await
+                        .map(Credentials::Codex)
+                        .map_err(|error| error.message)
+                } else {
+                    openrouter::exchange_key(&result.code, pkce.verifier())
+                        .await
+                        .map(Credentials::OpenRouter)
+                        .map_err(|_| "OpenRouter sign-in failed.".into())
+                }
+            } else {
+                let grant = self
+                    .codex
+                    .request_device()
+                    .await
+                    .map_err(|error| error.message)?;
+                {
+                    let mut state = self.state.lock().await;
+                    if state.attempt != attempt {
+                        return Err("Sign-in was cancelled.".into());
+                    }
+                    state.user_code = Some(grant.user_code().to_owned());
+                    state.authorize_url = Some(codex::protocol::DEVICE_URL.into());
+                    let end = now_ms().saturating_add(grant.lifetime().as_millis() as i64);
+                    state.expires_at = state.expires_at.map(|initial| initial.min(end));
+                }
+                self.codex
+                    .exchange_device(grant)
+                    .await
+                    .map(Credentials::Codex)
+                    .map_err(|error| error.message)
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            result = tokio::time::timeout(codex::LOGIN_TIMEOUT, flow) => result.unwrap_or_else(|_| Err("Sign-in timed out.".into())),
+        };
         let mut state = self.state.lock().await;
-        if state.kind != Some(kind) {
+        if state.attempt != attempt || cancel.is_cancelled() {
             return;
         }
-        state.phase = phase;
-        state.error = error;
+        let result = match result {
+            Ok(Credentials::Codex(session)) => self
+                .codex
+                .save(session)
+                .await
+                .map_err(|error| error.message),
+            Ok(Credentials::OpenRouter(secret)) => self
+                .secrets
+                .set(
+                    &SecretKey::new("llm/openrouter", "default/api-key"),
+                    &secret,
+                )
+                .map_err(|_| "The API key could not be saved in the OS keychain.".into()),
+            Err(error) => Err(error),
+        };
+        state.phase = if result.is_ok() {
+            ProviderStatus::Connected
+        } else {
+            ProviderStatus::Error
+        };
+        state.error = result.err();
         state.authorize_url = None;
         state.expires_at = None;
         state.cancel = None;
+        state.user_code = None;
     }
 }
 
 fn auth_error(error: AuthError) -> String {
-    format!("OpenRouter sign-in could not start ({}).", error.code())
+    format!("Sign-in could not start ({}).", error.code())
 }
 
 fn now_ms() -> i64 {
@@ -950,14 +1071,14 @@ mod tests {
             store.clone(),
             Arc::new(AtomicBool::new(true)),
             Arc::new(RedactionStats::new()),
-        );
+        )
+        .unwrap();
         (registry, store)
     }
 
     fn custom(model: &str, base: &str) -> ProviderSaveRequest {
         ProviderSaveRequest {
             kind: ProviderKind::Custom,
-            name: Some("Gateway".into()),
             base_url: Some(base.into()),
             model: model.into(),
             preset: None,
@@ -1055,6 +1176,65 @@ mod tests {
         assert_eq!(list.profiles.len(), 3);
         assert!(list.error.is_some());
         assert_eq!(list.selected, None);
+    }
+
+    #[test]
+    fn a_profile_saved_with_a_display_name_still_loads_and_drops_it() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(PROVIDERS_FILE),
+            br#"{"selected":"custom","profiles":{"custom":{"kind":"custom","name":"Old label","baseUrl":"https://gateway.example.test/v1","model":"model-a"}}}"#,
+        )
+        .unwrap();
+        let (registry, _store) = registry(directory.path());
+        let list = registry.list();
+        assert!(list.error.is_none());
+        assert_eq!(list.selected, Some(ProviderKind::Custom));
+        let custom = &list.profiles[2];
+        assert_eq!(custom.name, "OpenAI-compatible");
+        assert_eq!(custom.model, "model-a");
+
+        registry.select(Some(ProviderKind::Custom)).unwrap();
+        let raw = std::fs::read_to_string(directory.path().join(PROVIDERS_FILE)).unwrap();
+        assert!(!raw.contains("Old label"));
+        assert!(!raw.contains("\"name\""));
+    }
+
+    #[test]
+    fn switching_providers_keeps_the_other_profile_and_its_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let (registry, store) = registry(directory.path());
+        registry
+            .save(custom("model-a", "https://gateway.example.test/v1"))
+            .unwrap();
+        store
+            .set_str(
+                &SecretKey::new("llm/openrouter", "default/api-key"),
+                "sk-or-test",
+            )
+            .unwrap();
+        registry
+            .save(ProviderSaveRequest {
+                kind: ProviderKind::OpenRouter,
+                base_url: None,
+                model: "vendor/model-b".into(),
+                preset: None,
+                api_key: None,
+            })
+            .unwrap();
+
+        registry.select(Some(ProviderKind::Custom)).unwrap();
+        let (list, _) = registry.select(Some(ProviderKind::OpenRouter)).unwrap();
+        assert_eq!(list.selected, Some(ProviderKind::OpenRouter));
+        let custom = &list.profiles[2];
+        assert!(custom.configured);
+        assert_eq!(custom.model, "model-a");
+        assert!(
+            store
+                .get_str(&SecretKey::new("llm/custom", "default/api-key"))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

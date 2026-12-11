@@ -207,7 +207,10 @@ export interface CalendarEvent {
   allDay?: boolean;
   location?: string;
   attendees?: Contact[];
+  /** Plain-text notes, used by the editor. */
   notes?: string;
+  /** The event body prepared like a mail body. Read-only. */
+  content?: MailContent;
   onlineUrl?: string;
   response?: Meeting['myResponse'];
   tentative?: boolean;
@@ -244,6 +247,8 @@ export type ProviderKind = 'codex' | 'openrouter' | 'custom';
 export type ProviderStatus = 'not-configured' | 'signed-out' | 'pending' | 'connected' | 'error';
 
 export interface ProviderView {
+  email?: string;
+  plan?: string;
   kind: ProviderKind;
   name: string;
   model: string;
@@ -265,7 +270,6 @@ export interface ProviderList {
 
 export interface ProviderSaveInput {
   kind: ProviderKind;
-  name?: string;
   baseUrl?: string;
   model: string;
   preset?: string;
@@ -289,6 +293,7 @@ export interface ProviderAuthView {
   kind: ProviderKind;
   status: 'signed-out' | 'pending' | 'connected' | 'error';
   authorizeUrl?: string;
+  userCode?: string;
   expiresAt?: number;
   error?: string;
 }
@@ -515,11 +520,12 @@ export type MailRequest =
   | { op: 'provider_list' }
   | { op: 'provider_save'; profile: ProviderSaveInput }
   | { op: 'provider_remove'; kind: ProviderKind }
-  | { op: 'provider_models'; kind: ProviderKind }
+  | { op: 'provider_models'; kind: ProviderKind; baseUrl?: string; preset?: string; apiKey?: string }
   | { op: 'provider_test'; kind: ProviderKind }
   | { op: 'provider_select'; kind?: ProviderKind | null }
-  | { op: 'provider_auth_start'; kind: ProviderKind }
+  | { op: 'provider_auth_start'; kind: ProviderKind; device?: boolean }
   | { op: 'provider_auth_status'; kind: ProviderKind }
+  | { op: 'provider_auth_open'; kind: ProviderKind }
   | { op: 'provider_auth_cancel'; kind: ProviderKind }
   | { op: 'onboarding_complete'; provider?: Id }
   | { op: 'simulate'; state: { offline?: boolean; banners?: Banner[]; sync?: SyncState } };
@@ -680,6 +686,7 @@ export interface MailResponseMap {
   provider_select: ProviderList;
   provider_auth_start: ProviderAuthView;
   provider_auth_status: ProviderAuthView;
+  provider_auth_open: ProviderAuthView;
   provider_auth_cancel: ProviderAuthView;
   onboarding_complete: OnboardingCompleteResponse;
   simulate: { sync: SyncState; banners: Banner[] };

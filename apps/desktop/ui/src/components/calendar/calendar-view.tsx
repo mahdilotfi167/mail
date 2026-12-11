@@ -27,6 +27,8 @@ import { SegmentedControl } from '@/components/ui/tabs';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Avatar } from '@/components/ui/avatar';
 import type { Contact } from '@/api/types';
+import { MailContent } from '@/components/mail/content/mail-content';
+import { MailErrorBoundary } from '@/components/states/error-boundary';
 import { RecipientField } from '@/components/composer/recipient-field';
 import { toLocalInput } from './calendar-utils';
 
@@ -375,9 +377,12 @@ function MiniMonth({ anchor, onSelect, onPrev, onNext }: { anchor: Date; onSelec
   );
 }
 
-function EventDialog({ open, event, onClose, onEdit, onDelete }: { open: boolean; event?: CalendarEvent; onClose: () => void; onEdit: () => void; onDelete: () => void }) {
+export function EventDialog({ open, event, onClose, onEdit, onDelete }: { open: boolean; event?: CalendarEvent; onClose: () => void; onEdit: () => void; onDelete: () => void }) {
   const { t, date, time, bdi } = useI18n();
+  const { activeAccountId, openComposer } = useApp();
+  const { dark } = useSettings();
   if (!event) return null;
+  const body = event.content ?? (event.notes ? { text: event.notes, split: 'none' as const, quoted: [] } : null);
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
       <DialogContent width={520}>
@@ -391,7 +396,30 @@ function EventDialog({ open, event, onClose, onEdit, onDelete }: { open: boolean
             </div>
           ) : null}
           {event.onlineUrl ? <a href={event.onlineUrl} target="_blank" rel="noreferrer" className="flex items-center gap-2 text-content-brand-primary"><Video className="size-4" />{t('Join')}</a> : null}
-          {event.notes ? <p className="text-content-default-secondary">{event.notes}</p> : null}
+          {body ? (
+            <div className="max-h-[50vh] overflow-y-auto pt-1" data-testid="event-body">
+              <MailErrorBoundary text={body.text}>
+                <MailContent
+                  accountId={activeAccountId}
+                  messageId={event.id}
+                  content={body}
+                  attachments={[]}
+                  theme={dark ? 'dark' : 'light'}
+                  onMailto={(href) => {
+                    try {
+                      const to: Contact[] = decodeURIComponent(new URL(href).pathname)
+                        .split(',')
+                        .map((address) => address.trim())
+                        .filter(Boolean)
+                        .map((email) => ({ name: email, email }));
+                      onClose();
+                      openComposer({ inline: true, draft: { accountId: activeAccountId, to, cc: [], bcc: [], subject: '', body: '', attachments: [], kind: 'new' } });
+                    } catch { /* ignore a malformed link */ }
+                  }}
+                />
+              </MailErrorBoundary>
+            </div>
+          ) : null}
           {event.response && event.response !== 'needs-action' ? <Badge tone={event.response === 'accepted' ? 'positive' : 'warning'}>{t(event.response === 'accepted' ? 'Accept' : event.response === 'declined' ? 'Decline' : 'Tentative')}</Badge> : null}
         </div>
         <DialogFooter>
