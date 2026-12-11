@@ -1,0 +1,34 @@
+{
+  "name": "mail-agent-demo-video",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.12.0" },
+  "scripts": {
+    "sync-assets": "node src/cli.mjs sync",
+    "demo:capture": "node src/cli.mjs capture",
+    "demo": "node src/cli.mjs one",
+    "demo:all": "node src/cli.mjs all",
+    "demo:check": "node src/cli.mjs check",
+    "demo:studio": "remotion studio src/remotion/index.tsx",
+    "probe:capture": "node src/probes/capture.mjs",
+    "probe:render": "node src/probes/render.mjs",
+    "probe:compare": "node src/probes/compare.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@remotion/bundler": "4.0.549",
+    "@remotion/cli": "4.0.549",
+    "@remotion/fonts": "4.0.549",
+    "@remotion/media": "4.0.549",
+    "@remotion/renderer": "4.0.549",
+    "@remotion/transitions": "4.0.549",
+    "playwright": "1.65.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.549",
+    "tsx": "4.23.15",
+    "vite": "7.3.8",
+    "zod": "4.6.7"
+  }
+}

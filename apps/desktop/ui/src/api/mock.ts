@@ -462,6 +462,15 @@ class MockRuntime {
       }
 
       case 'agent_send': {
+        let delayMs = 0;
+        try {
+          delayMs = Number(localStorage.getItem('mailagent:mock-agent-delay-ms'));
+        } catch {
+          // Storage may be unavailable; ordinary mock calls stay immediate.
+        }
+        if (Number.isFinite(delayMs) && delayMs > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, Math.min(delayMs, 10_000)));
+        }
         let thread = this.threads.find((item) => item.id === request.threadId) ?? this.threads.find((item) => item.id === this.activeThreadId);
         if (!thread) {
           thread = { id: `thread-${this.nextId++}`, title: 'New chat', updatedAt: iso(Date.now()), messages: [] };

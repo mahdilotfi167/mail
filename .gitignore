@@ -3,6 +3,10 @@ dist/
 /dump/
 target/
 /apps/desktop/dist-native/
+/tools/demo-video/.work/
+/tools/demo-video/public/clips/
+/tools/demo-video/public/fonts/
+/tools/demo-video/public/brand/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
