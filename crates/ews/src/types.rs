@@ -217,6 +217,16 @@ impl ItemShape {
         }
     }
 
+    /// The shape the item sync feed is read with.
+    ///
+    /// The default shape leaves `From` and `DateTimeSent` out for meeting
+    /// messages (cancellations, replies), so they were stored with no sender.
+    /// `AllProperties` returns them for every item type, and the extra
+    /// properties `default()` adds (conversation id, received time) come with it.
+    pub fn sync_feed() -> Self {
+        Self::all_properties()
+    }
+
     pub fn html_body(mut self) -> Self {
         self.body_type = BodyType::Html;
         self
@@ -405,6 +415,41 @@ impl ItemKind {
     }
 }
 
+/// One invitee of a meeting, with the answer Exchange has recorded for them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Attendee {
+    pub mailbox: Mailbox,
+    /// `Accept`, `Tentative`, `Decline`, `NoResponseReceived`, `Organizer` or
+    /// `Unknown`. Only the organizer's own copy of an event carries it.
+    pub response: Option<String>,
+}
+
+/// What Exchange knows about a meeting that is not a plain message field.
+///
+/// A meeting request, a reply and a cancellation each carry the meeting they
+/// are about. They come with the item, so nothing extra is fetched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MeetingInfo {
+    /// `NewMeetingRequest`, `FullUpdate`, `InformationalUpdate`, `SilentUpdate`,
+    /// `Outdated`, `PrincipalWantsCopy` or `None`.
+    pub request_type: Option<String>,
+    /// The answer of the mailbox owner: `NoResponseReceived`, `Accept`,
+    /// `Tentative`, `Decline`, `Organizer`. On a reply it is the replier's.
+    pub response_type: Option<String>,
+    pub organizer: Option<Mailbox>,
+    pub is_out_of_date: bool,
+    pub is_cancelled: bool,
+    pub is_recurring: bool,
+    pub is_online_meeting: bool,
+    pub has_been_processed: bool,
+    pub conflicting_meetings: u32,
+    pub adjacent_meetings: u32,
+    /// A human-readable zone name such as `(UTC+03:30) Tehran`.
+    pub time_zone: Option<String>,
+    pub required: Vec<Attendee>,
+    pub optional: Vec<Attendee>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Item {
     pub id: ItemId,
@@ -435,6 +480,8 @@ pub struct Item {
     pub conversation_id: Option<String>,
     pub categories: Vec<String>,
     pub attachments: Vec<Attachment>,
+    /// Set for meeting requests, replies and cancellations.
+    pub meeting: Option<MeetingInfo>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

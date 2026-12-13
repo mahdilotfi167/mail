@@ -1,3 +1,5 @@
+import { useRef } from 'react';
+
 export type Direction = 'ltr' | 'rtl';
 
 /**
@@ -69,4 +71,52 @@ export function isolate(value: string): string {
 
 export function withDirection<T extends { dir?: Direction }>(input: string): T {
   return { dir: detectDirection(input) } as T;
+}
+
+/**
+ * While a block is streaming, its direction follows the first strong letter
+ * until enough letters have arrived, then it locks so it cannot flip back and
+ * forth as the text grows.
+ */
+export function useLockedDirection(
+  input: string,
+  streaming = false,
+  lockThreshold = 12,
+): Direction {
+  const locked = useRef<Direction | null>(null);
+  const evidence = directionEvidence(input);
+
+  if (!streaming) return evidence.direction;
+  if (!locked.current && evidence.letterCount >= lockThreshold) {
+    locked.current = evidence.direction;
+  }
+  return locked.current ?? evidence.firstStrong ?? 'ltr';
+}
+
+/** The direction of the app itself, as set on the document by the language. */
+export function interfaceDirection(): Direction {
+  return typeof document !== 'undefined' && document.documentElement.dir === 'rtl' ? 'rtl' : 'ltr';
+}
+
+/**
+ * The direction of text being typed.
+ *
+ * An empty field follows the interface, so its placeholder and caret sit on the
+ * correct side. The first strong letter decides next, so the field flips the
+ * moment the user starts in Persian or English. After enough letters it locks
+ * to the majority and stays put, so a Latin word inside a Persian sentence
+ * cannot flip the line or make the caret jump. Clearing the field starts over.
+ */
+export function useInputDirection(value: string, lockThreshold = 12): Direction {
+  const locked = useRef<Direction | null>(null);
+  const evidence = directionEvidence(value);
+
+  if (evidence.letterCount === 0) {
+    locked.current = null;
+    return interfaceDirection();
+  }
+  if (!locked.current && evidence.letterCount >= lockThreshold) {
+    locked.current = evidence.direction;
+  }
+  return locked.current ?? evidence.firstStrong ?? interfaceDirection();
 }

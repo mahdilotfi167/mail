@@ -55,6 +55,9 @@ pub enum AgentEventKind {
         delta: String,
     },
     ToolCallStarted {
+        /// The assistant message this call belongs to, so a live view can place
+        /// the call before the message is stored.
+        message_id: crate::ids::MessageId,
         call_id: ToolCallId,
         name: String,
     },

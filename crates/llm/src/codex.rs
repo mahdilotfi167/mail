@@ -55,6 +55,12 @@ impl CodexModel {
         })
     }
 
+    /// Record the model's window from its catalog entry. Zero stays "unknown".
+    pub fn with_context_window(mut self, window: Option<u32>) -> Self {
+        self.info.context_window = window.unwrap_or(0);
+        self
+    }
+
     async fn authenticated(
         &self,
         request: impl Fn() -> reqwest::RequestBuilder,

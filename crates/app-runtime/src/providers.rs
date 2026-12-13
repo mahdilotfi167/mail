@@ -28,6 +28,7 @@ const PROVIDERS_FILE: &str = "providers.json";
 const MAX_MODEL: usize = 200;
 const MAX_BASE_URL: usize = 2048;
 const MAX_KEY: usize = 4096;
+const MAX_CONTEXT_WINDOW: u32 = 100_000_000;
 
 /// The provider families the extension supported.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -86,6 +87,10 @@ pub struct ProviderProfile {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    /// The chosen model's context window, copied from its catalog entry. Absent
+    /// for a model typed by hand; the app never guesses one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
 }
 
 /// A display-safe provider row. It never contains a key or token.
@@ -102,6 +107,8 @@ pub struct ProviderView {
     pub configured: bool,
     pub selected: bool,
     pub status: ProviderStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
     /// The host that receives data. Absent for an on-device preset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -140,6 +147,8 @@ pub struct ProviderSaveRequest {
     pub preset: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<u32>,
 }
 
 /// Unsaved form values used to read a model catalog.
@@ -271,6 +280,9 @@ impl ModelRegistry {
             base_url,
             model,
             preset: preset.clone(),
+            context_window: request
+                .context_window
+                .filter(|window| (1..=MAX_CONTEXT_WINDOW).contains(window)),
         };
         validate_profile(&profile)?;
 
@@ -352,7 +364,15 @@ impl ModelRegistry {
             .map(|p| p.model.clone())
             .or_else(|| catalog.then(|| "catalog".into()))
             .ok_or("Save the provider before using it.")?;
-        CodexModel::new(id, self.codex.clone()).map_err(|error| error.message)
+        let window = self
+            .read()
+            .file
+            .profiles
+            .get(&ProviderKind::Codex)
+            .and_then(|profile| profile.context_window);
+        CodexModel::new(id, self.codex.clone())
+            .map(|model| model.with_context_window(window))
+            .map_err(|error| error.message)
     }
 
     /// Build a catalog-only model from the saved profile plus any unsaved form
@@ -400,6 +420,7 @@ impl ModelRegistry {
                         Some(_) => normalize_preset(draft.preset.as_deref()),
                         None => saved.as_ref().and_then(|p| p.preset.clone()),
                     },
+                    context_window: None,
                 };
                 build_config(&profile, key.as_deref())?
             }
@@ -466,6 +487,7 @@ impl ModelRegistry {
                 configured: profile.is_some(),
                 selected: selected == Some(kind),
                 status,
+                context_window: profile.and_then(|p| p.context_window),
                 host: Some("chatgpt.com".into()),
                 local: false,
                 error,
@@ -483,6 +505,7 @@ impl ModelRegistry {
                 configured: false,
                 selected: false,
                 status: ProviderStatus::NotConfigured,
+                context_window: None,
                 host: None,
                 local: false,
                 error: None,
@@ -537,6 +560,7 @@ impl ModelRegistry {
             configured: true,
             selected: selected == Some(kind),
             status,
+            context_window: profile.context_window,
             host,
             local,
             error,
@@ -666,6 +690,8 @@ fn build_config(
             config
         }
     };
+    // Zero means "unknown": the meter then shows tokens without a percentage.
+    config.context_window = profile.context_window.unwrap_or(0);
     if let Some(key) = api_key.filter(|key| !key.trim().is_empty()) {
         config = config.api_key(key);
     }
@@ -1083,6 +1109,7 @@ mod tests {
             model: model.into(),
             preset: None,
             api_key: Some("sk-test-provider-key".into()),
+            context_window: None,
         }
     }
 
@@ -1220,6 +1247,7 @@ mod tests {
                 model: "vendor/model-b".into(),
                 preset: None,
                 api_key: None,
+                context_window: None,
             })
             .unwrap();
 

@@ -110,6 +110,21 @@ impl<'a> SyncEngine<'a> {
     /// made. A failure leaves the previous page's cursor intact; the caller can
     /// retry and EWS continues from that page.
     pub async fn sync_hierarchy(&mut self) -> Result<SyncSummary, SyncError> {
+        let result = self.sync_hierarchy_pages().await;
+        match &result {
+            Ok(summary) => crate::synclog::line(format_args!(
+                "hierarchy: pages={} folders +{} -{} restarted={}",
+                summary.pages,
+                summary.upserted_folders,
+                summary.deleted_folders,
+                summary.restarted_from_invalid_state
+            )),
+            Err(error) => crate::synclog::line(format_args!("hierarchy: failed: {}", describe(error))),
+        }
+        result
+    }
+
+    async fn sync_hierarchy_pages(&mut self) -> Result<SyncSummary, SyncError> {
         let scope = SyncScope::Hierarchy;
         let mut summary = SyncSummary::new(scope.clone());
         let mut expected = self.expected_state(&scope)?;
@@ -178,6 +193,39 @@ impl<'a> SyncEngine<'a> {
     /// resolve a distinguished folder first (for example `inbox`) and callers
     /// that already hold the id share the same cursor.
     pub async fn sync_folder(&mut self, folder_id: &str) -> Result<SyncSummary, SyncError> {
+        let started = std::time::Instant::now();
+        let had_cursor = crate::synclog::enabled()
+            && self
+                .store
+                .get_sync_cursor(&SyncScope::folder(folder_id.trim()))
+                .ok()
+                .flatten()
+                .is_some();
+        let result = self.sync_folder_pages(folder_id).await;
+        let tag = crate::synclog::tag(folder_id);
+        let is_inbox = self
+            .new_mail_filter
+            .as_ref()
+            .is_some_and(|(inbox, _)| inbox == folder_id.trim());
+        match &result {
+            Ok(summary) => crate::synclog::line(format_args!(
+                "folder {tag} inbox={is_inbox}: cursor={had_cursor} pages={} items +{} -{} new_unread={} restarted={} {}ms",
+                summary.pages,
+                summary.upserted_items,
+                summary.deleted_items,
+                summary.new_unread.len(),
+                summary.restarted_from_invalid_state,
+                started.elapsed().as_millis()
+            )),
+            Err(error) => crate::synclog::line(format_args!(
+                "folder {tag} inbox={is_inbox}: cursor={had_cursor} failed: {}",
+                describe(error)
+            )),
+        }
+        result
+    }
+
+    async fn sync_folder_pages(&mut self, folder_id: &str) -> Result<SyncSummary, SyncError> {
         let folder_id = folder_id.trim();
         if folder_id.is_empty() {
             return Err(SyncError::InvalidFolderId);
@@ -185,6 +233,11 @@ impl<'a> SyncEngine<'a> {
 
         let scope = SyncScope::folder(folder_id);
         let folder = self.store.get_folder(folder_id)?;
+        if let Some(folder) = &folder
+            && !is_mail_folder(folder.folder_class.as_deref())
+        {
+            return Ok(SyncSummary::new(scope));
+        }
         let is_drafts = is_drafts_folder(folder.as_ref(), folder_id);
         let mut summary = SyncSummary::new(scope.clone());
         let mut expected = self.expected_state(&scope)?;
@@ -262,6 +315,71 @@ impl<'a> SyncEngine<'a> {
         Ok(summary)
     }
 
+    /// One pass over a folder. A folder with no marker is re-read from the
+    /// start (see [`Self::rescan_once`]); a folder with one syncs from its
+    /// cursor. A folder that has never been synced has no cursor, so the
+    /// re-read is its ordinary first read and only adds the marker.
+    async fn sync_folder_once_rescanned(
+        &mut self,
+        folder_id: &str,
+    ) -> Result<SyncSummary, SyncError> {
+        if self.store.has_marker(&Self::rescan_marker(folder_id.trim()))? {
+            return self.sync_folder(folder_id).await;
+        }
+        match self.rescan_once(folder_id).await? {
+            Some(summary) => Ok(summary),
+            // Marked by another writer between the check and the re-read.
+            None => self.sync_folder(folder_id).await,
+        }
+    }
+
+    /// Marker recording that a folder's items were re-read after the fixes that
+    /// stopped meeting messages being dropped from the sync feed (v1) and
+    /// stored without their sender (v2: the feed names it as the organizer), and
+    /// the fix that reads cancellations and replies with `AllProperties` so they
+    /// carry a sender too (v3). Raising the version makes every folder re-read
+    /// once more.
+    fn rescan_marker(folder_id: &str) -> String {
+        format!("rescan-typed-items-v3:{folder_id}")
+    }
+
+    /// Re-read one folder from the start, once. Every folder gets this, not
+    /// only the Inbox: invitations and replies are filed in Sent Items, in
+    /// subfolders and by rules too.
+    ///
+    /// Before the feed parser kept every item type, a meeting invitation sent
+    /// as a `MeetingRequest` was skipped while the cursor moved past it, so it
+    /// never came back. Dropping the cursor makes Exchange list the folder
+    /// again; rows are upserted by id, so what is already stored is unchanged.
+    /// The marker is written only after the re-read succeeds, so an interrupted
+    /// run tries again, and a finished one never repeats.
+    pub async fn rescan_once(&mut self, folder_id: &str) -> Result<Option<SyncSummary>, SyncError> {
+        let folder_id = folder_id.trim();
+        let marker = Self::rescan_marker(folder_id);
+        if self.store.has_marker(&marker)? {
+            return Ok(None);
+        }
+        let scope = SyncScope::folder(folder_id);
+        // A folder that has never been synced is read in full anyway.
+        if self.store.get_sync_cursor(&scope)?.is_some() {
+            self.store.clear_sync_cursor(&scope)?;
+        }
+        let had_cursor = self.store.get_sync_cursor(&scope)?.is_some();
+        let mut summary = self.sync_folder(folder_id).await?;
+        if had_cursor {
+            crate::synclog::line(format_args!(
+                "rescan folder {}: pages={} items +{}",
+                crate::synclog::tag(folder_id),
+                summary.pages,
+                summary.upserted_items
+            ));
+        }
+        // This is a re-read, not mail arriving now.
+        summary.new_unread.clear();
+        self.store.set_marker(&marker, now_millis())?;
+        Ok(Some(summary))
+    }
+
     /// Resolve a distinguished folder through EWS, cache its row, then sync its
     /// items. Useful for first sync before a hierarchy has been discovered.
     pub async fn sync_distinguished_folder(
@@ -288,9 +406,17 @@ impl<'a> SyncEngine<'a> {
     /// the incremental path.
     pub async fn sync_all(&mut self) -> Result<SyncAllSummary, SyncError> {
         let first_sync = self.store.get_sync_cursor(&SyncScope::Hierarchy)?.is_none();
+        crate::synclog::line(format_args!("sync-all: first_sync={first_sync}"));
         let hierarchy = self.sync_hierarchy().await?;
-        if first_sync {
-            self.discover_folders().await?;
+        // Folder classes were never stored before, and the hierarchy feed only
+        // lists folders that changed, so an account synced by an older build
+        // would keep blank classes (and treat its calendar as mail) forever.
+        // One full folder listing fills them in.
+        let classes_known = self.store.has_marker(FOLDER_CLASSES_MARKER)?;
+        if first_sync || !classes_known {
+            let found = self.discover_folders().await?;
+            crate::synclog::line(format_args!("sync-all: discovered {found} folders"));
+            self.store.set_marker(FOLDER_CLASSES_MARKER, now_millis())?;
         }
 
         let folder_ids: Vec<String> = self
@@ -302,11 +428,33 @@ impl<'a> SyncEngine<'a> {
 
         let mut folders = Vec::with_capacity(folder_ids.len());
         for folder_id in folder_ids {
-            let result = self.sync_folder(&folder_id).await;
+            let class = self
+                .store
+                .get_folder(&folder_id)?
+                .and_then(|folder| folder.folder_class);
+            if !is_mail_folder(class.as_deref()) {
+                // Earlier builds downloaded these. Forget the rows and the
+                // cursor so they stop showing up in searches and threads.
+                self.forget_non_mail_folder(&folder_id)?;
+                continue;
+            }
+            let result = self.sync_folder_once_rescanned(&folder_id).await;
             folders.push(FolderSyncReport { folder_id, result });
         }
 
         Ok(SyncAllSummary { hierarchy, folders })
+    }
+
+    fn forget_non_mail_folder(&self, folder_id: &str) -> Result<(), SyncError> {
+        let removed = self.store.delete_folder_items(folder_id)?;
+        let had_cursor = self.store.clear_sync_cursor(&SyncScope::folder(folder_id))?;
+        if removed > 0 || had_cursor {
+            crate::synclog::line(format_args!(
+                "non-mail folder {}: dropped {removed} stored items",
+                crate::synclog::tag(folder_id)
+            ));
+        }
+        Ok(())
     }
 
     /// Enumerate the folder tree below the message root and cache the rows.
@@ -693,6 +841,20 @@ impl SyncAllSummary {
     }
 }
 
+/// A one-line class for a sync error, safe to log: no server text.
+pub(crate) fn describe(error: &SyncError) -> String {
+    match error {
+        SyncError::Ews(error) => format!("ews: {}", crate::synclog::mail_error(error)),
+        SyncError::Store(StoreError::Sqlite(error)) => format!("store: sqlite: {error}"),
+        SyncError::Store(_) => "store".to_owned(),
+        SyncError::CursorConflict { .. } => "cursor-conflict".to_owned(),
+        SyncError::Stalled { .. } => "stalled".to_owned(),
+        SyncError::InvalidFolderId => "invalid-folder-id".to_owned(),
+        SyncError::Sanitizer => "sanitizer".to_owned(),
+        SyncError::StaleDetails => "stale-details".to_owned(),
+    }
+}
+
 /// Errors surfaced by [`SyncEngine`].
 #[derive(Debug)]
 pub enum SyncError {
@@ -785,6 +947,27 @@ fn is_invalid_sync_state(error: &MailError) -> bool {
     error.ews_code() == Some(INVALID_SYNC_STATE)
 }
 
+const FOLDER_CLASSES_MARKER: &str = "folder-classes-v1";
+
+/// Whether a folder holds mail. Calendar entries, contacts, tasks, notes and
+/// the hidden recipient cache are not mail: nothing reads them from the local
+/// store (the calendar view and name lookup ask the server), and their rows only
+/// get in the way. A folder whose class is not known yet counts as mail, so a
+/// folder is never skipped on a guess.
+pub(crate) fn is_mail_folder(class: Option<&str>) -> bool {
+    match class.map(str::trim).filter(|class| !class.is_empty()) {
+        None => true,
+        Some(class) => {
+            class.eq_ignore_ascii_case("IPF.Note")
+                || class
+                    .get(..9)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("IPF.Note."))
+                // The bare class, used by plain containers that can hold mail.
+                || class.eq_ignore_ascii_case("IPF")
+        }
+    }
+}
+
 fn is_drafts_folder(folder: Option<&FolderRecord>, folder_id: &str) -> bool {
     folder
         .map(|folder| {
@@ -867,7 +1050,10 @@ fn details_body(item_id: &str, item: &Item) -> Option<MessageBody> {
                 text: non_empty_owned(parts.full_text.clone()),
                 unique_html: non_empty_owned(parts.unique_html.clone()),
                 unique_text: non_empty_owned(parts.unique_text.clone()),
-                parts_json: Some(presentation::stored_parts_json(&parts)),
+                parts_json: Some(with_meeting(
+                    presentation::stored_parts_json(&parts),
+                    presentation::stored_meeting(item),
+                )),
                 version: CURRENT_BODY_VERSION,
                 fetched_at,
             })
@@ -881,6 +1067,7 @@ fn details_body(item_id: &str, item: &Item) -> Option<MessageBody> {
                     quoted: Vec::new(),
                     forwarded: None,
                     simplified: false,
+                    meeting: presentation::stored_meeting(item),
                 }
             } else {
                 presentation::StoredMailParts {
@@ -892,6 +1079,7 @@ fn details_body(item_id: &str, item: &Item) -> Option<MessageBody> {
                     }],
                     forwarded: None,
                     simplified: false,
+                    meeting: presentation::stored_meeting(item),
                 }
             };
             Some(MessageBody {
@@ -906,6 +1094,18 @@ fn details_body(item_id: &str, item: &Item) -> Option<MessageBody> {
             })
         }
     }
+}
+
+/// Add the meeting facts to already serialized parts. The sanitizer's output
+/// has no notion of meetings, so they are merged in as one more field.
+fn with_meeting(parts_json: String, meeting: Option<presentation::StoredMeeting>) -> String {
+    let Some(meeting) = meeting else {
+        return parts_json;
+    };
+    let mut parts: presentation::StoredMailParts =
+        serde_json::from_str(&parts_json).unwrap_or_default();
+    parts.meeting = Some(meeting);
+    serde_json::to_string(&parts).unwrap_or(parts_json)
 }
 
 /// Splits plain text at the first line that starts with `>`.
@@ -1369,6 +1569,409 @@ mod tests {
             sync.sync_folder(&inbox_id).await.expect("idle sync")
         };
         assert!(third.new_unread.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rescan_recovers_mail_an_older_build_skipped_and_runs_only_once() {
+        let (server, mut client, store) = engine().await;
+        let inbox = client
+            .get_folder(FolderRef::distinguished("inbox"))
+            .await
+            .expect("inbox folder");
+        let inbox_id = inbox.id.as_str().to_owned();
+
+        // An account synced by an older build: a cursor exists, and the invite
+        // that arrived since was never stored.
+        {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_distinguished_folder("inbox").await.expect("first sync");
+        }
+        let before = store.list_items_in_folder(&inbox_id, 100, 0).unwrap().len();
+        let invite = server.exchange().deliver_meeting_request(
+            "inbox",
+            "Invitation: planning",
+            "2026-12-09T10:00:00Z",
+        );
+        // Simulate the old parser: the cursor moved past the invite without
+        // storing it.
+        {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_folder(&inbox_id).await.expect("delta sync");
+        }
+        store.delete_item(&invite).expect("forget the invite");
+        assert!(store.get_item(&invite).unwrap().is_none());
+        let stored = store.list_items_in_folder(&inbox_id, 100, 0).unwrap().len();
+        assert_eq!(stored, before, "the invite is missing locally");
+
+        let first = {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
+            sync.rescan_once(&inbox_id).await.expect("rescan")
+        }
+        .expect("the re-read runs the first time");
+        assert!(first.pages >= 1);
+        assert!(first.new_unread.is_empty(), "a re-read is not new mail");
+        let restored = store.get_item(&invite).unwrap().expect("invite restored");
+        assert_eq!(restored.subject, "Invitation: planning");
+        assert_eq!(
+            store.list_items_in_folder(&inbox_id, 100, 0).unwrap().len(),
+            before + 1
+        );
+
+        // Done once: no request, no change.
+        let again = {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.rescan_once(&inbox_id).await.expect("second rescan")
+        };
+        assert!(again.is_none());
+        // The cursor is back, so ordinary deltas continue.
+        server
+            .exchange()
+            .deliver_message("inbox", "After the rescan", "2026-12-09T12:00:00Z");
+        let delta = {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_folder(&inbox_id).await.expect("delta after rescan")
+        };
+        assert_eq!(delta.upserted_items, 1);
+    }
+
+    #[tokio::test]
+    async fn opening_a_message_stored_without_a_sender_loads_its_body_and_heals_the_sender() {
+        let (server, mut client, store) = engine().await;
+        let inbox = client
+            .get_folder(FolderRef::distinguished("inbox"))
+            .await
+            .expect("inbox folder");
+        let inbox_id = inbox.id.as_str().to_owned();
+        let id = server.exchange().deliver_meeting_request(
+            "inbox",
+            "Invitation: planning",
+            "2026-12-09T10:00:00Z",
+        );
+        {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_distinguished_folder("inbox").await.expect("sync");
+        }
+        // How an earlier build stored it: the feed's sender was not read.
+        let mut row = store.get_item(&id).unwrap().expect("stored");
+        assert_eq!(row.folder_id, inbox_id);
+        row.sender = None;
+        store.upsert_item(&row).unwrap();
+
+        let body = {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.ensure_body(&id).await
+        }
+        .expect("the body must load, not be rejected as changed")
+        .expect("a body");
+        assert!(body.html.as_deref().is_some_and(|html| html.contains("invited")));
+        let healed = store.get_item(&id).unwrap().unwrap();
+        assert_eq!(
+            healed.sender.as_ref().map(|sender| sender.address.as_str()),
+            Some("organizer@example.test"),
+            "opening the message fills in the sender"
+        );
+    }
+
+    #[test]
+    fn only_mail_folders_are_mail() {
+        for class in [None, Some(""), Some("IPF.Note"), Some("ipf.note"), Some("IPF.Note.Custom"), Some("IPF")] {
+            assert!(is_mail_folder(class), "{class:?} must count as mail");
+        }
+        for class in [
+            "IPF.Appointment",
+            "IPF.Appointment.Birthday",
+            "IPF.Contact",
+            "IPF.Contact.RecipientCache",
+            "IPF.Task",
+            "IPF.StickyNote",
+            "IPF.Journal",
+            "IPF.Configuration",
+            "IPF.Files",
+        ] {
+            assert!(!is_mail_folder(Some(class)), "{class} is not mail");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_inbox_feed_returns_a_sender_for_every_meeting_message() {
+        let (server, mut client, store) = engine().await;
+        let inbox = client
+            .get_folder(FolderRef::distinguished("inbox"))
+            .await
+            .expect("inbox folder");
+        let inbox_id = inbox.id.as_str().to_owned();
+        let ids = [
+            server.exchange().deliver_meeting_request("inbox", "Invite", "2026-12-09T10:00:00Z"),
+            server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Canceled", "Canceled: Invite", "2026-12-09T11:00:00Z"),
+            server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Resp.Pos", "Accepted: Invite", "2026-12-09T12:00:00Z"),
+        ];
+        {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_distinguished_folder("inbox").await.expect("sync");
+        }
+        for id in ids {
+            let row = store.get_item(&id).unwrap().expect("stored");
+            assert_eq!(row.folder_id, inbox_id);
+            assert_eq!(
+                row.sender.as_ref().map(|sender| sender.address.as_str()),
+                Some("organizer@example.test"),
+                "{} was stored without a sender",
+                row.subject
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn calendar_and_contact_folders_are_not_downloaded_and_old_rows_are_dropped() {
+        let (server, mut client, store) = engine().await;
+        let inbox = client
+            .get_folder(FolderRef::distinguished("inbox"))
+            .await
+            .expect("inbox folder");
+        let inbox_id = inbox.id.as_str().to_owned();
+        let invite = server.exchange().deliver_meeting_request("inbox", "Invite", "2026-12-09T10:00:00Z");
+        server.exchange().deliver_calendar_entry_for(&invite, "Invite");
+
+        let report = {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
+            sync.sync_all().await.expect("sync_all")
+        };
+        let class_of = |id: &str| store.get_folder(id).unwrap().and_then(|f| f.folder_class);
+        for folder in store.list_folders().unwrap() {
+            let count = store
+                .list_items_in_folder(&folder.id, 100, 0)
+                .unwrap()
+                .len();
+            if !is_mail_folder(class_of(&folder.id).as_deref()) {
+                assert_eq!(count, 0, "{} is not mail but holds {count} rows", folder.display_name);
+                assert!(
+                    report.folders.iter().all(|r| r.folder_id != folder.id),
+                    "{} must not be synced",
+                    folder.display_name
+                );
+            }
+        }
+        assert!(store.list_items_in_folder(&inbox_id, 100, 0).unwrap().iter().any(|i| i.id == invite));
+        let thread = store.list_conversation_items(
+            store.get_item(&invite).unwrap().unwrap().conversation_id.as_deref().unwrap(),
+        ).unwrap();
+        assert_eq!(thread.len(), 1, "only the invitation, not its calendar entry");
+
+        // A build that stored calendar rows leaves them behind; the next sync
+        // clears them without touching mail.
+        let calendar = store.list_folders().unwrap().into_iter()
+            .find(|f| !is_mail_folder(f.folder_class.as_deref()) && f.display_name == "Calendar")
+            .expect("calendar folder");
+        let mut stray = store.get_item(&invite).unwrap().unwrap();
+        stray.id = "stray-calendar-row".to_owned();
+        stray.folder_id = calendar.id.clone();
+        stray.sender = None;
+        store.upsert_item(&stray).unwrap();
+        assert_eq!(store.list_items_in_folder(&calendar.id, 10, 0).unwrap().len(), 1);
+        {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
+            sync.sync_all().await.expect("second sync_all");
+        }
+        assert!(store.list_items_in_folder(&calendar.id, 10, 0).unwrap().is_empty());
+        assert!(store.get_item(&invite).unwrap().is_some(), "mail is untouched");
+    }
+
+    #[tokio::test]
+    async fn an_account_synced_before_classes_were_stored_learns_them_once() {
+        let (_server, mut client, store) = engine().await;
+        {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_all().await.expect("first sync_all");
+        }
+        // How an older build left the folder rows: no class, and no marker.
+        for folder in store.list_folders().unwrap() {
+            let mut blank = folder.clone();
+            blank.folder_class = None;
+            store.upsert_folder(&blank).unwrap();
+        }
+        store.clear_marker(FOLDER_CLASSES_MARKER).unwrap();
+        let calendar_class = |store: &Store| {
+            store
+                .list_folders()
+                .unwrap()
+                .into_iter()
+                .find(|folder| folder.display_name == "Calendar")
+                .and_then(|folder| folder.folder_class)
+        };
+        assert_eq!(calendar_class(&store), None);
+
+        {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_all().await.expect("sync_all after the update");
+        }
+        assert_eq!(calendar_class(&store).as_deref(), Some("IPF.Appointment"));
+        assert!(store.has_marker(FOLDER_CLASSES_MARKER).unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_rescan_is_not_marked_done() {
+        let (server, mut client, store) = engine().await;
+        let inbox = client
+            .get_folder(FolderRef::distinguished("inbox"))
+            .await
+            .expect("inbox folder");
+        let inbox_id = inbox.id.as_str().to_owned();
+        {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_distinguished_folder("inbox").await.expect("first sync");
+        }
+        drop(server);
+        let failed = {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.rescan_once(&inbox_id).await
+        };
+        assert!(failed.is_err(), "the server is gone, so the re-read fails");
+        assert!(
+            !store
+                .has_marker(&SyncEngine::rescan_marker(&inbox_id))
+                .unwrap(),
+            "a failed re-read must be tried again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_account_marks_every_folder_after_one_read() {
+        let (server, mut client, store) = engine().await;
+        let inbox = client
+            .get_folder(FolderRef::distinguished("inbox"))
+            .await
+            .expect("inbox folder");
+        let inbox_id = inbox.id.as_str().to_owned();
+        let all = {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
+            sync.sync_all().await.expect("first sync_all")
+        };
+        let mail_folders: Vec<_> = store
+            .list_folders()
+            .unwrap()
+            .into_iter()
+            .filter(|folder| is_mail_folder(folder.folder_class.as_deref()))
+            .collect();
+        assert!(mail_folders.len() < store.list_folders().unwrap().len(), "the mock has non-mail folders");
+        assert_eq!(
+            all.folders.len(),
+            mail_folders.len(),
+            "every mail folder is reported once, with no second pass"
+        );
+        for folder in &mail_folders {
+            assert!(
+                store.has_marker(&SyncEngine::rescan_marker(&folder.id)).unwrap(),
+                "{} was not marked",
+                folder.display_name
+            );
+        }
+        for folder in store.list_folders().unwrap() {
+            if !is_mail_folder(folder.folder_class.as_deref()) {
+                assert!(
+                    !store.has_marker(&SyncEngine::rescan_marker(&folder.id)).unwrap(),
+                    "{} is not mail and is never read",
+                    folder.display_name
+                );
+            }
+        }
+        // A second full sync is an ordinary delta everywhere.
+        server
+            .exchange()
+            .deliver_message("inbox", "Plain delta", "2026-12-09T12:00:00Z");
+        let again = {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
+            sync.sync_all().await.expect("second sync_all")
+        };
+        let changed: u32 = again
+            .folders
+            .iter()
+            .filter_map(|folder| folder.result.as_ref().ok())
+            .map(|summary| summary.upserted_items)
+            .sum();
+        assert_eq!(changed, 1);
+    }
+
+    #[tokio::test]
+    async fn sync_all_recovers_skipped_mail_in_every_folder_not_only_the_inbox() {
+        let (server, mut client, store) = engine().await;
+        let inbox = client
+            .get_folder(FolderRef::distinguished("inbox"))
+            .await
+            .expect("inbox folder");
+        let inbox_id = inbox.id.as_str().to_owned();
+        {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
+            sync.sync_all().await.expect("first sync_all");
+        }
+        let sent = store
+            .list_folders()
+            .unwrap()
+            .into_iter()
+            .find(|folder| folder.display_name == "Sent Items")
+            .expect("sent folder")
+            .id;
+
+        // An account last synced by an older build: no markers, and invitations
+        // that the cursor moved past are missing from several folders.
+        let mut lost = Vec::new();
+        for (folder, subject) in [("inbox", "Invite in inbox"), ("sentitems", "Invite in sent")] {
+            lost.push((
+                server.exchange().deliver_meeting_request(folder, subject, "2026-12-09T10:00:00Z"),
+                subject,
+            ));
+        }
+        {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
+            sync.sync_all().await.expect("delta sync_all");
+        }
+        for (id, _) in &lost {
+            store.delete_item(id).expect("forget the invite");
+        }
+        for folder in store.list_folders().unwrap() {
+            // Drop the markers the way an older build never wrote them.
+            store.clear_marker(&SyncEngine::rescan_marker(&folder.id)).unwrap();
+        }
+        assert!(lost.iter().all(|(id, _)| store.get_item(id).unwrap().is_none()));
+
+        let recovered = {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
+            sync.sync_all().await.expect("recovering sync_all")
+        };
+        assert_eq!(recovered.failures().count(), 0);
+        for (id, subject) in &lost {
+            let item = store.get_item(id).unwrap().expect("recovered");
+            assert_eq!(&item.subject, subject);
+        }
+        assert_eq!(store.get_item(&lost[1].0).unwrap().unwrap().folder_id, sent);
+        let new_mail: usize = recovered
+            .folders
+            .iter()
+            .filter_map(|folder| folder.result.as_ref().ok())
+            .map(|summary| summary.new_unread.len())
+            .sum();
+        assert_eq!(new_mail, 0, "a re-read must not alert");
+
+        // Every folder is marked, so the next sync is a plain delta.
+        let after = {
+            let mut sync = SyncEngine::new(&mut client, &store)
+                .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
+            sync.sync_all().await.expect("steady sync_all")
+        };
+        let changed: u32 = after
+            .folders
+            .iter()
+            .filter_map(|folder| folder.result.as_ref().ok())
+            .map(|summary| summary.upserted_items)
+            .sum();
+        assert_eq!(changed, 0);
     }
 
     #[tokio::test]

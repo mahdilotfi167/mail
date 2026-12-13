@@ -284,6 +284,112 @@ pub struct AgentThread {
     pub title: String,
     pub updated_at: String,
     pub messages: Vec<AgentMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ThreadUsage>,
+}
+
+/// How much of the model's context a thread uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUsage {
+    /// Tokens in the last model request plus its answer.
+    pub used: u64,
+    /// The model's window, when known. Never guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u32>,
+    /// True when `used` is a size estimate rather than a provider count, as for
+    /// a chat reopened after a restart.
+    pub estimated: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Live events
+// ---------------------------------------------------------------------------
+
+/// One display-safe step of a running turn, forwarded while it runs.
+///
+/// The stored thread stays the source of truth: the UI replaces its live draft
+/// with it when the turn ends, so a missed event cannot leave stale text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum LiveEvent {
+    Text {
+        message_id: String,
+        delta: String,
+    },
+    Reasoning {
+        message_id: String,
+        delta: String,
+    },
+    /// Adds or updates one tool row: it starts as "running", gains its input
+    /// when the arguments are complete, then ends with a result.
+    Tool {
+        message_id: String,
+        tool: ToolLine,
+    },
+    Approval {
+        message_id: String,
+        approval_id: String,
+    },
+    Usage {
+        context_tokens: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context_window: Option<u32>,
+    },
+    Finish {
+        status: agent_api::RunStatus,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveEnvelope {
+    pub thread_id: String,
+    pub run_id: String,
+    pub seq: u64,
+    #[serde(flatten)]
+    pub event: LiveEvent,
+}
+
+/// Receives live events. The desktop shell implements it with a webview event.
+pub trait LiveSink: Send + Sync {
+    fn emit(&self, envelope: LiveEnvelope);
+}
+
+/// A swappable sink shared by every agent the runtime builds.
+#[derive(Default)]
+pub struct LiveRelay {
+    sink: RwLock<Option<Arc<dyn LiveSink>>>,
+}
+
+impl LiveRelay {
+    pub fn set(&self, sink: Arc<dyn LiveSink>) {
+        if let Ok(mut slot) = self.sink.write() {
+            *slot = Some(sink);
+        }
+    }
+
+    fn current(&self) -> Option<Arc<dyn LiveSink>> {
+        self.sink.read().ok().and_then(|slot| slot.clone())
+    }
+}
+
+/// Per-run bookkeeping that turns engine events into live events.
+#[derive(Default)]
+struct LiveState {
+    calls: HashMap<ToolCallId, ToolCall>,
+    names: HashMap<ToolCallId, String>,
+    messages: HashMap<ToolCallId, String>,
+    args: HashMap<ToolCallId, String>,
+    args_shown: HashSet<ToolCallId>,
+    last_message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,6 +546,7 @@ pub struct AgentServiceConfig {
     pub account_email: Option<String>,
     pub approval_actor_label: String,
     pub redaction_stats: Option<Arc<RedactionStats>>,
+    pub live: Option<Arc<LiveRelay>>,
 }
 
 impl AgentServiceConfig {
@@ -472,6 +579,7 @@ impl AgentServiceConfig {
             account_email: None,
             approval_actor_label: "approval-window".to_owned(),
             redaction_stats: None,
+            live: None,
         }
     }
 }
@@ -524,6 +632,9 @@ pub struct AgentService {
     context: Arc<dyn ContextPolicy>,
     approval_actor_label: String,
     redaction_stats: Option<Arc<RedactionStats>>,
+    live: Arc<LiveRelay>,
+    /// Tokens in the last model request and answer, per thread.
+    context_used: Mutex<HashMap<ThreadId, u64>>,
     active: Mutex<HashMap<ThreadId, ActiveRunState>>,
     demo_models: Mutex<HashMap<ThreadId, Arc<dyn ChatModel>>>,
 }
@@ -546,6 +657,7 @@ impl AgentService {
             account_email,
             approval_actor_label,
             redaction_stats,
+            live,
         } = config;
 
         let reviews: Arc<dyn agent_api::ReviewSource> =
@@ -579,6 +691,8 @@ impl AgentService {
             context: context.unwrap_or_else(|| Arc::new(ScopedContextPolicy::new())),
             approval_actor_label,
             redaction_stats,
+            live: live.unwrap_or_default(),
+            context_used: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
             demo_models: Mutex::new(HashMap::new()),
         }
@@ -602,7 +716,7 @@ impl AgentService {
             let updated = thread_updated_ms(&conversation, &pending, record.created_at_ms);
             entries.push((
                 updated,
-                thread_view(&record.id, &conversation, record.created_at_ms, &pending),
+                self.view(&record.id, &conversation, record.created_at_ms, &pending),
             ));
         }
         entries.sort_by_key(|left| std::cmp::Reverse(left.0));
@@ -619,7 +733,7 @@ impl AgentService {
         let conversation = self.conversation(&thread).await?;
         let pending = self.pending_for_thread(&thread).await?;
         Ok(AgentThreadResponse {
-            thread: thread_view(&thread, &conversation, record.created_at_ms, &pending),
+            thread: self.view(&thread, &conversation, record.created_at_ms, &pending),
         })
     }
 
@@ -638,6 +752,7 @@ impl AgentService {
                 title: "New chat".to_owned(),
                 updated_at: iso(now),
                 messages: Vec::new(),
+                usage: self.usage_for(&thread, &Conversation::new(thread.clone())),
             },
         })
     }
@@ -759,14 +874,18 @@ impl AgentService {
             self.clear_demo_model(&thread);
         }
         let ctx = self.run_context(&thread, run.token(), model);
-        let events = drain(self.engine.run(
-            ctx,
-            TurnInput {
-                text: text.to_owned(),
-                metadata,
-            },
-        ))
-        .await;
+        let events = self
+            .forward(
+                &thread,
+                self.engine.run(
+                    ctx,
+                    TurnInput {
+                        text: text.to_owned(),
+                        metadata,
+                    },
+                ),
+            )
+            .await;
         drop(run);
         let redactions = self
             .redaction_stats
@@ -802,7 +921,7 @@ impl AgentService {
             self.clear_demo_model(&thread);
         }
         Ok(AgentSendResponse {
-            thread: thread_view(&thread, &conversation, created_at_ms, &pending),
+            thread: self.view(&thread, &conversation, created_at_ms, &pending),
             pending_approval: pending.first().map(agent_bridge::approval_view),
             redactions,
         })
@@ -894,7 +1013,9 @@ impl AgentService {
             Err(error) => return Err(error),
         };
         let ctx = self.run_context(&thread, run.token(), self.model_for(&thread)?);
-        let events = drain(self.engine.resume(ctx, run_id, vec![decision])).await;
+        let events = self
+            .forward(&thread, self.engine.resume(ctx, run_id, vec![decision]))
+            .await;
         drop(run);
 
         let status = if planned_status == UiDecisionStatus::Approved {
@@ -954,6 +1075,80 @@ impl AgentService {
             Ok(conversation) => Ok(conversation),
             Err(StoreError::NotFound) => Ok(Conversation::new(thread.clone())),
             Err(_) => Err(AgentServiceError::Unavailable),
+        }
+    }
+
+    fn view(
+        &self,
+        thread: &ThreadId,
+        conversation: &Conversation,
+        fallback_ms: TimestampMs,
+        pending: &[PendingApproval],
+    ) -> AgentThread {
+        let mut view = thread_view(thread, conversation, fallback_ms, pending);
+        view.usage = self.usage_for(thread, conversation);
+        view
+    }
+
+    fn context_window(&self) -> Option<u32> {
+        self.current_model()
+            .ok()
+            .map(|model| model.info().context_window)
+            .filter(|window| *window > 0)
+    }
+
+    fn usage_for(&self, thread: &ThreadId, conversation: &Conversation) -> Option<ThreadUsage> {
+        let known = self
+            .context_used
+            .lock()
+            .ok()
+            .and_then(|used| used.get(thread).copied());
+        let (used, estimated) = match known {
+            Some(used) => (used, false),
+            None => (
+                estimate_tokens(conversation),
+                !conversation.messages.is_empty(),
+            ),
+        };
+        Some(ThreadUsage {
+            used,
+            window: self.context_window(),
+            estimated,
+        })
+    }
+
+    /// Drive an engine stream to its end, relaying each step as it happens.
+    async fn forward(
+        &self,
+        thread: &ThreadId,
+        mut stream: BoxStream<'static, AgentEvent>,
+    ) -> Vec<AgentEvent> {
+        let mut state = LiveState::default();
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            self.relay(thread, &event, &mut state);
+            events.push(event);
+        }
+        events
+    }
+
+    fn relay(&self, thread: &ThreadId, event: &AgentEvent, state: &mut LiveState) {
+        if let AgentEventKind::Usage { usage } = &event.kind
+            && let Ok(mut used) = self.context_used.lock()
+        {
+            used.insert(thread.clone(), usage.input_tokens + usage.output_tokens);
+        }
+        let Some(sink) = self.live.current() else {
+            return;
+        };
+        let window = self.context_window();
+        for live in live_events(&event.kind, state, window) {
+            sink.emit(LiveEnvelope {
+                thread_id: thread.to_string(),
+                run_id: event.run.to_string(),
+                seq: event.seq,
+                event: live,
+            });
         }
     }
 
@@ -1048,12 +1243,142 @@ impl AgentService {
     }
 }
 
-async fn drain(mut stream: BoxStream<'static, AgentEvent>) -> Vec<AgentEvent> {
-    let mut events = Vec::new();
-    while let Some(event) = stream.next().await {
-        events.push(event);
+/// A rough size for a stored chat. Used only until a provider reports usage.
+fn estimate_tokens(conversation: &Conversation) -> u64 {
+    let mut chars = 0usize;
+    for message in &conversation.messages {
+        for part in &message.parts {
+            chars += match part {
+                Part::Text { text } => text.chars().count(),
+                Part::ToolCall(call) => call.arguments.to_string().chars().count(),
+                Part::ToolResult { outcome, .. } => outcome.content.chars().count(),
+                _ => 0,
+            };
+        }
     }
-    events
+    (chars as u64).div_ceil(4)
+}
+
+fn live_events(
+    kind: &AgentEventKind,
+    state: &mut LiveState,
+    window: Option<u32>,
+) -> Vec<LiveEvent> {
+    let running = |id: &ToolCallId, name: &str| ToolLine {
+        id: id.to_string(),
+        name: name.to_owned(),
+        label: tool_label(name).to_owned(),
+        summary: "Running".to_owned(),
+        status: ToolLineStatus::Running,
+        input: Vec::new(),
+        output: Vec::new(),
+        error: None,
+    };
+    match kind {
+        AgentEventKind::TextDelta { message_id, delta } => {
+            state.last_message = message_id.to_string();
+            vec![LiveEvent::Text {
+                message_id: message_id.to_string(),
+                delta: delta.clone(),
+            }]
+        }
+        AgentEventKind::ReasoningDelta { message_id, delta } => {
+            state.last_message = message_id.to_string();
+            vec![LiveEvent::Reasoning {
+                message_id: message_id.to_string(),
+                delta: delta.clone(),
+            }]
+        }
+        AgentEventKind::ToolCallStarted {
+            message_id,
+            call_id,
+            name,
+        } => {
+            state.last_message = message_id.to_string();
+            state
+                .messages
+                .insert(call_id.clone(), message_id.to_string());
+            state.names.insert(call_id.clone(), name.clone());
+            vec![LiveEvent::Tool {
+                message_id: message_id.to_string(),
+                tool: running(call_id, name),
+            }]
+        }
+        AgentEventKind::ToolCallArgs { call_id, delta } => {
+            let arguments = state.args.entry(call_id.clone()).or_default();
+            if arguments.len() < 64 * 1024 {
+                arguments.push_str(delta);
+            }
+            // Only complete JSON is shown, never a half-written value.
+            let Some(name) = state.names.get(call_id).cloned() else {
+                return Vec::new();
+            };
+            let Ok(parsed) = serde_json::from_str::<Value>(arguments) else {
+                return Vec::new();
+            };
+            if !parsed.is_object() || !state.args_shown.insert(call_id.clone()) {
+                return Vec::new();
+            }
+            let call = ToolCall::new(call_id.clone(), name, parsed);
+            let message_id = message_of(state, call_id);
+            vec![LiveEvent::Tool {
+                message_id,
+                tool: tool_line(&call, None, false),
+            }]
+        }
+        AgentEventKind::ToolCall { call } => {
+            state.calls.insert(call.id.clone(), call.clone());
+            let message_id = message_of(state, &call.id);
+            vec![LiveEvent::Tool {
+                message_id,
+                tool: tool_line(call, None, false),
+            }]
+        }
+        AgentEventKind::ToolResult { outcome } => {
+            let call = state
+                .calls
+                .get(&outcome.call_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    ToolCall::new(outcome.call_id.clone(), outcome.name.clone(), Value::Null)
+                });
+            let message_id = message_of(state, &outcome.call_id);
+            vec![LiveEvent::Tool {
+                message_id,
+                tool: tool_line(&call, Some(outcome), false),
+            }]
+        }
+        AgentEventKind::ApprovalRequired { approval, .. } => {
+            let message_id = message_of(state, &approval.call.id);
+            vec![
+                LiveEvent::Tool {
+                    message_id: message_id.clone(),
+                    tool: tool_line(&approval.call, None, true),
+                },
+                LiveEvent::Approval {
+                    message_id,
+                    approval_id: approval.id.to_string(),
+                },
+            ]
+        }
+        AgentEventKind::Usage { usage } => vec![LiveEvent::Usage {
+            context_tokens: usage.input_tokens + usage.output_tokens,
+            context_window: window,
+        }],
+        AgentEventKind::Finish { status } => vec![LiveEvent::Finish { status: *status }],
+        AgentEventKind::Error { message, .. } => vec![LiveEvent::Error {
+            message: truncate(message, 300),
+        }],
+        AgentEventKind::RunStatus { .. } => Vec::new(),
+    }
+}
+
+fn message_of(state: &LiveState, call: &ToolCallId) -> String {
+    state
+        .messages
+        .get(call)
+        .cloned()
+        .unwrap_or_else(|| state.last_message.clone())
 }
 
 fn events_have_error(events: &[AgentEvent]) -> bool {
@@ -1150,6 +1475,7 @@ fn thread_view(
         title: thread_title(conversation),
         updated_at: iso(updated),
         messages,
+        usage: None,
     }
 }
 
@@ -1723,6 +2049,387 @@ mod tests {
             .messages
             .push(Message::tool_result(call_id, DRAFT_TOOL, outcome, 3_000));
         (conversation, call)
+    }
+
+    struct Recorder(Mutex<Vec<LiveEnvelope>>);
+
+    impl Recorder {
+        fn events(&self) -> Vec<LiveEvent> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|envelope| envelope.event.clone())
+                .collect()
+        }
+    }
+
+    impl LiveSink for Recorder {
+        fn emit(&self, envelope: LiveEnvelope) {
+            self.0.lock().unwrap().push(envelope);
+        }
+    }
+
+    /// A model that yields only what the test sends, when the test sends it.
+    struct GatedModel {
+        info: ModelInfo,
+        rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<ModelEvent>>>,
+    }
+
+    #[async_trait]
+    impl ChatModel for GatedModel {
+        fn info(&self) -> &ModelInfo {
+            &self.info
+        }
+
+        async fn stream(
+            &self,
+            _request: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<BoxStream<'static, Result<ModelEvent, LlmError>>, LlmError> {
+            let rx = self.rx.lock().unwrap().take().expect("one turn");
+            Ok(Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|event| (Ok(event), rx))
+            })))
+        }
+    }
+
+    fn streaming_service(model: Arc<dyn ChatModel>, sink: Arc<Recorder>) -> AgentService {
+        let store = Arc::new(MemoryStore::new());
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let audit = Arc::new(MemoryAudit::new(clock.clone()));
+        let conversations: Arc<dyn ConversationStore> = store.clone();
+        let approvals: Arc<dyn ApprovalStore> = store;
+        let audit_sink: Arc<dyn AuditSink> = audit;
+        let clock_ref: Arc<dyn Clock> = clock;
+        let reads: Arc<dyn MailReadProvider> = Arc::new(FixtureMail::sample());
+        let draft_sink: Arc<dyn DraftSink> = Arc::new(NoopSink);
+        let threads: Arc<dyn ThreadDirectory> = Arc::new(MemoryThreadDirectory::new());
+        let live = Arc::new(LiveRelay::default());
+        live.set(sink);
+        let mut config = AgentServiceConfig::new(
+            Arc::new(mail_agent_engine_native::NativeEngine::new()),
+            model,
+            conversations,
+            approvals,
+            reads,
+            draft_sink,
+            threads,
+            AccountId::parse("acct-a").expect("account"),
+            audit_sink,
+            clock_ref,
+        );
+        config.live = Some(live);
+        AgentService::new(config)
+    }
+
+    fn gated(
+        window: u32,
+    ) -> (
+        Arc<GatedModel>,
+        tokio::sync::mpsc::UnboundedSender<ModelEvent>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let model = Arc::new(GatedModel {
+            info: ModelInfo {
+                context_window: window,
+                ..fixture_info(true)
+            },
+            rx: Mutex::new(Some(rx)),
+        });
+        (model, tx)
+    }
+
+    async fn wait_for(sink: &Recorder, wanted: impl Fn(&[LiveEvent]) -> bool) {
+        for _ in 0..200 {
+            if wanted(&sink.events()) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("expected live events never arrived: {:?}", sink.events());
+    }
+
+    fn text_of(events: &[LiveEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                LiveEvent::Text { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn text_reaches_the_sink_while_the_model_is_still_running() {
+        let sink = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let (model, tx) = gated(8_192);
+        let service = streaming_service(model, sink.clone());
+        let request = AgentSendRequest {
+            thread_id: None,
+            text: "Hello".to_owned(),
+            context: None,
+        };
+        let driver = async {
+            tx.send(ModelEvent::TextDelta { text: "Hel".into() })
+                .unwrap();
+            wait_for(&sink, |events| text_of(events) == "Hel").await;
+            // The model has not finished, so the turn is still open.
+            assert!(
+                !sink
+                    .events()
+                    .iter()
+                    .any(|e| matches!(e, LiveEvent::Finish { .. })),
+                "nothing may finish before the model does"
+            );
+            tx.send(ModelEvent::TextDelta { text: "lo".into() })
+                .unwrap();
+            tx.send(ModelEvent::Done {
+                finish: FinishReason::Stop,
+            })
+            .unwrap();
+        };
+        let (response, ()) = tokio::join!(service.send(request), driver);
+        let response = response.unwrap();
+        assert_eq!(text_of(&sink.events()), "Hello");
+        assert!(sink.events().iter().any(|e| matches!(
+            e,
+            LiveEvent::Finish {
+                status: agent_api::RunStatus::Completed
+            }
+        )));
+        let assistant = response.thread.messages.last().unwrap();
+        assert!(assistant.parts.iter().any(|part| matches!(
+            part, AgentPart::Text { text } if text == "Hello"
+        )));
+    }
+
+    #[tokio::test]
+    async fn every_event_is_tagged_with_its_thread_and_counts_up() {
+        let sink = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let (model, tx) = gated(8_192);
+        let service = streaming_service(model, sink.clone());
+        tx.send(ModelEvent::TextDelta { text: "a".into() }).unwrap();
+        tx.send(ModelEvent::TextDelta { text: "b".into() }).unwrap();
+        tx.send(ModelEvent::Done {
+            finish: FinishReason::Stop,
+        })
+        .unwrap();
+        let response = service
+            .send(AgentSendRequest {
+                thread_id: None,
+                text: "Hi".to_owned(),
+                context: None,
+            })
+            .await
+            .unwrap();
+        let envelopes = sink.0.lock().unwrap().clone();
+        assert!(!envelopes.is_empty());
+        assert!(envelopes.iter().all(|e| e.thread_id == response.thread.id));
+        let seqs: Vec<u64> = envelopes.iter().map(|e| e.seq).collect();
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+    }
+
+    #[tokio::test]
+    async fn stopping_a_streaming_turn_ends_it_cleanly() {
+        let sink = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let (model, tx) = gated(8_192);
+        let service = streaming_service(model, sink.clone());
+        let thread = ThreadId::new().to_string();
+        let request = AgentSendRequest {
+            thread_id: Some(thread.clone()),
+            text: "Hello".to_owned(),
+            context: None,
+        };
+        let driver = async {
+            tx.send(ModelEvent::TextDelta { text: "Par".into() })
+                .unwrap();
+            wait_for(&sink, |events| text_of(events) == "Par").await;
+            assert!(service.stop(&thread).await.unwrap().stopped);
+        };
+        let (response, ()) = tokio::join!(service.send(request), driver);
+        assert!(response.is_ok());
+        assert!(sink.events().iter().any(|e| matches!(
+            e,
+            LiveEvent::Finish {
+                status: agent_api::RunStatus::Cancelled
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn usage_comes_from_the_provider_and_names_the_window() {
+        let sink = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let (model, tx) = gated(50_000);
+        let service = streaming_service(model, sink.clone());
+        tx.send(ModelEvent::TextDelta { text: "ok".into() })
+            .unwrap();
+        tx.send(ModelEvent::Usage {
+            input_tokens: 1_200,
+            output_tokens: 300,
+            cost_micros: 0,
+        })
+        .unwrap();
+        tx.send(ModelEvent::Done {
+            finish: FinishReason::Stop,
+        })
+        .unwrap();
+        let response = service
+            .send(AgentSendRequest {
+                thread_id: None,
+                text: "Hi".to_owned(),
+                context: None,
+            })
+            .await
+            .unwrap();
+        let usage = response.thread.usage.expect("usage");
+        assert_eq!(usage.used, 1_500);
+        assert_eq!(usage.window, Some(50_000));
+        assert!(!usage.estimated);
+        assert!(sink.events().contains(&LiveEvent::Usage {
+            context_tokens: 1_500,
+            context_window: Some(50_000),
+        }));
+        let reread = service.thread(&response.thread.id).await.unwrap().thread;
+        assert_eq!(reread.usage.unwrap().used, 1_500);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_window_is_reported_as_unknown_not_guessed() {
+        let sink = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let (model, tx) = gated(0);
+        let service = streaming_service(model, sink);
+        tx.send(ModelEvent::Done {
+            finish: FinishReason::Stop,
+        })
+        .unwrap();
+        let response = service
+            .send(AgentSendRequest {
+                thread_id: None,
+                text: "Hi".to_owned(),
+                context: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.thread.usage.unwrap().window, None);
+    }
+
+    #[tokio::test]
+    async fn a_chat_reopened_without_provider_counts_is_marked_as_an_estimate() {
+        let service = fixture_service();
+        let (conversation, _) = sample_conversation();
+        let usage = service
+            .usage_for(&ThreadId::parse("t1"), &conversation)
+            .unwrap();
+        assert!(usage.estimated);
+        assert!(usage.used > 0);
+        let empty = service
+            .usage_for(
+                &ThreadId::parse("t2"),
+                &Conversation::new(ThreadId::parse("t2")),
+            )
+            .unwrap();
+        assert_eq!((empty.used, empty.estimated), (0, false));
+    }
+
+    #[test]
+    fn a_tool_row_runs_then_gains_its_input_then_its_result() {
+        let message = agent_api::MessageId::new();
+        let id = ToolCallId::new();
+        let mut state = LiveState::default();
+        let started = live_events(
+            &AgentEventKind::ToolCallStarted {
+                message_id: message.clone(),
+                call_id: id.clone(),
+                name: "search_mail".into(),
+            },
+            &mut state,
+            None,
+        );
+        let LiveEvent::Tool { tool, message_id } = &started[0] else {
+            panic!()
+        };
+        assert_eq!(message_id, &message.to_string());
+        assert_eq!(tool.status, ToolLineStatus::Running);
+        assert!(tool.input.is_empty());
+
+        // Half a JSON object is not shown.
+        let partial = live_events(
+            &AgentEventKind::ToolCallArgs {
+                call_id: id.clone(),
+                delta: "{\"query\":\"inv".into(),
+            },
+            &mut state,
+            None,
+        );
+        assert!(partial.is_empty());
+        let complete = live_events(
+            &AgentEventKind::ToolCallArgs {
+                call_id: id.clone(),
+                delta: "oice\"}".into(),
+            },
+            &mut state,
+            None,
+        );
+        let LiveEvent::Tool { tool, .. } = &complete[0] else {
+            panic!()
+        };
+        assert_eq!(tool.input[0].label, "query");
+        assert_eq!(tool.input[0].value, "invoice");
+
+        let call = ToolCall::new(id.clone(), "search_mail", json!({"query": "invoice"}));
+        let outcome = ToolOutcome::ok(
+            &call,
+            AccountId::parse("acct-a").unwrap(),
+            "{}",
+            None,
+            false,
+        );
+        live_events(
+            &AgentEventKind::ToolCall { call: call.clone() },
+            &mut state,
+            None,
+        );
+        let done = live_events(&AgentEventKind::ToolResult { outcome }, &mut state, None);
+        let LiveEvent::Tool { tool, message_id } = &done[0] else {
+            panic!()
+        };
+        assert_eq!(tool.status, ToolLineStatus::Completed);
+        assert_eq!(tool.input[0].value, "invoice");
+        assert_eq!(
+            message_id,
+            &message.to_string(),
+            "the result stays on its message"
+        );
+    }
+
+    #[test]
+    fn live_tool_input_hides_the_same_private_fields_as_a_saved_chat() {
+        let id = ToolCallId::new();
+        let mut state = LiveState::default();
+        live_events(
+            &AgentEventKind::ToolCallStarted {
+                message_id: agent_api::MessageId::new(),
+                call_id: id.clone(),
+                name: DRAFT_TOOL.into(),
+            },
+            &mut state,
+            None,
+        );
+        let shown = live_events(
+            &AgentEventKind::ToolCallArgs {
+                call_id: id,
+                delta: json!({"subject": "Hi", "body": "private words", "token": "t"}).to_string(),
+            },
+            &mut state,
+            None,
+        );
+        let LiveEvent::Tool { tool, .. } = &shown[0] else {
+            panic!()
+        };
+        let labels: Vec<&str> = tool.input.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, ["subject"]);
+        assert!(!format!("{shown:?}").contains("private words"));
     }
 
     #[tokio::test]

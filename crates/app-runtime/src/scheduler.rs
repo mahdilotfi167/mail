@@ -924,8 +924,22 @@ async fn run_sync(
     );
     set_status(state, events, SyncStatus::Syncing, None, None);
 
+    crate::synclog::line(format_args!("coordinator: start {}", scope_label(scope)));
     match perform_sync(mailbox, scope).await {
         Ok(report) => {
+            if crate::synclog::enabled() {
+                crate::synclog::line(format_args!(
+                    "coordinator: done {} in {}ms changed_folders={} items +{} -{} new_unread={} failure={:?}",
+                    scope_label(&report.scope),
+                    report.duration_ms,
+                    report.changed_folders.len(),
+                    report.upserted_items,
+                    report.deleted_items,
+                    report.new_unread.len(),
+                    report.failure.as_ref().map(|failure| failure.kind)
+                ));
+                log_inbox_state(mailbox);
+            }
             publish(
                 events,
                 SyncEvent::Finished {
@@ -956,6 +970,11 @@ async fn run_sync(
             }
         }
         Err(failure) => {
+            crate::synclog::line(format_args!(
+                "coordinator: {} failed kind={:?}",
+                scope_label(scope),
+                failure.kind
+            ));
             publish(
                 events,
                 SyncEvent::Failed {
@@ -971,6 +990,136 @@ async fn run_sync(
                 Some(failure.message.clone()),
             );
             Err(failure)
+        }
+    }
+}
+
+fn scope_label(scope: &SyncRequest) -> String {
+    match scope {
+        SyncRequest::Inbox => "inbox".to_owned(),
+        SyncRequest::All => "all".to_owned(),
+        SyncRequest::Folder(id) => format!("folder {}", crate::synclog::tag(id)),
+    }
+}
+
+/// What the local store holds for the Inbox after a sync: a count and the
+/// newest date, so a stale list can be told apart from a stale store.
+fn log_inbox_state(mailbox: &crate::Mailbox) {
+    let query = mail_agent_store::SearchQuery {
+        folder_id: Some(mailbox.inbox_id.clone()),
+        limit: 1,
+        ..mail_agent_store::SearchQuery::default()
+    };
+    match mailbox.store.search(&query) {
+        Ok(found) => {
+            let newest = found.hits.first().and_then(|hit| hit.item.received_at);
+            crate::synclog::line(format_args!(
+                "store: inbox total={} newest_received_at={:?}",
+                found.total, newest
+            ));
+        }
+        Err(_) => crate::synclog::line(format_args!("store: inbox query failed")),
+    }
+    log_recent_inbox(mailbox);
+    log_where_recent_mail_lives(mailbox);
+}
+
+/// Recent rows per folder, and the Inbox rows that sort last (the ones with no
+/// usable date). Counts, times and short folder tags only.
+fn log_where_recent_mail_lives(mailbox: &crate::Mailbox) {
+    let since = now_millis() - 36 * 60 * 60 * 1000;
+    if let Ok(folders) = mailbox.store.list_folders() {
+        for folder in folders {
+            let query = mail_agent_store::SearchQuery {
+                folder_id: Some(folder.id.clone()),
+                received_after: Some(since),
+                limit: 1,
+                ..mail_agent_store::SearchQuery::default()
+            };
+            if let Ok(found) = mailbox.store.search(&query)
+                && found.total > 0
+            {
+                crate::synclog::line(format_args!(
+                    "recent by folder {} inbox={}: {}",
+                    crate::synclog::tag(&folder.id),
+                    folder.id == mailbox.inbox_id,
+                    found.total
+                ));
+            }
+        }
+    }
+    let all = mail_agent_store::SearchQuery {
+        folder_id: Some(mailbox.inbox_id.clone()),
+        limit: 1,
+        ..mail_agent_store::SearchQuery::default()
+    };
+    let Ok(total) = mailbox.store.search(&all).map(|found| found.total) else {
+        return;
+    };
+    let tail = mail_agent_store::SearchQuery {
+        folder_id: Some(mailbox.inbox_id.clone()),
+        offset: u32::try_from(total.saturating_sub(5)).unwrap_or(0),
+        limit: 5,
+        ..mail_agent_store::SearchQuery::default()
+    };
+    if let Ok(found) = mailbox.store.search(&tail) {
+        for hit in &found.hits {
+            crate::synclog::line(format_args!(
+                "oldest-sorted inbox row: received={:?} sent={:?}",
+                hit.item.received_at.map(|ms| ms / 1000),
+                hit.item.sent_at.map(|ms| ms / 1000)
+            ));
+        }
+    }
+}
+
+/// The Inbox rows from the last 36 hours, ungrouped and grouped, so a message
+/// that is stored but hidden by grouping can be told from one never stored.
+/// Times and short id tags only; no subjects, addresses or text.
+fn log_recent_inbox(mailbox: &crate::Mailbox) {
+    let since = now_millis() - 36 * 60 * 60 * 1000;
+    for grouped in [false, true] {
+        let query = mail_agent_store::SearchQuery {
+            folder_id: Some(mailbox.inbox_id.clone()),
+            received_after: Some(since),
+            group_by_conversation: grouped,
+            limit: 40,
+            ..mail_agent_store::SearchQuery::default()
+        };
+        let Ok(found) = mailbox.store.search(&query) else {
+            crate::synclog::line(format_args!("recent: query failed grouped={grouped}"));
+            continue;
+        };
+        crate::synclog::line(format_args!(
+            "recent grouped={grouped}: total={} shown={}",
+            found.total,
+            found.hits.len()
+        ));
+        for hit in &found.hits {
+            let item = &hit.item;
+            let in_conversation = item
+                .conversation_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+                .and_then(|id| mailbox.store.list_conversation_items(id).ok())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|other| other.folder_id == item.folder_id)
+                        .count()
+                });
+            crate::synclog::line(format_args!(
+                "  t={:?} sent={:?} conv={} in_conv={:?} read={} imp={:?} draft={}",
+                item.received_at.map(|ms| ms / 1000),
+                item.sent_at.map(|ms| ms / 1000),
+                item.conversation_id
+                    .as_deref()
+                    .map_or_else(|| "none".to_owned(), crate::synclog::tag),
+                in_conversation,
+                item.is_read,
+                item.importance,
+                item.is_draft
+            ));
         }
     }
 }
@@ -1005,7 +1154,10 @@ async fn perform_sync(
             .map(|summary| report_from_all(summary, started)),
     };
     drop(client);
-    result.map_err(|error| failure_from_sync(&error))
+    result.map_err(|error| {
+        crate::synclog::line(format_args!("perform: {}", crate::sync::describe(&error)));
+        failure_from_sync(&error)
+    })
 }
 
 fn report_from_summary(

@@ -1,3 +1,5 @@
+#[cfg(feature = "app-runtime")]
+mod agent_bridge;
 mod commands;
 #[cfg(target_os = "macos")]
 mod menu;
@@ -60,6 +62,10 @@ pub fn run() {
             app.manage(runtime);
             #[cfg(feature = "app-runtime")]
             {
+                app.state::<runtime::RuntimeState>()
+                    .set_live_sink(std::sync::Arc::new(agent_bridge::WebviewSink::new(
+                        app.handle().clone(),
+                    )));
                 let bridge = app.state::<runtime::RuntimeState>().inner().clone();
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

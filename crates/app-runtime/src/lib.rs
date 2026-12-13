@@ -39,6 +39,7 @@ mod providers;
 pub mod scheduler;
 mod settings;
 mod stream;
+mod synclog;
 #[allow(dead_code)]
 mod sync;
 #[allow(dead_code)]
@@ -105,6 +106,12 @@ enum Request {
     },
     ProviderAuthCancel {
         kind: providers::ProviderKind,
+    },
+    RespondToMeeting {
+        account_id: String,
+        message_id: String,
+        /// `accepted`, `tentative` or `declined`.
+        response: presentation::MeetingResponse,
     },
     SaveDraft {
         draft: composer::ComposerDraft,
@@ -234,7 +241,9 @@ pub struct Runtime {
     mailbox: Arc<Mutex<Option<Arc<Mailbox>>>>,
     /// One coordinator per connected account. Replaced atomically on connect.
     sync: Mutex<Option<SyncRuntime>>,
-    agent: Mutex<Option<AgentRuntime>>,
+    /// The runtime is shared so a long turn never holds this lock.
+    agent: Mutex<Option<Arc<AgentRuntime>>>,
+    live: Arc<agent_service::LiveRelay>,
     /// Serializes account replacement so a connect cannot race another connect.
     connect: Mutex<()>,
     /// Set once the saved session has been attempted. Bootstrap waits for it so
@@ -309,7 +318,23 @@ fn load_trusted_senders(data_dir: &std::path::Path) -> Vec<String> {
 
 struct AgentRuntime {
     service: AgentService,
-    kind: AgentKind,
+    kind: std::sync::Mutex<AgentKind>,
+}
+
+impl AgentRuntime {
+    fn kind(&self) -> AgentKind {
+        match self.kind.lock() {
+            Ok(kind) => *kind,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
+    fn set_kind(&self, kind: AgentKind) {
+        match self.kind.lock() {
+            Ok(mut slot) => *slot = kind,
+            Err(poisoned) => *poisoned.into_inner() = kind,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -475,7 +500,8 @@ fn build_mock_agent(
     agent_store: Arc<SqliteConversationStore>,
     hide_secrets: Arc<AtomicBool>,
     redaction_stats: Arc<RedactionStats>,
-) -> Result<AgentRuntime, String> {
+    live: Arc<agent_service::LiveRelay>,
+) -> Result<Arc<AgentRuntime>, String> {
     build_agent(
         account_id,
         account_email,
@@ -487,6 +513,7 @@ fn build_mock_agent(
         AgentKind::MockExchangeSafeFixture,
         hide_secrets,
         redaction_stats,
+        live,
     )
 }
 
@@ -502,7 +529,8 @@ fn build_agent(
     kind: AgentKind,
     hide_secrets: Arc<AtomicBool>,
     redaction_stats: Arc<RedactionStats>,
-) -> Result<AgentRuntime, String> {
+    live: Arc<agent_service::LiveRelay>,
+) -> Result<Arc<AgentRuntime>, String> {
     let account = AccountId::parse(account_id)
         .ok_or_else(|| "Invalid assistant account identifier".to_owned())?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -543,11 +571,12 @@ fn build_agent(
     config.account_email = Some(account_email.to_owned());
     config.approval_actor_label = "desktop-approval-window".to_owned();
     config.redaction_stats = Some(redaction_stats);
+    config.live = Some(live);
 
-    Ok(AgentRuntime {
+    Ok(Arc::new(AgentRuntime {
         service: AgentService::new(config),
-        kind,
-    })
+        kind: std::sync::Mutex::new(kind),
+    }))
 }
 
 fn agent_unavailable() -> String {
@@ -627,6 +656,7 @@ impl Runtime {
             mailbox: Arc::new(Mutex::new(None)),
             sync: Mutex::new(None),
             agent: Mutex::new(None),
+            live: Arc::new(agent_service::LiveRelay::default()),
             connect: Mutex::new(()),
             restored: tokio::sync::watch::channel(!has_saved_session).0,
             secrets,
@@ -643,6 +673,20 @@ impl Runtime {
             attachments: attachments::AttachmentCache::new(),
             trusted_senders: Mutex::new(trusted_senders),
         })
+    }
+
+    /// The current assistant, cloned out so a long turn does not hold the lock.
+    async fn agent_runtime(&self) -> Result<Arc<AgentRuntime>, String> {
+        self.agent
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(agent_unavailable)
+    }
+
+    /// Where live assistant steps go while a turn runs. The shell sets it once.
+    pub fn set_live_sink(&self, sink: Arc<dyn agent_service::LiveSink>) {
+        self.live.set(sink);
     }
 
     pub fn data_dir(&self) -> &std::path::Path {
@@ -810,7 +854,7 @@ impl Runtime {
         sync: Option<SyncCoordinator>,
         store: Arc<Store>,
         agent_store: Arc<SqliteConversationStore>,
-    ) -> Result<Option<AgentRuntime>, String> {
+    ) -> Result<Option<Arc<AgentRuntime>>, String> {
         // A developer override always wins, including over a saved provider.
         let override_model = std::env::var("MAIL_AGENT_LOCAL_MODEL").ok();
         let model = if override_model.is_some() {
@@ -837,6 +881,7 @@ impl Runtime {
             model.1,
             self.hide_secrets.clone(),
             self.redaction_stats.clone(),
+            self.live.clone(),
         )
         .map(Some)
     }
@@ -847,7 +892,7 @@ impl Runtime {
         sync: Option<SyncCoordinator>,
         store: Arc<Store>,
         agent_store: Arc<SqliteConversationStore>,
-    ) -> Result<AgentRuntime, String> {
+    ) -> Result<Arc<AgentRuntime>, String> {
         if let Some(agent) = self
             .local_agent_for(
                 account_id,
@@ -869,6 +914,7 @@ impl Runtime {
             agent_store,
             self.hide_secrets.clone(),
             self.redaction_stats.clone(),
+            self.live.clone(),
         )
     }
 
@@ -882,12 +928,12 @@ impl Runtime {
         let sync = self.sync_coordinator().await;
         let mut agent = self.agent.lock().await;
         if let Some(model) = model {
-            if let Some(runtime) = agent.as_mut() {
+            if let Some(runtime) = agent.as_ref() {
                 runtime
                     .service
                     .set_model(model)
                     .map_err(|error| error.to_string())?;
-                runtime.kind = AgentKind::Provider;
+                runtime.set_kind(AgentKind::Provider);
             } else {
                 *agent = Some(build_agent(
                     &mailbox.id,
@@ -900,6 +946,7 @@ impl Runtime {
                     AgentKind::Provider,
                     self.hide_secrets.clone(),
                     self.redaction_stats.clone(),
+                    self.live.clone(),
                 )?);
             }
         } else if mailbox.id.starts_with("mock-") {
@@ -912,6 +959,7 @@ impl Runtime {
                 mailbox.agent_store.clone(),
                 self.hide_secrets.clone(),
                 self.redaction_stats.clone(),
+                self.live.clone(),
             )?);
         } else {
             *agent = None;
@@ -1260,10 +1308,13 @@ impl Runtime {
                 conversation_id,
             } => {
                 let state = self.mailbox_for(&account_id).await?;
-                let items = state
-                    .store
-                    .list_conversation_items(&conversation_id)
-                    .map_err(|_| "Could not read the conversation")?;
+                let items = mail_items_only(
+                    &state.store,
+                    state
+                        .store
+                        .list_conversation_items(&conversation_id)
+                        .map_err(|_| "Could not read the conversation")?,
+                );
                 if items.is_empty() {
                     return Err("Conversation not found".to_owned());
                 }
@@ -1287,10 +1338,13 @@ impl Runtime {
                 }
                 // Read the rows again so the summary sees the recipients,
                 // attachment flags and unique previews the fetch just wrote.
-                let updated = state
-                    .store
-                    .list_conversation_items(&conversation_id)
-                    .map_err(|_| "Could not read the conversation")?;
+                let updated = mail_items_only(
+                    &state.store,
+                    state
+                        .store
+                        .list_conversation_items(&conversation_id)
+                        .map_err(|_| "Could not read the conversation")?,
+                );
                 let summary = presentation::conversation_summary_from_store_items(
                     &updated,
                     state.account_id(),
@@ -1352,6 +1406,99 @@ impl Runtime {
             } => {
                 self.mutate(account_id, ids, Mutation::Move(folder_id))
                     .await
+            }
+            Request::RespondToMeeting {
+                account_id,
+                message_id,
+                response,
+            } => {
+                let answer = match response {
+                    presentation::MeetingResponse::Accepted => mail_agent_ews::MeetingResponse::Accept,
+                    presentation::MeetingResponse::Tentative => {
+                        mail_agent_ews::MeetingResponse::Tentative
+                    }
+                    presentation::MeetingResponse::Declined => mail_agent_ews::MeetingResponse::Decline,
+                    presentation::MeetingResponse::NeedsAction => {
+                        return Err("Choose Accept, Tentative or Decline".into());
+                    }
+                };
+                let state = self.mailbox_for(&account_id).await?;
+                let item = state
+                    .store
+                    .get_item(&message_id)
+                    .map_err(|_| "Could not read the local message")?
+                    .ok_or("Message not found")?;
+                // Only a current invitation can be answered. Looking at what
+                // was stored keeps a reply or a cancellation from being sent
+                // as an answer to something it is not.
+                let body = state
+                    .ensure_body(&message_id)
+                    .await
+                    .map_err(|_| "Could not load the message body")?;
+                let from = item
+                    .sender
+                    .as_ref()
+                    .map(presentation::contact_from_store)
+                    .unwrap_or_else(presentation::unknown_contact);
+                let meeting = presentation::meeting_from_store(&item, body.as_ref(), &from)
+                    .ok_or("This message is not a meeting invitation")?;
+                if meeting.kind != Some(presentation::MeetingKind::Request) {
+                    return Err("Only a meeting invitation can be answered".into());
+                }
+                if meeting.out_of_date == Some(true) {
+                    return Err("This invitation was replaced by a newer one".into());
+                }
+                let change_key = state
+                    .store
+                    .get_item_change_key(&message_id)
+                    .map_err(|_| "Could not read the message revision")?;
+                let id = match change_key {
+                    Some(key) => mail_agent_ews::ItemId::with_change_key(message_id.clone(), key),
+                    None => mail_agent_ews::ItemId::new(message_id.clone()),
+                };
+                {
+                    let mut client = state.client.lock().await;
+                    writes::UserMailbox::new(&mut client)
+                        .respond_to_meeting(&id, answer)
+                        .await
+                        .map_err(|error| {
+                            // A write is never retried: it may have reached the
+                            // organizer. Say so, and keep server text out.
+                            synclog::line(format_args!(
+                                "meeting response failed: {}",
+                                synclog::mail_error(&error)
+                            ));
+                            "The response could not be sent. Check your mailbox before trying again"
+                                .to_owned()
+                        })?;
+                }
+                // The answer is on its way to the organizer. Pull the changes
+                // so the invitation and the calendar reflect it, then reload
+                // the message so the card shows what was sent.
+                let _ = self.request_sync(SyncRequest::All).await;
+                let item = state
+                    .store
+                    .get_item(&message_id)
+                    .map_err(|_| "Could not read the local message")?
+                    .unwrap_or(item);
+                let body = state.ensure_body(&message_id).await.ok().flatten().or(body);
+                let attachments = state.store.list_attachments(&message_id).unwrap_or_default();
+                let mut message = presentation::message_from_store(
+                    &item,
+                    body.as_ref(),
+                    &attachments,
+                    state.account_id(),
+                    Some(state.email.as_str()),
+                );
+                // Exchange moves the invitation out of the Inbox once it is
+                // answered, so it may be gone locally; the card still has to
+                // show what the user chose.
+                if let Some(card) = message.meeting.as_mut()
+                    && card.kind == Some(presentation::MeetingKind::Request)
+                {
+                    card.my_response = response;
+                }
+                Ok(json!({"message": message}))
             }
             Request::GetMessage {
                 account_id,
@@ -1440,6 +1587,7 @@ impl Runtime {
             } => {
                 let state = self.mailbox_for(&account_id).await?;
                 let offset = offset.unwrap_or(0);
+                let requested_folder = folder_id.clone();
                 let _ = (sort, focused);
                 let (items, total) = list_items(
                     &state,
@@ -1453,11 +1601,20 @@ impl Runtime {
                     },
                 )?;
                 let has_more = u64::from(offset) + (items.len() as u64) < total;
+                if synclog::enabled() {
+                    synclog::line(format_args!(
+                        "list: folder {} inbox={} offset={} returned={} total={}",
+                        synclog::tag(&requested_folder),
+                        requested_folder == state.inbox_id,
+                        offset,
+                        items.len(),
+                        total
+                    ));
+                }
                 Ok(json!({"hasMore": has_more, "items": items, "total": total}))
             }
             Request::AgentThreads {} => {
-                let agent = self.agent.lock().await;
-                let runtime = agent.as_ref().ok_or_else(agent_unavailable)?;
+                let runtime = self.agent_runtime().await?;
                 let response = runtime
                     .service
                     .threads()
@@ -1466,8 +1623,7 @@ impl Runtime {
                 json_response(response)
             }
             Request::AgentThread { thread_id } => {
-                let agent = self.agent.lock().await;
-                let runtime = agent.as_ref().ok_or_else(agent_unavailable)?;
+                let runtime = self.agent_runtime().await?;
                 let response = runtime
                     .service
                     .thread(&thread_id)
@@ -1476,8 +1632,7 @@ impl Runtime {
                 json_response(response)
             }
             Request::AgentNewThread {} => {
-                let agent = self.agent.lock().await;
-                let runtime = agent.as_ref().ok_or_else(agent_unavailable)?;
+                let runtime = self.agent_runtime().await?;
                 let response = runtime
                     .service
                     .new_thread()
@@ -1490,8 +1645,7 @@ impl Runtime {
                 text,
                 context,
             } => {
-                let agent = self.agent.lock().await;
-                let runtime = agent.as_ref().ok_or_else(agent_unavailable)?;
+                let runtime = self.agent_runtime().await?;
                 let response = runtime
                     .service
                     .send(AgentSendRequest {
@@ -1504,8 +1658,7 @@ impl Runtime {
                 json_response(response)
             }
             Request::AgentStop { thread_id } => {
-                let agent = self.agent.lock().await;
-                let runtime = agent.as_ref().ok_or_else(agent_unavailable)?;
+                let runtime = self.agent_runtime().await?;
                 let response = runtime
                     .service
                     .stop(&thread_id)
@@ -1517,8 +1670,7 @@ impl Runtime {
                 self.start_fixture_draft_demo(thread_id).await
             }
             Request::ActivityList { source, decision } => {
-                let agent = self.agent.lock().await;
-                let runtime = agent.as_ref().ok_or_else(agent_unavailable)?;
+                let runtime = self.agent_runtime().await?;
                 let response = runtime
                     .service
                     .activity(ActivityQuery { source, decision })
@@ -1534,7 +1686,7 @@ impl Runtime {
                 {
                     let agent = self.agent.lock().await;
                     if let Some(runtime) = agent.as_ref() {
-                        agent_mode = Some(runtime.kind.label());
+                        agent_mode = Some(runtime.kind().label());
                         let threads = runtime
                             .service
                             .threads()
@@ -1583,6 +1735,12 @@ impl Runtime {
                                 &folder,
                                 presentation::CategoryColor::Blue,
                             ));
+                            continue;
+                        }
+                        // Contacts, tasks, notes and the hidden recipient cache
+                        // are not mail. They have no messages to list, so they
+                        // do not belong in the folder tree.
+                        if !sync::is_mail_folder(folder.folder_class.as_deref()) {
                             continue;
                         }
                         let label = folder.display_name.to_ascii_lowercase().replace(' ', "");
@@ -1729,8 +1887,7 @@ impl Runtime {
     /// This is a dedicated trusted-window method, deliberately **not** a
     /// `mail_command` request. The main window never dispatches approvals.
     pub async fn approval_list(&self) -> Result<Value, String> {
-        let agent = self.agent.lock().await;
-        let runtime = agent.as_ref().ok_or_else(agent_unavailable)?;
+        let runtime = self.agent_runtime().await?;
         let response = runtime
             .service
             .approval_list()
@@ -1758,8 +1915,7 @@ impl Runtime {
             approval_id,
             decision,
         };
-        let agent = self.agent.lock().await;
-        let runtime = agent.as_ref().ok_or_else(agent_unavailable)?;
+        let runtime = self.agent_runtime().await?;
         let response = runtime
             .service
             .approval_decide(request)
@@ -1777,9 +1933,8 @@ impl Runtime {
         &self,
         thread_id: Option<String>,
     ) -> Result<Value, String> {
-        let agent = self.agent.lock().await;
-        let runtime = agent.as_ref().ok_or_else(agent_unavailable)?;
-        if runtime.kind != AgentKind::MockExchangeSafeFixture {
+        let runtime = self.agent_runtime().await?;
+        if runtime.kind() != AgentKind::MockExchangeSafeFixture {
             return Err(agent_unavailable());
         }
         let response = runtime
@@ -1838,13 +1993,16 @@ impl Runtime {
                 .map_err(|_| "Could not read the message revision")?
             {
                 Some(_) => vec![id],
-                None => state
-                    .store
-                    .list_conversation_items(&id)
-                    .map_err(|_| "Could not read the conversation")?
-                    .into_iter()
-                    .map(|item| item.id)
-                    .collect(),
+                None => mail_items_only(
+                    &state.store,
+                    state
+                        .store
+                        .list_conversation_items(&id)
+                        .map_err(|_| "Could not read the conversation")?,
+                )
+                .into_iter()
+                .map(|item| item.id)
+                .collect(),
             };
             for item_id in item_ids {
                 if seen.insert(item_id.clone()) {
@@ -2041,7 +2199,17 @@ async fn refresh(state: &Mailbox) -> Result<(), String> {
         .with_new_mail_filter(state.inbox_id.as_str(), state.email.as_str())
         .sync_all()
         .await
-        .map_err(|_| "Could not synchronize the mailbox")?;
+        .map_err(|error| {
+            synclog::line(format_args!("connect: first sync failed: {}", sync::describe(&error)));
+            "Could not synchronize the mailbox"
+        })?;
+    for (folder, error) in report.failures() {
+        synclog::line(format_args!(
+            "connect: folder {} failed: {}",
+            synclog::tag(folder),
+            sync::describe(error)
+        ));
+    }
     if report.failures().next().is_some() {
         return Err("One or more folders could not synchronize".into());
     }
@@ -2053,6 +2221,25 @@ fn list_items(
     query: SearchQuery,
 ) -> Result<(Vec<presentation::ConversationSummary>, u64), String> {
     list_items_from_store(&state.store, &state.id, query)
+}
+
+/// Keep the items that sit in a mail folder. A meeting's calendar entry shares
+/// its conversation id with the invitation, but it is not a message and has no
+/// sender. Items in a folder the store does not know are kept, not guessed away.
+pub(crate) fn mail_items_only(store: &Store, items: Vec<mail_agent_store::ItemRecord>) -> Vec<mail_agent_store::ItemRecord> {
+    let mut mail_folder: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    items
+        .into_iter()
+        .filter(|item| {
+            *mail_folder.entry(item.folder_id.clone()).or_insert_with(|| {
+                store
+                    .get_folder(&item.folder_id)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|folder| sync::is_mail_folder(folder.folder_class.as_deref()))
+            })
+        })
+        .collect()
 }
 
 fn list_items_from_store(
@@ -2419,6 +2606,373 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error, "Flagging messages is not supported yet");
+    }
+
+    #[tokio::test]
+    async fn meeting_invitations_reach_the_inbox_through_sync() {
+        use mock_exchange::{AuthMode, MockConfig, MockServer};
+
+        let server = MockServer::start(MockConfig {
+            auth: AuthMode::None,
+            ..MockConfig::default()
+        })
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open_with_secrets(
+            dir.path().into(),
+            Arc::new(mail_agent_secrets::MemoryStore::default()),
+        )
+        .unwrap();
+        let connected = runtime
+            .dispatch(json!({"op":"connect_mock", "endpoint": server.endpoint().as_str()}))
+            .await
+            .unwrap();
+        let inbox_id = connected["inboxId"].as_str().unwrap().to_owned();
+        let bootstrap = runtime.dispatch(json!({"op":"bootstrap"})).await.unwrap();
+        let account_id = bootstrap["accounts"][0]["id"].as_str().unwrap().to_owned();
+        let before_total = list_inbox(&runtime, &account_id, &inbox_id).await["total"]
+            .as_u64()
+            .unwrap();
+
+        server
+            .exchange()
+            .deliver_message("inbox", "Ordinary mail", "2026-12-09T09:00:00Z");
+        server.exchange().deliver_meeting_request(
+            "inbox",
+            "Invitation: sprint review",
+            "2026-12-09T10:00:00Z",
+        );
+        server
+            .exchange()
+            .deliver_message("inbox", "Mail after the invite", "2026-12-09T11:00:00Z");
+
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
+
+        let after = list_inbox(&runtime, &account_id, &inbox_id).await;
+        assert_eq!(after["total"], before_total + 3, "no delivered item may be missing");
+        let subjects: Vec<&str> = after["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["subject"].as_str())
+            .collect();
+        assert_eq!(
+            &subjects[..3],
+            ["Mail after the invite", "Invitation: sprint review", "Ordinary mail"],
+            "the invitation sits between the mail around it, by date"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_meeting_invitation_shows_its_sender_and_opens() {
+        use mock_exchange::{AuthMode, MockConfig, MockServer};
+
+        let server = MockServer::start(MockConfig {
+            auth: AuthMode::None,
+            ..MockConfig::default()
+        })
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open_with_secrets(
+            dir.path().into(),
+            Arc::new(mail_agent_secrets::MemoryStore::default()),
+        )
+        .unwrap();
+        let connected = runtime
+            .dispatch(json!({"op":"connect_mock", "endpoint": server.endpoint().as_str()}))
+            .await
+            .unwrap();
+        let inbox_id = connected["inboxId"].as_str().unwrap().to_owned();
+        let bootstrap = runtime.dispatch(json!({"op":"bootstrap"})).await.unwrap();
+        let account_id = bootstrap["accounts"][0]["id"].as_str().unwrap().to_owned();
+
+        server.exchange().deliver_meeting_request(
+            "inbox",
+            "Invitation: sprint review",
+            "2026-12-09T10:00:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
+
+        let list = list_inbox(&runtime, &account_id, &inbox_id).await;
+        let row = &list["items"][0];
+        assert_eq!(row["subject"], "Invitation: sprint review");
+        assert_eq!(
+            row["participants"][0]["email"], "organizer@example.test",
+            "the list must name the organizer, not show an unknown sender"
+        );
+
+        let conversation = row["id"].as_str().unwrap();
+        let opened = runtime
+            .dispatch(json!({"op":"get_conversation","accountId":account_id,"conversationId":conversation}))
+            .await
+            .expect("the invitation must open");
+        assert_eq!(opened["messages"][0]["from"]["email"], "organizer@example.test");
+    }
+
+    #[tokio::test]
+    async fn a_meetings_calendar_entry_is_not_a_message_in_its_thread() {
+        use mock_exchange::{AuthMode, MockConfig, MockServer};
+
+        let server = MockServer::start(MockConfig {
+            auth: AuthMode::None,
+            ..MockConfig::default()
+        })
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open_with_secrets(
+            dir.path().into(),
+            Arc::new(mail_agent_secrets::MemoryStore::default()),
+        )
+        .unwrap();
+        let connected = runtime
+            .dispatch(json!({"op":"connect_mock", "endpoint": server.endpoint().as_str()}))
+            .await
+            .unwrap();
+        let inbox_id = connected["inboxId"].as_str().unwrap().to_owned();
+        let bootstrap = runtime.dispatch(json!({"op":"bootstrap"})).await.unwrap();
+        let account_id = bootstrap["accounts"][0]["id"].as_str().unwrap().to_owned();
+
+        let invite = server.exchange().deliver_meeting_request(
+            "inbox",
+            "Invitation: sprint review",
+            "2026-12-09T10:00:00Z",
+        );
+        server
+            .exchange()
+            .deliver_calendar_entry_for(&invite, "Invitation: sprint review");
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
+
+        let list = list_inbox(&runtime, &account_id, &inbox_id).await;
+        let row = &list["items"][0];
+        assert_eq!(row["subject"], "Invitation: sprint review");
+        assert_eq!(row["messageCount"], 1, "the list counts mail only");
+
+        // A mailbox synced by an older build still holds the calendar entry
+        // that was stored next to the invitation. The reader must hide it.
+        let conversation = row["id"].as_str().unwrap();
+        {
+            let state = runtime.mailbox_for(&account_id).await.unwrap();
+            let calendar = state
+                .store
+                .list_folders()
+                .unwrap()
+                .into_iter()
+                .find(|folder| folder.display_name == "Calendar")
+                .expect("calendar folder");
+            let mut stray = state.store.get_item(&invite).unwrap().unwrap();
+            stray.id = "stray-calendar-entry".to_owned();
+            stray.folder_id = calendar.id;
+            stray.sender = None;
+            state.store.upsert_item(&stray).unwrap();
+            assert_eq!(
+                state.store.list_conversation_items(conversation).unwrap().len(),
+                2,
+                "the store really holds both rows"
+            );
+        }
+        let opened = runtime
+            .dispatch(json!({"op":"get_conversation","accountId":account_id,"conversationId":conversation}))
+            .await
+            .unwrap();
+        let messages = opened["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "the calendar entry is not a message");
+        assert_eq!(messages[0]["from"]["email"], "organizer@example.test");
+        assert_eq!(opened["summary"]["messageCount"], 1);
+
+        // The calendar folder still appears as a calendar, not as a mail folder.
+        let after = runtime.dispatch(json!({"op":"bootstrap"})).await.unwrap();
+        assert!(after["calendars"].as_array().unwrap().iter().any(|c| c["name"] == "Calendar"));
+        assert!(!after["folders"].as_array().unwrap().iter().any(|f| f["name"] == "Calendar"));
+        for name in ["Contacts", "Tasks"] {
+            assert!(
+                !after["folders"].as_array().unwrap().iter().any(|f| f["name"] == name),
+                "{name} is not a mail folder"
+            );
+        }
+        assert!(after["folders"].as_array().unwrap().iter().any(|f| f["name"] == "Inbox"));
+    }
+
+    async fn connected_meeting_mailbox() -> (
+        mock_exchange::MockServer,
+        tempfile::TempDir,
+        Runtime,
+        String,
+        String,
+    ) {
+        use mock_exchange::{AuthMode, MockConfig, MockServer};
+        let server = MockServer::start(MockConfig {
+            auth: AuthMode::None,
+            ..MockConfig::default()
+        })
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open_with_secrets(
+            dir.path().into(),
+            Arc::new(mail_agent_secrets::MemoryStore::default()),
+        )
+        .unwrap();
+        let connected = runtime
+            .dispatch(json!({"op":"connect_mock", "endpoint": server.endpoint().as_str()}))
+            .await
+            .unwrap();
+        let inbox_id = connected["inboxId"].as_str().unwrap().to_owned();
+        let bootstrap = runtime.dispatch(json!({"op":"bootstrap"})).await.unwrap();
+        let account_id = bootstrap["accounts"][0]["id"].as_str().unwrap().to_owned();
+        (server, dir, runtime, account_id, inbox_id)
+    }
+
+    async fn open_message(runtime: &Runtime, account_id: &str, id: &str) -> Value {
+        runtime
+            .dispatch(json!({"op":"get_message","accountId":account_id,"messageId":id}))
+            .await
+            .unwrap()["message"]
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn an_invitation_opens_as_a_meeting_card_with_its_details() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let id = server.exchange().deliver_meeting_request("inbox", "Sprint review", "2026-12-09T10:00:00Z");
+        server.exchange().tune_meeting(
+            &id,
+            true,
+            2,
+            false,
+            Some("<p>Join: https://teams.microsoft.com/l/meetup-join/abc123.</p>"),
+        );
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+
+        let message = open_message(&runtime, &account_id, &id).await;
+        let meeting = &message["meeting"];
+        assert!(meeting.is_object(), "an invitation must carry a meeting: {message}");
+        assert_eq!(meeting["kind"], "request");
+        assert_eq!(meeting["title"], "Sprint review");
+        assert_eq!(meeting["start"], "2026-12-17T09:00:00Z");
+        assert_eq!(meeting["end"], "2026-12-17T10:30:00Z");
+        assert_eq!(meeting["timeZone"], "(UTC+03:30) Tehran");
+        assert_eq!(meeting["location"], "Room 4");
+        assert_eq!(meeting["organizer"]["email"], "organizer@example.test");
+        assert_eq!(meeting["myResponse"], "needs-action");
+        assert_eq!(meeting["conflictCount"], 2);
+        assert_eq!(meeting["onlineUrl"], "https://teams.microsoft.com/l/meetup-join/abc123");
+        let invitees = meeting["invitees"].as_array().unwrap();
+        assert_eq!(invitees.len(), 3, "two required and one optional");
+        assert_eq!(invitees[2]["optional"], true);
+        assert_eq!(meeting["attendees"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_reply_and_a_cancellation_say_what_they_are() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let accepted = server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Resp.Pos", "Accepted: Sprint review", "2026-12-09T11:00:00Z");
+        let tentative = server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Resp.Tent", "Tentative: Sprint review", "2026-12-09T11:30:00Z");
+        let cancelled = server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Canceled", "Canceled: Sprint review", "2026-12-09T12:00:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+
+        let reply = open_message(&runtime, &account_id, &accepted).await["meeting"].clone();
+        assert_eq!(reply["kind"], "response");
+        assert_eq!(reply["replier"]["response"], "accepted");
+        assert_eq!(reply["replier"]["contact"]["email"], "organizer@example.test");
+        assert_eq!(reply["myResponse"], "needs-action", "someone else's answer is not mine");
+
+        let tent = open_message(&runtime, &account_id, &tentative).await["meeting"].clone();
+        assert_eq!(tent["replier"]["response"], "tentative");
+
+        let gone = open_message(&runtime, &account_id, &cancelled).await["meeting"].clone();
+        assert_eq!(gone["kind"], "cancellation");
+        assert!(gone["replier"].is_null());
+        assert_eq!(gone["start"], "2026-12-17T09:00:00Z", "a cancellation still says which meeting");
+    }
+
+    #[tokio::test]
+    async fn ordinary_mail_has_no_meeting_card() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let id = server.exchange().deliver_message("inbox", "Lunch?", "2026-12-09T10:00:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let message = open_message(&runtime, &account_id, &id).await;
+        assert!(message["meeting"].is_null(), "{message}");
+    }
+
+    #[tokio::test]
+    async fn accepting_an_invitation_sends_the_right_request_and_the_card_shows_it() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let id = server.exchange().deliver_meeting_request("inbox", "Sprint review", "2026-12-09T10:00:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        assert!(server.exchange().meeting_answers().is_empty());
+
+        let answered = runtime
+            .dispatch(json!({"op":"respond_to_meeting","accountId":account_id,"messageId":id,"response":"accepted"}))
+            .await
+            .expect("the answer is accepted");
+        let sent = server.exchange().meeting_answers();
+        assert_eq!(sent.len(), 1, "exactly one answer reaches the server");
+        assert_eq!(sent[0].request_id, id);
+        assert_eq!(sent[0].element, "AcceptItem");
+        assert_eq!(sent[0].disposition, "SendAndSaveCopy");
+        assert!(sent[0].change_key.is_some(), "the revision the user saw is sent");
+        assert_eq!(answered["message"]["meeting"]["myResponse"], "accepted");
+    }
+
+    #[tokio::test]
+    async fn tentative_and_decline_use_their_own_requests() {
+        for (response, element) in [("tentative", "TentativelyAcceptItem"), ("declined", "DeclineItem")] {
+            let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+            let id = server.exchange().deliver_meeting_request("inbox", "Standup", "2026-12-09T10:00:00Z");
+            runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+            runtime
+                .dispatch(json!({"op":"respond_to_meeting","accountId":account_id,"messageId":id,"response":response}))
+                .await
+                .unwrap();
+            assert_eq!(server.exchange().meeting_answers()[0].element, element);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_current_invitation_can_be_answered() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let reply = server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Resp.Pos", "Accepted: x", "2026-12-09T11:00:00Z");
+        let cancelled = server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Canceled", "Canceled: x", "2026-12-09T12:00:00Z");
+        let stale = server.exchange().deliver_meeting_request("inbox", "Old version", "2026-12-09T13:00:00Z");
+        server.exchange().tune_meeting(&stale, false, 0, true, None);
+        let mail = server.exchange().deliver_message("inbox", "Plain mail", "2026-12-09T14:00:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+
+        for (id, why) in [(reply, "a reply"), (cancelled, "a cancellation"), (stale, "an outdated invitation"), (mail, "plain mail")] {
+            let result = runtime
+                .dispatch(json!({"op":"respond_to_meeting","accountId":account_id,"messageId":id,"response":"accepted"}))
+                .await;
+            assert!(result.is_err(), "{why} must not be answerable");
+        }
+        let nothing = runtime
+            .dispatch(json!({"op":"respond_to_meeting","accountId":account_id,"messageId":"missing","response":"accepted"}))
+            .await;
+        assert!(nothing.is_err());
+        assert!(server.exchange().meeting_answers().is_empty(), "nothing was sent for any of them");
+    }
+
+    #[tokio::test]
+    async fn needs_action_is_not_an_answer() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let id = server.exchange().deliver_meeting_request("inbox", "Sprint review", "2026-12-09T10:00:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let result = runtime
+            .dispatch(json!({"op":"respond_to_meeting","accountId":account_id,"messageId":id,"response":"needs-action"}))
+            .await;
+        assert!(result.is_err());
+        assert!(server.exchange().meeting_answers().is_empty());
     }
 
     #[tokio::test]

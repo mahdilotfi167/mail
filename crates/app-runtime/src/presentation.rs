@@ -299,6 +299,49 @@ pub struct Meeting {
     pub conflicts: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub online_url: Option<String>,
+    /// How many of the reader's own meetings overlap this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_count: Option<u32>,
+    /// What this message is: the invitation itself, someone's answer to it, or
+    /// its cancellation. Only an invitation can be answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<MeetingKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_day: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recurring: Option<bool>,
+    /// A newer version of the invitation exists, so this one cannot be answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of_date: Option<bool>,
+    /// For a reply: the person who answered and what they said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replier: Option<MeetingReplier>,
+    /// Invitees and the answer Exchange has recorded for each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitees: Option<Vec<MeetingInvitee>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MeetingKind {
+    Request,
+    Response,
+    Cancellation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingReplier {
+    pub contact: Contact,
+    pub response: MeetingResponse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeetingInvitee {
+    pub contact: Contact,
+    pub optional: bool,
+    pub response: MeetingResponse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -758,6 +801,110 @@ pub(crate) struct StoredMailParts {
     pub forwarded: Option<StoredQuotedHeaders>,
     #[serde(default)]
     pub simplified: bool,
+    /// What the message says about a meeting, when it is a request, a reply or
+    /// a cancellation. Stored beside the body so the reader needs no request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting: Option<StoredMeeting>,
+}
+
+/// A meeting as the message describes it. Times are the server's UTC strings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredMeeting {
+    /// `request`, `response` or `cancellation`.
+    pub kind: String,
+    #[serde(default)]
+    pub start: Option<String>,
+    #[serde(default)]
+    pub end: Option<String>,
+    #[serde(default)]
+    pub all_day: bool,
+    #[serde(default)]
+    pub time_zone: Option<String>,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub organizer: Option<StoredPerson>,
+    #[serde(default)]
+    pub required: Vec<StoredAttendee>,
+    #[serde(default)]
+    pub optional: Vec<StoredAttendee>,
+    /// `NoResponseReceived`, `Accept`, `Tentative`, `Decline` or `Organizer`.
+    #[serde(default)]
+    pub response: Option<String>,
+    #[serde(default)]
+    pub out_of_date: bool,
+    #[serde(default)]
+    pub recurring: bool,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub conflicts: u32,
+    #[serde(default)]
+    pub adjacent: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredPerson {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub email: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredAttendee {
+    pub person: StoredPerson,
+    #[serde(default)]
+    pub response: Option<String>,
+}
+
+fn stored_person(mailbox: &ews::Mailbox) -> StoredPerson {
+    StoredPerson {
+        name: mailbox.name.clone(),
+        email: mailbox.address.clone().unwrap_or_default(),
+    }
+}
+
+/// The meeting facts of an EWS item, or `None` for anything that is not a
+/// meeting message.
+pub(crate) fn stored_meeting(item: &ews::Item) -> Option<StoredMeeting> {
+    let info = item.meeting.as_ref()?;
+    let kind = if info.is_cancelled {
+        "cancellation"
+    } else if item
+        .item_class
+        .as_deref()
+        .is_some_and(|class| class.starts_with("IPM.Schedule.Meeting.Resp"))
+    {
+        "response"
+    } else {
+        "request"
+    };
+    let attendees = |list: &[ews::Attendee]| -> Vec<StoredAttendee> {
+        list.iter()
+            .map(|attendee| StoredAttendee {
+                person: stored_person(&attendee.mailbox),
+                response: attendee.response.clone(),
+            })
+            .collect()
+    };
+    Some(StoredMeeting {
+        kind: kind.to_owned(),
+        start: item.start.clone(),
+        end: item.end.clone(),
+        all_day: item.is_all_day.unwrap_or(false),
+        time_zone: info.time_zone.clone(),
+        location: item.location.clone().filter(|value| !value.trim().is_empty()),
+        organizer: info.organizer.as_ref().map(stored_person),
+        required: attendees(&info.required),
+        optional: attendees(&info.optional),
+        response: info.response_type.clone(),
+        out_of_date: info.is_out_of_date,
+        recurring: info.is_recurring,
+        online: info.is_online_meeting,
+        conflicts: info.conflicting_meetings,
+        adjacent: info.adjacent_meetings,
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -811,6 +958,7 @@ pub(crate) fn stored_parts_json(parts: &mail_agent_sanitize::MailContentParts) -
             subject: headers.subject.clone(),
         }),
         simplified: parts.simplified,
+        meeting: None,
     };
     serde_json::to_string(&stored)
         .unwrap_or_else(|_| "{\"split\":\"none\",\"quoted\":[]}".to_owned())
@@ -996,6 +1144,117 @@ fn text_similarity(left: &str, right: &str) -> f64 {
 // Message detail
 // ---------------------------------------------------------------------------
 
+fn meeting_response_from_label(label: Option<&str>) -> MeetingResponse {
+    match label.map(str::trim) {
+        Some(value) if value.eq_ignore_ascii_case("Accept") || value.eq_ignore_ascii_case("Organizer") => {
+            MeetingResponse::Accepted
+        }
+        Some(value) if value.eq_ignore_ascii_case("Tentative") => MeetingResponse::Tentative,
+        Some(value) if value.eq_ignore_ascii_case("Decline") => MeetingResponse::Declined,
+        _ => MeetingResponse::NeedsAction,
+    }
+}
+
+fn contact_from_stored_person(person: &StoredPerson) -> Contact {
+    contact(person.name.as_deref(), &person.email)
+}
+
+/// The first http(s) link in a meeting's body that points at a known
+/// conferencing service. Nothing is guessed: no link, no Join button.
+fn online_meeting_url(body: Option<&store::MessageBody>) -> Option<String> {
+    const HOSTS: [&str; 7] = [
+        "teams.microsoft.com",
+        "teams.live.com",
+        "meet.google.com",
+        "zoom.us",
+        "webex.com",
+        "meet.jit.si",
+        "skype.com",
+    ];
+    let body = body?;
+    let text = body
+        .unique_text
+        .as_deref()
+        .or(body.text.as_deref())
+        .unwrap_or_default();
+    text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']'))
+        .filter(|word| word.starts_with("https://"))
+        .map(|word| word.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?')))
+        .find(|url| {
+            let host = url[8..].split(['/', '?', '#']).next().unwrap_or_default();
+            let host = host.rsplit('@').next().unwrap_or(host);
+            let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+            HOSTS.iter().any(|known| host == *known || host.ends_with(&format!(".{known}")))
+        })
+        .map(str::to_owned)
+}
+
+/// Build the meeting card of a message from what was stored with its body.
+/// A message that is not about a meeting has none.
+pub(crate) fn meeting_from_store(
+    item: &store::ItemRecord,
+    body: Option<&store::MessageBody>,
+    from: &Contact,
+) -> Option<Meeting> {
+    let stored = serde_json::from_str::<StoredMailParts>(body?.parts_json.as_deref()?)
+        .ok()?
+        .meeting?;
+    let start = stored.start.clone()?;
+    let end = stored.end.clone().unwrap_or_else(|| start.clone());
+    let kind = match stored.kind.as_str() {
+        "cancellation" => MeetingKind::Cancellation,
+        "response" => MeetingKind::Response,
+        _ => MeetingKind::Request,
+    };
+    let organizer = stored
+        .organizer
+        .as_ref()
+        .map(contact_from_stored_person)
+        .unwrap_or_else(|| from.clone());
+    let answer = meeting_response_from_label(stored.response.as_deref());
+    let invitees: Vec<MeetingInvitee> = stored
+        .required
+        .iter()
+        .map(|attendee| (attendee, false))
+        .chain(stored.optional.iter().map(|attendee| (attendee, true)))
+        .map(|(attendee, optional)| MeetingInvitee {
+            contact: contact_from_stored_person(&attendee.person),
+            optional,
+            response: meeting_response_from_label(attendee.response.as_deref()),
+        })
+        .collect();
+    let (my_response, replier) = match kind {
+        MeetingKind::Request => (answer, None),
+        // On a reply the answer belongs to whoever sent it, not to the reader.
+        MeetingKind::Response => (
+            MeetingResponse::NeedsAction,
+            Some(MeetingReplier { contact: from.clone(), response: answer }),
+        ),
+        MeetingKind::Cancellation => (MeetingResponse::NeedsAction, None),
+    };
+    Some(Meeting {
+        id: item.id.clone(),
+        title: item.subject.clone(),
+        start,
+        end,
+        time_zone: stored.time_zone.clone().unwrap_or_default(),
+        location: stored.location.clone(),
+        organizer,
+        attendees: invitees.iter().map(|invitee| invitee.contact.clone()).collect(),
+        my_response,
+        // The server only says how many meetings overlap, not which ones.
+        conflicts: None,
+        conflict_count: (stored.conflicts > 0).then_some(stored.conflicts),
+        online_url: online_meeting_url(body),
+        kind: Some(kind),
+        all_day: stored.all_day.then_some(true),
+        recurring: stored.recurring.then_some(true),
+        out_of_date: stored.out_of_date.then_some(true),
+        replier,
+        invitees: (!invitees.is_empty()).then_some(invitees),
+    })
+}
+
 pub fn message_from_store(
     item: &store::ItemRecord,
     body: Option<&store::MessageBody>,
@@ -1025,6 +1284,7 @@ pub fn message_from_store(
         .map(|account| is_external_sender(&from.email, account))
         .unwrap_or(false);
     let is_me = account_email.is_some_and(|account| same_address(&from.email, account));
+    let meeting = meeting_from_store(item, body, &from);
     MailMessage {
         id: item.id.clone(),
         conversation_id: conversation_id(&item.conversation_id, &item.id),
@@ -1053,7 +1313,7 @@ pub fn message_from_store(
             .as_deref()
             .is_some_and(html_has_remote_content),
         draft: Some(item.is_draft),
-        meeting: None,
+        meeting,
     }
 }
 
@@ -1525,6 +1785,10 @@ fn push_contact(contacts: &mut Vec<Contact>, seen: &mut HashSet<String>, contact
     }
 }
 
+pub(crate) fn unknown_contact() -> Contact {
+    unknown_sender()
+}
+
 fn unknown_sender() -> Contact {
     Contact {
         id: None,
@@ -1790,6 +2054,7 @@ mod tests {
             reminder_minutes: None,
             required_attendees: vec![],
             optional_attendees: vec![],
+            meeting: None,
             attachments: vec![ews::Attachment {
                 id: ews::AttachmentId::new("att-2"),
                 name: Some("report.pdf".to_owned()),
@@ -1826,6 +2091,7 @@ mod tests {
             }],
             forwarded: None,
             simplified: false,
+            meeting: None,
         };
         let body = store::MessageBody {
             item_id: "msg-1".to_owned(),

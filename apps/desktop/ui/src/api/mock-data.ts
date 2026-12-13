@@ -421,6 +421,15 @@ const meeting: NonNullable<MailMessage['meeting']> = {
   attendees: [contacts.mina, contacts.roya, contacts.sara, contacts.arman],
   myResponse: 'needs-action',
   conflicts: ['Weekly sync · 10:00–10:45'],
+  conflictCount: 1,
+  kind: 'request',
+  invitees: [
+    { contact: contacts.omid, optional: false, response: 'accepted' },
+    { contact: contacts.mina, optional: false, response: 'needs-action' },
+    { contact: contacts.roya, optional: false, response: 'tentative' },
+    { contact: contacts.sara, optional: true, response: 'needs-action' },
+    { contact: contacts.arman, optional: true, response: 'needs-action' },
+  ],
   onlineUrl: 'https://teams.example.com/atlas-launch',
 };
 

@@ -26,8 +26,10 @@ import {
   sync as initialSync,
   tasks as initialTasks,
 } from './mock-data';
+import { emitMockLive } from './live';
 import type {
   AgentMessage,
+  AgentPart,
   AgentThread,
   Approval,
   ApprovalDecisionResult,
@@ -49,6 +51,9 @@ import type {
   Settings,
   SyncState,
   Task,
+  LiveAgentEnvelope,
+  LiveAgentEvent,
+  ToolLine,
 } from './types';
 
 const APPROVAL_DECISION_KEY = 'mailagent:mock-approval-decision:v1';
@@ -139,6 +144,121 @@ class MockRuntime {
     return this.index.get(id);
   }
 
+  private stopped = new Set<string>();
+  private disposed = false;
+  private liveSeq = 0;
+
+  /** Ends any stream still being written, as when a test resets the runtime. */
+  dispose() {
+    this.disposed = true;
+  }
+
+  /** Pause between streamed chunks. Zero keeps tests and fake timers immediate. */
+  private streamPaceMs(): number {
+    try {
+      const stored = localStorage.getItem('mailagent:mock-agent-stream-ms');
+      if (stored !== null) {
+        const value = Number(stored);
+        return Number.isFinite(value) && value >= 0 ? Math.min(value, 500) : 0;
+      }
+    } catch {
+      // Storage may be unavailable.
+    }
+    const mode = (import.meta as ImportMeta & { env?: Record<string, string> }).env?.MODE;
+    return mode === 'test' ? 0 : 22;
+  }
+
+  private contextUsed(thread: AgentThread): number {
+    const chars = thread.messages.reduce(
+      (sum, message) => sum + message.parts.reduce((inner, part) => inner + (part.type === 'text' || part.type === 'reasoning' ? part.text.length : 0), 0),
+      0,
+    );
+    return Math.ceil(chars / 4);
+  }
+
+  private mockAnswer(prompt: string, wantsDraft: boolean): string {
+    if (wantsDraft) return 'I can prepare that reply. I will show the exact draft in the approval window before anything is saved.';
+    if (/table|جدول/i.test(prompt)) {
+      return [
+        'این جلسه‌های امروز شما هستند:',
+        '',
+        '| زمان | جلسه | مکان |',
+        '| --- | --- | --- |',
+        '| ۹:۳۰ | مرور برنامهٔ Atlas | Room 2 |',
+        '| ۱۴:۰۰ | مصاحبه فنی Java با Alex Montgomery | F3-Left Darya |',
+        '',
+        'موارد مهم:',
+        '',
+        '- **Sprint Planning**: بررسی استوری‌های تیم‌ها و بازه‌های زمانی',
+        '- پیگیری فاکتور Contoso',
+        '- Reply to Sara before Thursday',
+      ].join('\n');
+    }
+    return 'Here is what I found. The budget thread is the most relevant: Sara asks two questions and needs an answer by Thursday. The Atlas review and the Contoso invoice are the other items that need action.';
+  }
+
+  /** Streams one assistant turn through the same event shape as the native app. */
+  private async streamAssistant(threadId: string, prompt: string, wantsDraft: boolean): Promise<AgentMessage> {
+    this.stopped.delete(threadId);
+    const pace = this.streamPaceMs();
+    const runId = `run-${this.nextId++}`;
+    const messageId = `am-${this.nextId++}`;
+    const toolId = `tool-${this.nextId++}`;
+    const send = (event: LiveAgentEvent) => emitMockLive({ ...event, threadId, runId, seq: this.liveSeq++ } as LiveAgentEnvelope);
+    const wait = async () => {
+      if (pace > 0) await new Promise<void>((resolve) => setTimeout(resolve, pace));
+    };
+    const stopping = () => this.disposed || this.stopped.has(threadId);
+
+    const reasoning = 'I should check the attached context, then answer from the local index. Any write needs the approval window.';
+    const answer = this.mockAnswer(prompt, wantsDraft);
+    const parts: AgentPart[] = [];
+
+    for (const chunk of reasoning.match(/\S+\s*/g) ?? []) {
+      if (stopping()) break;
+      send({ type: 'reasoning', messageId, delta: chunk });
+      await wait();
+    }
+    parts.push({ type: 'reasoning', text: reasoning, durationMs: 3100 });
+
+    const running: ToolLine = { id: toolId, name: 'search_mail', label: 'Search mail', summary: 'Running', status: 'running', input: [], output: [] };
+    const done: ToolLine = {
+      ...running,
+      label: 'Searched your mail',
+      summary: 'local index · 8 results',
+      status: 'completed',
+      input: [{ label: 'Query', value: prompt }],
+      output: [{ label: 'Results', value: '8 matching messages' }],
+    };
+    if (!stopping()) {
+      send({ type: 'tool', messageId, tool: running });
+      await wait();
+      send({ type: 'tool', messageId, tool: { ...running, input: done.input } });
+      await wait();
+      send({ type: 'tool', messageId, tool: done });
+      await wait();
+    }
+    parts.push({ type: 'tool', tool: done });
+
+    let text = '';
+    for (const chunk of answer.match(/\s*\S+/g) ?? []) {
+      if (stopping()) break;
+      text += chunk;
+      send({ type: 'text', messageId, delta: chunk });
+      await wait();
+    }
+    if (text) parts.push({ type: 'text', text });
+    if (wantsDraft && !stopping()) {
+      const approvalId = this.pending().approval?.id ?? 'approval-1';
+      send({ type: 'approval', messageId, approvalId });
+      parts.push({ type: 'approval', approvalId });
+    }
+    send({ type: 'usage', contextTokens: Math.ceil((prompt.length + reasoning.length + text.length) / 4), contextWindow: 128_000 });
+    send({ type: 'finish', status: stopping() ? 'cancelled' : 'completed' });
+    this.stopped.delete(threadId);
+    return { id: messageId, role: 'assistant', createdAt: iso(Date.now()), parts };
+  }
+
   private providerList(): ProviderList {
     return {
       selected: this.providerSelected,
@@ -177,6 +297,7 @@ class MockRuntime {
       kind: input.kind,
       name: input.kind === 'custom' ? 'OpenAI-compatible' : input.kind === 'codex' ? 'OpenAI Codex' : 'OpenRouter',
       model: input.model.trim(),
+      contextWindow: input.contextWindow,
       baseUrl: input.kind === 'custom' ? input.baseUrl?.trim() || undefined : undefined,
       preset: input.kind === 'custom' ? input.preset || undefined : undefined,
       configured: true,
@@ -505,44 +626,16 @@ class MockRuntime {
           parts: [{ type: 'text', text: request.text }],
         };
         const wantsDraft = /draft|reply|پاسخ|پیش‌نویس/i.test(request.text);
-        const assistant: AgentMessage = {
-          id: `am-${this.nextId++}`,
-          role: 'assistant',
-          createdAt: iso(Date.now()),
-          parts: [
-            {
-              type: 'reasoning',
-              text: 'I should check the attached context, then answer from the local index. Any write needs the approval window.',
-              durationMs: 3100,
-            },
-            {
-              type: 'tool',
-              tool: {
-                id: `tool-${this.nextId++}`,
-                name: 'search_mail',
-                label: 'Searched your mail',
-                summary: 'local index · 8 results',
-                status: 'completed',
-                input: [{ label: 'Query', value: request.text }],
-                output: [{ label: 'Results', value: '8 matching messages' }],
-              },
-            },
-            {
-              type: 'text',
-              text: wantsDraft
-                ? 'I can prepare that reply. I will show the exact draft in the approval window before anything is saved.'
-                : 'Here is what I found. The budget thread is the most relevant: Sara asks two questions and needs an answer by Thursday. The Atlas review and the Contoso invoice are the other items that need action.',
-            },
-            ...(wantsDraft ? ([{ type: 'approval', approvalId: this.pending().approval?.id ?? 'approval-1' }] as const) : []),
-          ],
-        };
+        const assistant = await this.streamAssistant(thread.id, request.text, wantsDraft);
         thread.messages = [...thread.messages, userMessage, assistant];
         thread.title = thread.title === 'New chat' ? request.text.slice(0, 42) : thread.title;
         thread.updatedAt = iso(Date.now());
-        return { thread, pendingApproval: this.pending().approval ?? undefined };
+        thread.usage = { used: this.contextUsed(thread), window: 128_000, estimated: false };
+        return { thread: structuredClone(thread), pendingApproval: this.pending().approval ?? undefined };
       }
 
       case 'agent_stop':
+        this.stopped.add(request.threadId);
         return { stopped: true };
 
       case 'activity_list':
@@ -851,6 +944,7 @@ export function mockRuntime(): MockRuntime {
 }
 
 export function resetMockRuntime(): void {
+  runtime?.dispose();
   runtime = null;
 }
 

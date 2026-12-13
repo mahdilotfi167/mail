@@ -68,7 +68,18 @@ pub fn parse_item(node: &XmlNode) -> Result<Item, MailError> {
         body,
         unique_body,
         body_preview: node.child_text("BodyPreview"),
-        from: node.child("From").and_then(parse_mailbox),
+        from: node
+            .child("From")
+            .and_then(parse_mailbox)
+            .or_else(|| node.child("Sender").and_then(parse_mailbox))
+            // A meeting message in the sync feed names its sender as the
+            // organizer and carries no `From`.
+            .or_else(|| {
+                node.name
+                    .starts_with("Meeting")
+                    .then(|| node.child("Organizer").and_then(parse_mailbox))
+                    .flatten()
+            }),
         reply_to: parse_mailboxes(node, "ReplyTo"),
         to: parse_mailboxes(node, "ToRecipients"),
         cc: parse_mailboxes(node, "CcRecipients"),
@@ -84,8 +95,8 @@ pub fn parse_item(node: &XmlNode) -> Result<Item, MailError> {
         reminder_minutes: node
             .child_text("ReminderMinutesBeforeStart")
             .and_then(|v| v.parse().ok()),
-        required_attendees: parse_mailboxes(node, "RequiredAttendees"),
-        optional_attendees: parse_mailboxes(node, "OptionalAttendees"),
+        required_attendees: attendee_mailboxes(node, "RequiredAttendees"),
+        optional_attendees: attendee_mailboxes(node, "OptionalAttendees"),
         is_read: node.child_text("IsRead").and_then(|v| parse_bool(&v)),
         has_attachments: node
             .child_text("HasAttachments")
@@ -101,6 +112,66 @@ pub fn parse_item(node: &XmlNode) -> Result<Item, MailError> {
             .child("Attachments")
             .map(parse_attachments)
             .unwrap_or_default(),
+        meeting: parse_meeting(node),
+    })
+}
+
+fn parse_flag(node: &XmlNode, name: &str) -> bool {
+    node.child_text(name)
+        .and_then(|value| parse_bool(&value))
+        .unwrap_or(false)
+}
+
+fn parse_count(node: &XmlNode, name: &str) -> u32 {
+    node.child_text(name)
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// `<Attendee><Mailbox>…</Mailbox><ResponseType>…</ResponseType></Attendee>`
+fn parse_attendees(node: &XmlNode, container: &str) -> Vec<Attendee> {
+    node.child(container)
+        .map(|container| {
+            container
+                .children_named("Attendee")
+                .filter_map(|attendee| {
+                    Some(Attendee {
+                        mailbox: parse_mailbox(attendee)?,
+                        response: attendee
+                            .child_text("ResponseType")
+                            .map(|value| value.trim().to_owned())
+                            .filter(|value| !value.is_empty()),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Meeting details, for the item types that have them. A plain message has none.
+fn parse_meeting(node: &XmlNode) -> Option<MeetingInfo> {
+    if !node.name.starts_with("Meeting") {
+        return None;
+    }
+    let text = |name: &str| {
+        node.child_text(name)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    Some(MeetingInfo {
+        request_type: text("MeetingRequestType"),
+        response_type: text("ResponseType"),
+        organizer: node.child("Organizer").and_then(parse_mailbox),
+        is_out_of_date: parse_flag(node, "IsOutOfDate"),
+        is_cancelled: parse_flag(node, "IsCancelled") || node.name == "MeetingCancellation",
+        is_recurring: parse_flag(node, "IsRecurring"),
+        is_online_meeting: parse_flag(node, "IsOnlineMeeting"),
+        has_been_processed: parse_flag(node, "HasBeenProcessed"),
+        conflicting_meetings: parse_count(node, "ConflictingMeetingCount"),
+        adjacent_meetings: parse_count(node, "AdjacentMeetingCount"),
+        time_zone: text("TimeZone").or_else(|| text("MeetingTimeZone")),
+        required: parse_attendees(node, "RequiredAttendees"),
+        optional: parse_attendees(node, "OptionalAttendees"),
     })
 }
 
@@ -115,6 +186,17 @@ pub fn parse_mailbox(node: &XmlNode) -> Option<Mailbox> {
         address: mailbox.child_text("EmailAddress"),
         routing_type: mailbox.child_text("RoutingType"),
     })
+}
+
+/// Attendees of a calendar item or meeting message. Exchange wraps each mailbox
+/// in an `Attendee` element; the older flat form is still read.
+fn attendee_mailboxes(node: &XmlNode, container: &str) -> Vec<Mailbox> {
+    let wrapped = parse_attendees(node, container);
+    if wrapped.is_empty() {
+        parse_mailboxes(node, container)
+    } else {
+        wrapped.into_iter().map(|attendee| attendee.mailbox).collect()
+    }
 }
 
 pub fn parse_mailboxes(node: &XmlNode, container: &str) -> Vec<Mailbox> {
@@ -220,6 +302,7 @@ pub fn parse_find_items(root: &XmlNode, shape: &ItemShape) -> Result<FindItemsRe
                     conversation_id: None,
                     categories: Vec::new(),
                     attachments: Vec::new(),
+                    meeting: None,
                 })
             })
             .collect()
@@ -297,15 +380,22 @@ pub fn parse_sync_items(root: &XmlNode) -> Result<SyncItemsResult, MailError> {
         for change in &changes.children {
             match change.name.as_str() {
                 "Create" | "Update" => {
-                    if let Some(item) = change.child("Message").or_else(|| {
-                        change.children.iter().find(|c| {
-                            matches!(
-                                c.name.as_str(),
-                                "Message" | "CalendarItem" | "Contact" | "Task"
-                            )
-                        })
-                    }) {
+                    // Exchange names the element after the item's type: a
+                    // meeting invite is `MeetingRequest`, a reply is
+                    // `MeetingResponse`, and so on. Any element that carries an
+                    // item id is an item; matching a fixed list of names would
+                    // drop mail that is simply of another type, while the
+                    // cursor moves on past it.
+                    if let Some(item) = change
+                        .children
+                        .iter()
+                        .find(|child| child.child("ItemId").is_some())
+                    {
                         items.push(parse_item(item)?);
+                    } else if std::env::var("MAIL_AGENT_SYNC_LOG").is_ok_and(|value| value == "1") {
+                        let kinds: Vec<&str> =
+                            change.children.iter().map(|child| child.name.as_str()).collect();
+                        eprintln!("[sync] skipped {} change without an item id {kinds:?}", change.name);
                     }
                 }
                 "Delete" => {
@@ -645,6 +735,185 @@ mod sync_tests {
         assert_eq!(result.sync_state, "H4sIAAA==");
         assert!(result.includes_last_item_in_range);
         assert_eq!(result.changes.len(), 1);
+    }
+
+    fn sync_items_body(changes: &str) -> String {
+        envelope(&format!(
+            r#"<m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>S1</m:SyncState><m:IncludesLastItemInRange>true</m:IncludesLastItemInRange><m:Changes>{changes}</m:Changes></m:SyncFolderItemsResponseMessage>"#
+        ))
+    }
+
+    fn sync_items_of(changes: &str) -> SyncItemsResult {
+        let body = sync_items_body(changes);
+        let parsed = crate::xml::parse_response(body.as_bytes(), crate::xml::MAX_RESPONSE_BYTES)
+            .expect("parse");
+        parse_sync_items(&parsed.root).expect("items")
+    }
+
+    #[test]
+    fn sync_keeps_meeting_messages_and_every_other_item_type_in_the_feed() {
+        for element in [
+            "Message",
+            "MeetingRequest",
+            "MeetingResponse",
+            "MeetingCancellation",
+            "PostItem",
+            "Item",
+            "SomeFutureItemType",
+        ] {
+            for change in ["Create", "Update"] {
+                let result = sync_items_of(&format!(
+                    r#"<t:{change}><t:{element}><t:ItemId Id="id-{element}" ChangeKey="ck"/><t:Subject>Budget Q3</t:Subject></t:{element}></t:{change}>"#
+                ));
+                assert_eq!(result.items.len(), 1, "{change} {element} was dropped");
+                assert_eq!(result.items[0].id.id, format!("id-{element}"));
+                assert_eq!(result.items[0].subject.as_deref(), Some("Budget Q3"));
+            }
+        }
+    }
+
+    #[test]
+    fn sync_reads_a_meeting_request_shaped_like_microsofts_example() {
+        let result = sync_items_of(
+            r#"<t:Create><t:MeetingRequest><t:ItemId Id="AQApAHRwA==" ChangeKey="CwAAABYA"/><t:Subject>Budget Q3</t:Subject><t:Start>2006-08-02T17:30:00Z</t:Start><t:Location>Conference Room 2</t:Location><t:Organizer><t:Mailbox><t:Name>Dan Park</t:Name><t:EmailAddress>dpark@example.com</t:EmailAddress></t:Mailbox></t:Organizer></t:MeetingRequest></t:Create>"#,
+        );
+        assert_eq!(result.items.len(), 1);
+        assert_eq!(result.items[0].kind, ItemKind::Message);
+        assert_eq!(result.items[0].location.as_deref(), Some("Conference Room 2"));
+    }
+
+    #[test]
+    fn sync_keeps_a_mixed_page_in_order_and_still_reads_deletes_and_read_flags() {
+        let result = sync_items_of(
+            r#"<t:Create><t:Message><t:ItemId Id="a" ChangeKey="1"/></t:Message></t:Create><t:Create><t:MeetingRequest><t:ItemId Id="b" ChangeKey="1"/></t:MeetingRequest></t:Create><t:Update><t:MeetingCancellation><t:ItemId Id="c" ChangeKey="2"/></t:MeetingCancellation></t:Update><t:Delete><t:ItemId Id="d"/></t:Delete><t:ReadFlagChange><t:ItemId Id="a"/><t:IsRead>true</t:IsRead></t:ReadFlagChange>"#,
+        );
+        let ids: Vec<&str> = result.items.iter().map(|item| item.id.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"]);
+        assert_eq!(result.deleted_ids.len(), 1);
+        assert_eq!(result.read_flag_changes.len(), 1);
+    }
+
+    #[test]
+    fn a_meeting_message_without_from_is_attributed_to_its_organizer() {
+        let result = sync_items_of(
+            r#"<t:Create><t:MeetingRequest><t:ItemId Id="m1" ChangeKey="1"/><t:Organizer><t:Mailbox><t:Name>Dan Park</t:Name><t:EmailAddress>dpark@example.com</t:EmailAddress></t:Mailbox></t:Organizer></t:MeetingRequest></t:Create>"#,
+        );
+        let from = result.items[0].from.as_ref().expect("a sender");
+        assert_eq!(from.address.as_deref(), Some("dpark@example.com"));
+        assert_eq!(from.name.as_deref(), Some("Dan Park"));
+    }
+
+    #[test]
+    fn from_wins_over_organizer_and_sender_is_the_fallback() {
+        let both = sync_items_of(
+            r#"<t:Create><t:MeetingRequest><t:ItemId Id="m1"/><t:From><t:Mailbox><t:EmailAddress>from@example.com</t:EmailAddress></t:Mailbox></t:From><t:Organizer><t:Mailbox><t:EmailAddress>org@example.com</t:EmailAddress></t:Mailbox></t:Organizer></t:MeetingRequest></t:Create>"#,
+        );
+        assert_eq!(both.items[0].from.as_ref().unwrap().address.as_deref(), Some("from@example.com"));
+        let sender_only = sync_items_of(
+            r#"<t:Create><t:Message><t:ItemId Id="m2"/><t:Sender><t:Mailbox><t:EmailAddress>sender@example.com</t:EmailAddress></t:Mailbox></t:Sender></t:Message></t:Create>"#,
+        );
+        assert_eq!(sender_only.items[0].from.as_ref().unwrap().address.as_deref(), Some("sender@example.com"));
+    }
+
+    #[test]
+    fn a_calendar_item_organizer_is_not_taken_for_a_sender() {
+        let result = sync_items_of(
+            r#"<t:Create><t:CalendarItem><t:ItemId Id="c1"/><t:Organizer><t:Mailbox><t:EmailAddress>org@example.com</t:EmailAddress></t:Mailbox></t:Organizer></t:CalendarItem></t:Create>"#,
+        );
+        assert!(result.items[0].from.is_none());
+    }
+
+    fn get_item_body(item: &str) -> String {
+        envelope(&format!(
+            r#"<m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:Items>{item}</m:Items></m:GetItemResponseMessage>"#
+        ))
+    }
+
+    fn meeting_of(item: &str) -> Item {
+        let body = get_item_body(item);
+        let parsed = crate::xml::parse_response(body.as_bytes(), crate::xml::MAX_RESPONSE_BYTES)
+            .expect("parse");
+        parse_get_item(&parsed.root).expect("items").remove(0)
+    }
+
+    const REQUEST: &str = r#"<t:MeetingRequest><t:ItemId Id="req" ChangeKey="ck"/><t:ItemClass>IPM.Schedule.Meeting.Request</t:ItemClass><t:Subject>yoo</t:Subject><t:From><t:Mailbox><t:Name>Ashkan</t:Name><t:EmailAddress>a@example.test</t:EmailAddress></t:Mailbox></t:From><t:IsOutOfDate>false</t:IsOutOfDate><t:HasBeenProcessed>true</t:HasBeenProcessed><t:ResponseType>NoResponseReceived</t:ResponseType><t:MeetingRequestType>NewMeetingRequest</t:MeetingRequestType><t:Start>2026-12-17T09:00:00Z</t:Start><t:End>2026-12-17T10:30:00Z</t:End><t:Location></t:Location><t:IsCancelled>false</t:IsCancelled><t:IsRecurring>false</t:IsRecurring><t:Organizer><t:Mailbox><t:Name>Ashkan</t:Name><t:EmailAddress>a@example.test</t:EmailAddress></t:Mailbox></t:Organizer><t:RequiredAttendees><t:Attendee><t:Mailbox><t:Name>Ashkan</t:Name><t:EmailAddress>a@example.test</t:EmailAddress></t:Mailbox><t:ResponseType>Organizer</t:ResponseType></t:Attendee><t:Attendee><t:Mailbox><t:Name>Mehdi</t:Name><t:EmailAddress>m@example.test</t:EmailAddress></t:Mailbox></t:Attendee></t:RequiredAttendees><t:OptionalAttendees><t:Attendee><t:Mailbox><t:EmailAddress>o@example.test</t:EmailAddress></t:Mailbox><t:ResponseType>Accept</t:ResponseType></t:Attendee></t:OptionalAttendees><t:ConflictingMeetingCount>2</t:ConflictingMeetingCount><t:AdjacentMeetingCount>1</t:AdjacentMeetingCount><t:TimeZone>(UTC+03:30) Tehran</t:TimeZone><t:IsOnlineMeeting>true</t:IsOnlineMeeting></t:MeetingRequest>"#;
+
+    #[test]
+    fn a_meeting_request_carries_who_when_and_how_you_stand() {
+        let item = meeting_of(REQUEST);
+        assert_eq!(item.start.as_deref(), Some("2026-12-17T09:00:00Z"));
+        assert_eq!(item.end.as_deref(), Some("2026-12-17T10:30:00Z"));
+        let meeting = item.meeting.expect("a meeting");
+        assert_eq!(meeting.request_type.as_deref(), Some("NewMeetingRequest"));
+        assert_eq!(meeting.response_type.as_deref(), Some("NoResponseReceived"));
+        assert_eq!(meeting.organizer.as_ref().and_then(|o| o.address.as_deref()), Some("a@example.test"));
+        assert!(meeting.has_been_processed && meeting.is_online_meeting);
+        assert!(!meeting.is_out_of_date && !meeting.is_cancelled && !meeting.is_recurring);
+        assert_eq!((meeting.conflicting_meetings, meeting.adjacent_meetings), (2, 1));
+        assert_eq!(meeting.time_zone.as_deref(), Some("(UTC+03:30) Tehran"));
+        assert_eq!(meeting.required.len(), 2);
+        assert_eq!(meeting.required[0].response.as_deref(), Some("Organizer"));
+        assert_eq!(meeting.required[1].response, None, "no answer recorded yet");
+        assert_eq!(meeting.optional[0].response.as_deref(), Some("Accept"));
+    }
+
+    #[test]
+    fn attendees_wrapped_in_attendee_elements_are_read_as_mailboxes() {
+        let item = meeting_of(REQUEST);
+        let required: Vec<_> = item.required_attendees.iter().filter_map(|m| m.address.as_deref()).collect();
+        assert_eq!(required, ["a@example.test", "m@example.test"], "this was read as none before");
+        assert_eq!(item.optional_attendees.len(), 1);
+    }
+
+    #[test]
+    fn a_calendar_item_with_attendees_keeps_them_too() {
+        let item = meeting_of(
+            r#"<t:CalendarItem><t:ItemId Id="c"/><t:RequiredAttendees><t:Attendee><t:Mailbox><t:EmailAddress>x@example.test</t:EmailAddress></t:Mailbox><t:ResponseType>Accept</t:ResponseType></t:Attendee></t:RequiredAttendees></t:CalendarItem>"#,
+        );
+        assert_eq!(item.required_attendees.len(), 1);
+        assert!(item.meeting.is_none(), "a calendar item is not a meeting message");
+    }
+
+    #[test]
+    fn the_older_flat_attendee_form_still_reads() {
+        let item = meeting_of(
+            r#"<t:CalendarItem><t:ItemId Id="c"/><t:RequiredAttendees><t:Mailbox><t:EmailAddress>x@example.test</t:EmailAddress></t:Mailbox></t:RequiredAttendees></t:CalendarItem>"#,
+        );
+        assert_eq!(item.required_attendees.len(), 1);
+    }
+
+    #[test]
+    fn a_cancellation_and_a_reply_are_marked_as_such() {
+        let cancelled = meeting_of(
+            r#"<t:MeetingCancellation><t:ItemId Id="x"/><t:Start>2026-12-12T06:30:00Z</t:Start><t:End>2026-12-12T08:00:00Z</t:End><t:Location>5</t:Location></t:MeetingCancellation>"#,
+        );
+        let meeting = cancelled.meeting.expect("meeting");
+        assert!(meeting.is_cancelled, "a cancellation does not say IsCancelled itself");
+        assert_eq!(cancelled.location.as_deref(), Some("5"));
+
+        let reply = meeting_of(
+            r#"<t:MeetingResponse><t:ItemId Id="y"/><t:ResponseType>Tentative</t:ResponseType><t:Start>2025-12-17T09:30:00Z</t:Start><t:End>2025-12-17T11:00:00Z</t:End></t:MeetingResponse>"#,
+        );
+        let meeting = reply.meeting.expect("meeting");
+        assert_eq!(meeting.response_type.as_deref(), Some("Tentative"));
+        assert!(!meeting.is_cancelled);
+    }
+
+    #[test]
+    fn a_plain_message_has_no_meeting_and_blank_fields_are_not_values() {
+        assert!(meeting_of(r#"<t:Message><t:ItemId Id="m"/></t:Message>"#).meeting.is_none());
+        let sparse = meeting_of(r#"<t:MeetingRequest><t:ItemId Id="s"/><t:TimeZone>  </t:TimeZone></t:MeetingRequest>"#)
+            .meeting
+            .expect("meeting");
+        assert_eq!(sparse.time_zone, None);
+        assert_eq!(sparse.conflicting_meetings, 0);
+        assert!(sparse.required.is_empty());
+    }
+
+    #[test]
+    fn sync_ignores_a_change_that_holds_no_item() {
+        let result = sync_items_of(r#"<t:Create><t:Unrelated/></t:Create>"#);
+        assert!(result.items.is_empty());
     }
 
     #[test]

@@ -230,6 +230,142 @@ impl MockExchange {
         id
     }
 
+    /// Deliver a new unread meeting invitation, which the sync feed sends as a
+    /// `MeetingRequest` element rather than a `Message`. Returns the item id.
+    pub fn deliver_meeting_request(
+        &self,
+        folder: &str,
+        subject: &str,
+        received_at: &str,
+    ) -> String {
+        let mut mailbox = self.inner.mailbox.lock().expect("mock mailbox");
+        let mut item = mailbox.new_item_record(
+            "Message",
+            folder,
+            subject,
+            "<p>You are invited.</p>",
+            "HTML",
+            Some("Organizer".to_owned()),
+            "organizer@example.test",
+            false,
+            received_at,
+        );
+        item.item_class = "IPM.Schedule.Meeting.Request".to_owned();
+        item.start = Some("2026-12-17T09:00:00Z".to_owned());
+        item.end = Some("2026-12-17T10:30:00Z".to_owned());
+        item.location = Some("Room 4".to_owned());
+        item.required_attendees = vec![
+            (Some("Organizer".to_owned()), "organizer@example.test".to_owned()),
+            (Some("Me".to_owned()), "me@example.test".to_owned()),
+        ];
+        item.optional_attendees = vec![(None, "optional@example.test".to_owned())];
+        item.meeting_response = Some("NoResponseReceived".to_owned());
+        item.meeting_time_zone = Some("(UTC+03:30) Tehran".to_owned());
+        let id = item.id.clone();
+        mailbox.add_item(item);
+        let _ = self.inner.events.send(MockStreamEvent {
+            folder: folder.to_owned(),
+            item_id: id.clone(),
+        });
+        id
+    }
+
+    /// Change what the invitation says, so a test can model a request that
+    /// carries a join link, a conflict, or has been replaced by a newer one.
+    pub fn tune_meeting(
+        &self,
+        request_id: &str,
+        online: bool,
+        conflicts: u32,
+        out_of_date: bool,
+        body_html: Option<&str>,
+    ) {
+        let mut mailbox = self.inner.mailbox.lock().expect("mock mailbox");
+        if let Some(item) = mailbox.items.get_mut(request_id) {
+            item.meeting_online = online;
+            item.meeting_conflicts = conflicts;
+            item.meeting_out_of_date = out_of_date;
+            if let Some(body) = body_html {
+                item.body = body.to_owned();
+            }
+        }
+    }
+
+    /// The answers clients have sent to meeting requests, oldest first.
+    pub fn meeting_answers(&self) -> Vec<crate::model::MeetingAnswer> {
+        self.inner
+            .mailbox
+            .lock()
+            .expect("mock mailbox")
+            .meeting_answers
+            .clone()
+    }
+
+    /// Deliver a meeting message of another class (a reply or a cancellation)
+    /// into `folder`. `class` is the item class, for example
+    /// `IPM.Schedule.Meeting.Canceled`. Returns the new item id.
+    pub fn deliver_meeting_message(
+        &self,
+        folder: &str,
+        class: &str,
+        subject: &str,
+        received_at: &str,
+    ) -> String {
+        let mut mailbox = self.inner.mailbox.lock().expect("mock mailbox");
+        let mut item = mailbox.new_item_record(
+            "Message",
+            folder,
+            subject,
+            "<p>Meeting update.</p>",
+            "HTML",
+            Some("Organizer".to_owned()),
+            "organizer@example.test",
+            false,
+            received_at,
+        );
+        item.item_class = class.to_owned();
+        item.start = Some("2026-12-17T09:00:00Z".to_owned());
+        item.end = Some("2026-12-17T10:30:00Z".to_owned());
+        item.location = Some("Room 4".to_owned());
+        item.meeting_response = match class {
+            c if c.ends_with("Resp.Pos") => Some("Accept".to_owned()),
+            c if c.ends_with("Resp.Tent") => Some("Tentative".to_owned()),
+            c if c.ends_with("Resp.Neg") => Some("Decline".to_owned()),
+            _ => None,
+        };
+        let id = item.id.clone();
+        mailbox.add_item(item);
+        id
+    }
+
+    /// Put a calendar entry in the same conversation as `with_item`, the way
+    /// Exchange files the event that an invitation creates.
+    pub fn deliver_calendar_entry_for(&self, with_item: &str, subject: &str) -> String {
+        let mut mailbox = self.inner.mailbox.lock().expect("mock mailbox");
+        let conversation = mailbox
+            .items
+            .get(with_item)
+            .and_then(|item| item.conversation_id.clone());
+        let mut item = mailbox.new_item_record(
+            "CalendarItem",
+            "calendar",
+            subject,
+            "",
+            "Text",
+            None,
+            "organizer@example.test",
+            false,
+            "2026-12-09T10:00:00Z",
+        );
+        item.from = None;
+        item.conversation_id = conversation;
+        item.start = Some("2026-12-10T09:00:00Z".to_owned());
+        item.end = Some("2026-12-10T10:00:00Z".to_owned());
+        let id = item.id.clone();
+        mailbox.add_item(item);
+        id
+    }
+
     pub fn stream_heartbeat(&self, millis: u64) {
         self.inner
             .behavior
@@ -725,9 +861,6 @@ fn is_write_operation(action: &str) -> bool {
             | "MoveItem"
             | "CopyItem"
             | "DeleteItem"
-            | "AcceptItem"
-            | "TentativelyAcceptItem"
-            | "DeclineItem"
             | "CreateAttachment"
             | "CreateFolder"
             | "UpdateFolder"
@@ -771,7 +904,6 @@ fn dispatch(
         "CopyItem" => move_or_copy_item(request, mailbox, true),
         "DeleteItem" => delete_item(request, mailbox),
         "CreateAttachment" => create_attachment(request, mailbox),
-        "AcceptItem" | "TentativelyAcceptItem" | "DeclineItem" => Ok(String::new()),
         "CreateFolder" => create_folder(request, mailbox),
         "UpdateFolder" => update_folder(request, mailbox),
         "MoveFolder" => move_folder(request, mailbox),
@@ -1086,6 +1218,14 @@ fn create_item(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, M
         .find(|node| node.is_element())
         .ok_or_else(|| ModelError::invalid("missing item element"))?;
 
+    // An answer to a meeting request is a response object, not a new item.
+    if matches!(
+        local(node),
+        "AcceptItem" | "TentativelyAcceptItem" | "DeclineItem"
+    ) {
+        return answer_meeting(node, disposition, mailbox);
+    }
+
     let item = match local(node) {
         "Message" => create_message_item(node, disposition, mailbox)?,
         "CalendarItem" => create_calendar_item(node, mailbox)?,
@@ -1101,6 +1241,49 @@ fn create_item(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, M
         "<m:Items>{}</m:Items>",
         soap::item_xml(mailbox, &item, "IdOnly", "Text")
     ))
+}
+
+/// Record an answer to a meeting request, as Exchange does: the request moves
+/// out of the Inbox into Deleted Items and the organizer's copy is updated.
+/// The mock keeps the answer in a log a test can read.
+fn answer_meeting(
+    node: Node<'_, '_>,
+    disposition: &str,
+    mailbox: &mut Mailbox,
+) -> Result<String, ModelError> {
+    let reference = find_descendant(node, "ReferenceItemId")
+        .ok_or_else(|| ModelError::invalid("a meeting answer needs a ReferenceItemId"))?;
+    let request_id = attr(reference, "Id")
+        .ok_or_else(|| ModelError::invalid("ReferenceItemId has no Id"))?
+        .to_owned();
+    let element = local(node).to_owned();
+    let item = mailbox
+        .items
+        .get(&request_id)
+        .ok_or_else(|| ModelError::not_found("item"))?;
+    if !item.item_class.starts_with("IPM.Schedule.Meeting.Request") {
+        return Err(ModelError::invalid("the item is not a meeting request"));
+    }
+    if item.meeting_out_of_date {
+        return Err(ModelError::invalid("the meeting request is out of date"));
+    }
+    let answer = match element.as_str() {
+        "AcceptItem" => "Accept",
+        "TentativelyAcceptItem" => "Tentative",
+        _ => "Decline",
+    };
+    mailbox.meeting_answers.push(crate::model::MeetingAnswer {
+        request_id: request_id.clone(),
+        element,
+        change_key: attr(reference, "ChangeKey").map(str::to_owned),
+        disposition: disposition.to_owned(),
+    });
+    if let Some(item) = mailbox.items.get_mut(&request_id) {
+        item.meeting_response = Some(answer.to_owned());
+    }
+    // Exchange files the answered request in Deleted Items.
+    let _ = mailbox.move_item(&request_id, "deleteditems");
+    Ok("<m:Items/>".to_owned())
 }
 
 fn create_message_item(

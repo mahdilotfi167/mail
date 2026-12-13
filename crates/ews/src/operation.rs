@@ -16,9 +16,6 @@ pub enum Operation {
     MoveItem,
     CopyItem,
     DeleteItem,
-    AcceptItem,
-    TentativelyAcceptItem,
-    DeclineItem,
     CreateAttachment,
     CreateFolder,
     UpdateFolder,
@@ -52,9 +49,6 @@ impl Operation {
             Self::MoveItem => "MoveItem",
             Self::CopyItem => "CopyItem",
             Self::DeleteItem => "DeleteItem",
-            Self::AcceptItem => "AcceptItem",
-            Self::TentativelyAcceptItem => "TentativelyAcceptItem",
-            Self::DeclineItem => "DeclineItem",
             Self::CreateAttachment => "CreateAttachment",
             Self::CreateFolder => "CreateFolder",
             Self::UpdateFolder => "UpdateFolder",
@@ -89,9 +83,6 @@ impl Operation {
                 | Self::MoveItem
                 | Self::CopyItem
                 | Self::DeleteItem
-                | Self::AcceptItem
-                | Self::TentativelyAcceptItem
-                | Self::DeclineItem
                 | Self::CreateAttachment
                 | Self::CreateFolder
                 | Self::UpdateFolder

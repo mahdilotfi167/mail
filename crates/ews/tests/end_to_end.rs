@@ -5,7 +5,7 @@
 
 use mail_agent_ews::{
     Auth, CalendarView, DeleteMode, EwsClient, EwsClientConfig, FindItemsOptions, FolderRef,
-    ItemBody, ItemChange, ItemKind, ItemShape, MailError, Mailbox, MeetingResponse, NewAttachment,
+    ItemBody, ItemChange, ItemId, ItemKind, ItemShape, MailError, Mailbox, MeetingResponse, NewAttachment,
     NewCalendarEvent, NewContact, NewMessage, NewTask, OofSettings, OofState, ProxyMode,
     ReplyDraft, Restriction, SaveMode, Traversal, UserConfigurationName,
 };
@@ -589,10 +589,47 @@ async fn writes_cover_messages_calendar_contacts_tasks_and_folders() {
         .expect("load attachment");
     assert_eq!(loaded.content.as_deref(), Some(b"hello".as_slice()));
 
-    client
+    // A plain event is not something to answer: only a meeting request is.
+    let not_a_request = client
         .respond_to_meeting(&event.id, MeetingResponse::Accept)
-        .await
-        .expect("accept");
+        .await;
+    assert!(
+        not_a_request.is_err(),
+        "an answer must point at a meeting request"
+    );
+    assert!(server.exchange().meeting_answers().is_empty());
+
+    let request = server.exchange().deliver_meeting_request(
+        "inbox",
+        "Please answer",
+        "2026-12-09T10:00:00Z",
+    );
+    for (response, element) in [
+        (MeetingResponse::Accept, "AcceptItem"),
+        (MeetingResponse::Tentative, "TentativelyAcceptItem"),
+        (MeetingResponse::Decline, "DeclineItem"),
+    ] {
+        let id = ItemId::new(request.clone());
+        // The mock files an answered request in Deleted Items, so each answer
+        // needs a request that is still in place.
+        let target = if server.exchange().meeting_answers().is_empty() {
+            id
+        } else {
+            ItemId::new(server.exchange().deliver_meeting_request(
+                "inbox",
+                "Please answer again",
+                "2026-12-09T10:00:00Z",
+            ))
+        };
+        client
+            .respond_to_meeting(&target, response)
+            .await
+            .expect("answer the request");
+        let sent = server.exchange().meeting_answers();
+        assert_eq!(sent.last().expect("recorded").element, element);
+        assert_eq!(sent.last().unwrap().request_id, target.id);
+    }
+    assert_eq!(server.exchange().meeting_answers().len(), 3);
 
     let folder = client
         .create_folder(FolderRef::distinguished("msgfolderroot"), "Test Folder")

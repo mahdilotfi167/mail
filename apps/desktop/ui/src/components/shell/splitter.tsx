@@ -22,14 +22,17 @@ export function Splitter({
 }) {
   const [dragging, setDragging] = useState(false);
   const start = useRef({ x: 0, value });
+  // The limit can change while the handle is held, as when the window resizes.
+  const limits = useRef({ min, max });
+  limits.current = { min, max };
 
   const move = useCallback(
     (event: PointerEvent) => {
       const rtl = document.documentElement.dir === 'rtl';
       const delta = (event.clientX - start.current.x) * (rtl ? -1 : 1) * (invert ? -1 : 1);
-      onChange(Math.min(max, Math.max(min, start.current.value + delta)));
+      onChange(Math.min(limits.current.max, Math.max(limits.current.min, start.current.value + delta)));
     },
-    [invert, max, min, onChange],
+    [invert, onChange],
   );
 
   const stop = useCallback(() => setDragging(false), []);
@@ -63,13 +66,15 @@ export function Splitter({
       }}
       onDoubleClick={() => defaultValue && onChange(defaultValue)}
       onKeyDown={(event) => {
+        // Arrow keys move the handle in the direction they point. A handle that
+        // sizes the panel on its far side widens that panel when it moves toward
+        // the near side, so `invert` flips the sign, as it does for dragging.
         const rtl = document.documentElement.dir === 'rtl';
-        if (event.key === 'ArrowLeft') {
+        const step = event.key === 'ArrowLeft' ? -16 : event.key === 'ArrowRight' ? 16 : 0;
+        if (step !== 0) {
           event.preventDefault();
-          onChange(Math.max(min, value + (rtl ? 16 : -16)));
-        } else if (event.key === 'ArrowRight') {
-          event.preventDefault();
-          onChange(Math.min(max, value + (rtl ? -16 : 16)));
+          const delta = step * (rtl ? -1 : 1) * (invert ? -1 : 1);
+          onChange(Math.min(max, Math.max(min, value + delta)));
         } else if (event.key === 'Home' && defaultValue) {
           onChange(defaultValue);
         }

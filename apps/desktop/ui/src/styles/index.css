@@ -1,4 +1,6 @@
 @import 'tailwindcss';
+@import 'streamdown/styles.css';
+@source '../../../../../node_modules/streamdown/dist';
 @import './fonts.css';
 @import './tokens.css';
 
@@ -399,4 +401,59 @@ textarea[data-bare] {
 .field-row:focus-within {
   border-bottom-color: var(--border-brand-primary);
   box-shadow: inset 0 -1px 0 var(--border-brand-primary);
+}
+
+/* Assistant markdown ------------------------------------------------------ */
+
+.agent-markdown {
+  color: var(--content-default-primary);
+  font-family: var(--font-content);
+  font-size: var(--text-base);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.agent-markdown > *:first-child {
+  margin-top: 0;
+}
+
+.agent-markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.agent-markdown [data-streamdown="inline-code"] {
+  border: 1px solid var(--border-default-secondary);
+  background: var(--surface-default-secondary);
+  color: var(--content-default-primary);
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  border-radius: 5px;
+  padding: 0.12em 0.35em;
+}
+
+.agent-markdown [data-streamdown="link"] {
+  color: var(--content-brand-primary);
+  font-weight: 500;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+.agent-markdown [data-streamdown="table-wrapper"] {
+  border: 1px solid var(--border-default-secondary);
+  border-radius: var(--radius-card);
+}
+
+.agent-markdown [data-streamdown="strong"] {
+  color: var(--content-default-primary);
+  font-weight: 600;
+}
+
+.agent-markdown [data-streamdown="horizontal-rule"] {
+  border-color: var(--border-default-secondary);
+  margin-block: 16px;
+}
+
+/* The link-safety prompt is the app's own dialog, not Streamdown's copy. */
+[data-streamdown="link-safety-modal"] {
+  display: none;
 }

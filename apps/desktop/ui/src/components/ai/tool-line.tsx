@@ -117,16 +117,19 @@ function DetailRows({ title, rows }: { title: string; rows: { label: string; val
 
 export function Reasoning({ text, durationMs, streaming = false }: { text: string; durationMs: number; streaming?: boolean }) {
   const { t, number } = useI18n();
-  const [open, setOpen] = useState(false);
+  const [toggled, setToggled] = useState<boolean | null>(null);
+  // Thinking is visible while it happens, then folds away unless the user opened it.
+  const open = toggled ?? streaming;
+  const setOpen = (update: (current: boolean) => boolean) => setToggled(update(open));
   return (
     <div className="rounded-lg border border-border-default-secondary bg-surface-default-primary">
       <button type="button" onClick={() => setOpen((current) => !current)} className="flex h-8 w-full items-center gap-1.5 px-2 text-start text-xs text-content-default-secondary hover:bg-surface-hover">
         <span className={cn('size-1.5 rounded-full bg-content-ai-primary', streaming && 'animate-pulse')} aria-hidden="true" />
-        {streaming ? t('Thinking…') : t('Thought for {seconds} s', { seconds: number(Math.round(durationMs / 1000)) })}
+        {streaming ? t('Thinking…') : durationMs >= 1000 ? t('Thought for {seconds} s', { seconds: number(Math.round(durationMs / 1000)) }) : t('Thought')}
         <ChevronDown className={cn('ms-auto size-3.5 transition-transform', open && 'rotate-180')} />
       </button>
       {open ? (
-        <p className="border-t border-border-default-secondary px-3 py-2 text-xs leading-relaxed text-content-default-secondary" dir={detectDirection(text)}>
+        <p className="max-h-40 overflow-y-auto whitespace-pre-wrap border-t border-border-default-secondary px-3 py-2 text-xs leading-relaxed text-content-default-secondary" dir={detectDirection(text)}>
           {text}
         </p>
       ) : null}
@@ -134,28 +137,37 @@ export function Reasoning({ text, durationMs, streaming = false }: { text: strin
   );
 }
 
-export function ContextMeter({ used, total, cost }: { used: number; total: number; cost?: number }) {
-  const { t, percent } = useI18n();
-  const ratio = Math.min(1, used / total);
+export function ContextMeter({ used, total, estimated = false }: { used: number; total?: number; estimated?: boolean }) {
+  const { t, percent, compactNumber } = useI18n();
+  const known = typeof total === 'number' && total > 0;
+  const ratio = known ? Math.min(1, used / total) : 0;
   const circumference = 2 * Math.PI * 6;
+  const tone = ratio >= 0.9 ? 'var(--content-negative-primary)' : ratio >= 0.75 ? 'var(--content-warning-primary)' : 'var(--content-ai-primary)';
+  const label = known
+    ? t('{used} of {total} tokens', { used: compactNumber(used), total: compactNumber(total) })
+    : t('{used} tokens', { used: compactNumber(used) });
+  const title = `${t('Context used')}: ${estimated ? t('about {value}', { value: label }) : label}`;
   return (
-    <span className="inline-flex items-center gap-1.5 text-2xs text-content-default-secondary" title={`${t('Context used')}: ${percent(ratio)}`}>
+    <span role="img" aria-label={title} className="inline-flex items-center gap-1.5 text-2xs text-content-default-secondary" title={title}>
       <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
         <circle cx="8" cy="8" r="6" fill="none" stroke="var(--border-default-secondary)" strokeWidth="2" />
-        <circle
-          cx="8"
-          cy="8"
-          r="6"
-          fill="none"
-          stroke="var(--content-ai-primary)"
-          strokeWidth="2"
-          strokeDasharray={circumference}
-          strokeDashoffset={circumference * (1 - ratio)}
-          transform="rotate(-90 8 8)"
-        />
+        {known ? (
+          <circle
+            cx="8"
+            cy="8"
+            r="6"
+            fill="none"
+            stroke={tone}
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={circumference * (1 - ratio)}
+            transform="rotate(-90 8 8)"
+            className="transition-[stroke-dashoffset] duration-300"
+          />
+        ) : null}
       </svg>
-      {percent(ratio)}
-      {cost !== undefined ? <span>· ${cost.toFixed(2)}</span> : null}
+      <span>{known ? `${estimated ? '~' : ''}${percent(ratio)}` : `${estimated ? '~' : ''}${compactNumber(used)}`}</span>
     </span>
   );
 }

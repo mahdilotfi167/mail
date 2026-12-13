@@ -159,6 +159,18 @@ export interface Meeting {
   myResponse: 'needs-action' | 'accepted' | 'tentative' | 'declined';
   conflicts?: string[];
   onlineUrl?: string;
+  /** How many of the reader's own meetings overlap this one. */
+  conflictCount?: number;
+  /** The invitation itself, someone's answer to it, or its cancellation. */
+  kind?: 'request' | 'response' | 'cancellation';
+  allDay?: boolean;
+  recurring?: boolean;
+  /** A newer version of the invitation exists, so this one cannot be answered. */
+  outOfDate?: boolean;
+  /** On a reply: who answered and what they said. */
+  replier?: { contact: Contact; response: Meeting['myResponse'] };
+  /** Everyone invited, with the answer recorded for each. */
+  invitees?: { contact: Contact; optional: boolean; response: Meeting['myResponse'] }[];
 }
 
 export interface MailMessage {
@@ -257,6 +269,7 @@ export interface ProviderView {
   configured: boolean;
   selected: boolean;
   status: ProviderStatus;
+  contextWindow?: number;
   host?: string;
   local: boolean;
   error?: string;
@@ -274,6 +287,8 @@ export interface ProviderSaveInput {
   model: string;
   preset?: string;
   apiKey?: string;
+  /** Copied from the chosen model's catalog entry; omitted for a typed model. */
+  contextWindow?: number;
 }
 
 export interface ModelSummary {
@@ -346,12 +361,34 @@ export interface AgentMessage {
   parts: AgentPart[];
 }
 
+/** How much of the model's context a chat uses. */
+export interface AgentUsage {
+  used: number;
+  /** Absent when the model's window is unknown. It is never guessed. */
+  window?: number;
+  /** True when `used` is a size estimate rather than a provider count. */
+  estimated: boolean;
+}
+
 export interface AgentThread {
   id: Id;
   title: string;
   updatedAt: Iso;
   messages: AgentMessage[];
+  usage?: AgentUsage;
 }
+
+/** One step of a running assistant turn, pushed while it runs. */
+export type LiveAgentEvent =
+  | { type: 'text'; messageId: Id; delta: string }
+  | { type: 'reasoning'; messageId: Id; delta: string }
+  | { type: 'tool'; messageId: Id; tool: ToolLine }
+  | { type: 'approval'; messageId: Id; approvalId: Id }
+  | { type: 'usage'; contextTokens: number; contextWindow?: number }
+  | { type: 'finish'; status: string }
+  | { type: 'error'; message: string };
+
+export type LiveAgentEnvelope = LiveAgentEvent & { threadId: Id; runId: Id; seq: number };
 
 export interface AgentState {
   threads: AgentThread[];

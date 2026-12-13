@@ -38,7 +38,7 @@ import { Tooltip } from '@/components/ui/tooltip';
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { EmptyState } from '@/components/states/empty-state';
 import { MessageRow as MessageRowView } from './message-row';
-import { buildRows, type MessageRow } from '@/lib/message-groups';
+import { buildRows, rowKey, type MessageRow } from '@/lib/message-groups';
 import { usePullToRefresh } from '@/lib/use-pull-to-refresh';
 import { PullIndicator } from './pull-indicator';
 import { useListCursor } from './list-cursor';
@@ -122,8 +122,10 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
     return buildRows(items, t);
   }, [items, sort, settings.conversationView, t]);
 
+  const getRowKey = useCallback((index: number) => rowKey(rows[index], index), [rows]);
   const virtualizer = useVirtualizer({
     count: rows.length,
+    getItemKey: getRowKey,
     getScrollElement: () => parentRef.current,
     estimateSize: (index) => {
       const row = rows[index];
@@ -618,7 +620,7 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
               if (!row) return null;
               return (
                 <div
-                  key={row.type === 'group' ? `g-${row.key}` : row.item.id}
+                  key={rowKey(row, virtualRow.index)}
                   ref={virtualizer.measureElement}
                   data-index={virtualRow.index}
                   style={{ position: 'absolute', top: 0, insetInlineStart: 0, width: '100%', transform: `translateY(${virtualRow.start}px)` }}

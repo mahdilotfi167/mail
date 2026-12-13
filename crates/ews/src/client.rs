@@ -248,7 +248,7 @@ impl EwsClient {
             .execute(
                 Operation::SyncFolderItems,
                 "",
-                &request::sync_folder_items(folder, state, &ItemShape::default()),
+                &request::sync_folder_items(folder, state, &ItemShape::sync_feed()),
             )
             .await?;
         response::parse_sync_items(&parsed.root)
@@ -407,13 +407,8 @@ impl EwsClient {
         id: &ItemId,
         response_kind: MeetingResponse,
     ) -> Result<(), MailError> {
-        let operation = match response_kind {
-            MeetingResponse::Accept => Operation::AcceptItem,
-            MeetingResponse::Tentative => Operation::TentativelyAcceptItem,
-            MeetingResponse::Decline => Operation::DeclineItem,
-        };
-        self.execute(operation, "", &request::meeting_response(id))
-            .await?;
+        let (attrs, body) = request::meeting_response(id, response_kind);
+        self.execute(Operation::CreateItem, &attrs, &body).await?;
         Ok(())
     }
 

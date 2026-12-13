@@ -186,6 +186,7 @@ export function ProvidersSection() {
     }
   };
 
+  const models = catalog.state === 'ready' ? catalog.models : [];
   const connectionDirty =
     saved && (baseUrl !== savedBaseUrl || (active === 'custom' && preset !== savedPreset) || apiKey.trim().length > 0);
   const busy = actions.save.isPending || actions.select.isPending || actions.test.isPending;
@@ -196,6 +197,7 @@ export function ProvidersSection() {
       await actions.save.mutateAsync({
         kind: active,
         model: nextModel.trim(),
+        contextWindow: models.find((item) => item.id === nextModel.trim())?.contextWindow,
         baseUrl: active === 'custom' ? baseUrl.trim() || undefined : undefined,
         preset: active === 'custom' ? preset : undefined,
         apiKey: active === 'codex' ? undefined : apiKey.trim() || undefined,
@@ -248,7 +250,6 @@ export function ProvidersSection() {
     }
   };
 
-  const models = catalog.state === 'ready' ? catalog.models : [];
   // Servers without a catalog still need a way to name their model.
   const manualModel = active === 'custom' && catalog.state === 'error';
   const showFields = active !== 'codex' || codexConnected;

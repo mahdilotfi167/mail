@@ -124,12 +124,26 @@ fn render_item(
     base_shape: &str,
     include_body: bool,
 ) -> String {
-    let element = match item.kind.as_str() {
-        "CalendarItem" => "CalendarItem",
-        "Contact" => "Contact",
-        "Task" => "Task",
+    // Exchange names the element after the item's class, so a meeting invite
+    // is a `MeetingRequest` and not a `Message`. Only the sync feed does this
+    // here: it is where a client that reads a fixed list of names loses mail.
+    let element = match (item.kind.as_str(), item.item_class.as_str()) {
+        ("CalendarItem", _) => "CalendarItem",
+        ("Contact", _) => "Contact",
+        ("Task", _) => "Task",
+        (_, "IPM.Schedule.Meeting.Request") => "MeetingRequest",
+        (_, class) if class.starts_with("IPM.Schedule.Meeting.Resp") => "MeetingResponse",
+        (_, "IPM.Schedule.Meeting.Canceled") => "MeetingCancellation",
         _ => "Message",
     };
+    // The sync feed read with the default shape describes a meeting message as
+    // Microsoft's example does: an invitation names its `Organizer` and has no
+    // `From` or sent time, and a cancellation or reply names nobody. Reading it
+    // with `AllProperties` (or fetching the item) returns the real `From`.
+    let meeting_feed = !include_body
+        && base_shape != "AllProperties"
+        && element != "Message"
+        && element.starts_with("Meeting");
     let mut xml = format!("<t:{element}>");
     xml.push_str(&item_id_xml(item));
     if base_shape == "IdOnly" {
@@ -162,12 +176,21 @@ fn render_item(
         ));
     }
     if let Some((name, address)) = &item.from {
-        let wrapper = if item.kind == "CalendarItem" {
-            "Organizer"
+        let wrapper = if item.kind == "CalendarItem" || (meeting_feed && element == "MeetingRequest") {
+            Some("Organizer")
+        } else if meeting_feed {
+            None
         } else {
-            "From"
+            Some("From")
         };
-        xml.push_str(&mailbox_wrapper(wrapper, name.as_deref(), address));
+        if let Some(wrapper) = wrapper {
+            xml.push_str(&mailbox_wrapper(wrapper, name.as_deref(), address));
+        }
+        // A full read of an invitation names the organizer as well as the
+        // sender, as the live server does.
+        if element == "MeetingRequest" && !meeting_feed {
+            xml.push_str(&mailbox_wrapper("Organizer", name.as_deref(), address));
+        }
     }
     xml.push_str(&mailboxes_xml("ReplyTo", &item.reply_to));
     xml.push_str(&mailboxes_xml("ToRecipients", &item.to));
@@ -177,7 +200,7 @@ fn render_item(
         "<t:DateTimeReceived>{}</t:DateTimeReceived>",
         escape(&item.received_at)
     ));
-    if let Some(sent) = &item.sent_at {
+    if let Some(sent) = item.sent_at.as_ref().filter(|_| !meeting_feed) {
         xml.push_str(&format!(
             "<t:DateTimeSent>{}</t:DateTimeSent>",
             escape(sent)
@@ -224,14 +247,26 @@ fn render_item(
     if let Some(location) = &item.location {
         xml.push_str(&format!("<t:Location>{}</t:Location>", escape(location)));
     }
-    xml.push_str(&mailboxes_xml(
-        "RequiredAttendees",
-        &item.required_attendees,
-    ));
-    xml.push_str(&mailboxes_xml(
-        "OptionalAttendees",
-        &item.optional_attendees,
-    ));
+    xml.push_str(&attendees_xml("RequiredAttendees", &item.required_attendees));
+    xml.push_str(&attendees_xml("OptionalAttendees", &item.optional_attendees));
+    if element.starts_with("Meeting") {
+        if let Some(response) = &item.meeting_response {
+            xml.push_str(&format!("<t:ResponseType>{}</t:ResponseType>", escape(response)));
+        }
+        xml.push_str(&format!(
+            "<t:IsOutOfDate>{}</t:IsOutOfDate><t:HasBeenProcessed>true</t:HasBeenProcessed><t:IsCancelled>{}</t:IsCancelled><t:IsRecurring>false</t:IsRecurring><t:IsOnlineMeeting>{}</t:IsOnlineMeeting><t:ConflictingMeetingCount>{}</t:ConflictingMeetingCount><t:AdjacentMeetingCount>0</t:AdjacentMeetingCount>",
+            item.meeting_out_of_date,
+            element == "MeetingCancellation",
+            item.meeting_online,
+            item.meeting_conflicts
+        ));
+        if element == "MeetingRequest" {
+            xml.push_str("<t:MeetingRequestType>NewMeetingRequest</t:MeetingRequestType>");
+        }
+        if let Some(zone) = &item.meeting_time_zone {
+            xml.push_str(&format!("<t:TimeZone>{}</t:TimeZone>", escape(zone)));
+        }
+    }
     if let Some(minutes) = item.reminder_minutes {
         xml.push_str(&format!(
             "<t:ReminderIsSet>true</t:ReminderIsSet><t:ReminderMinutesBeforeStart>{minutes}</t:ReminderMinutesBeforeStart>"
@@ -332,6 +367,23 @@ fn mailboxes_xml(container: &str, mailboxes: &[(Option<String>, String)]) -> Str
     let mut xml = format!("<t:{container}>");
     for (name, address) in mailboxes {
         xml.push_str(&mailbox_xml(name.as_deref(), address));
+    }
+    xml.push_str(&format!("</t:{container}>"));
+    xml
+}
+
+/// Real Exchange wraps every attendee in an `Attendee` element; a bare
+/// `Mailbox` list is what a client sends when it creates an event.
+fn attendees_xml(container: &str, mailboxes: &[(Option<String>, String)]) -> String {
+    if mailboxes.is_empty() {
+        return String::new();
+    }
+    let mut xml = format!("<t:{container}>");
+    for (name, address) in mailboxes {
+        xml.push_str(&format!(
+            "<t:Attendee>{}</t:Attendee>",
+            mailbox_xml(name.as_deref(), address)
+        ));
     }
     xml.push_str(&format!("</t:{container}>"));
     xml

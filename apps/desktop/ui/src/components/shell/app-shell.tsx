@@ -26,6 +26,7 @@ import { SettingsView } from '@/components/settings/settings-view';
 import { OnboardingView } from '@/components/onboarding/onboarding-view';
 import { GalleryView } from '@/components/dev/gallery';
 import { cn } from '@/lib/utils';
+import { AGENT_MIN_WIDTH, agentPanelMax, clampAgentWidth, useViewportWidth } from '@/lib/panel-limits';
 import { openMessageWindow } from '@/api/windows';
 import { isTauri } from '@/api/native';
 import { mailCommand } from '@/api/client';
@@ -242,6 +243,16 @@ function MailWorkspace({ narrow, medium }: { narrow: boolean; medium: boolean })
       : routeFolderId;
   const readingOff = settings.readingPane === 'off' && Boolean(conversationId);
   const sidebarFlyout = narrow && !sidebarCollapsed;
+  const viewport = useViewportWidth();
+  // Only what sits beside the reader counts against the assistant's room.
+  const agentMax = agentPanelMax({
+    viewport,
+    sidebar: !narrow && !sidebarCollapsed ? sidebarWidth : 0,
+    list: settings.readingPane === 'right' && !readingOff ? listWidth : 0,
+    overlay: medium,
+  });
+  // The saved width is kept as chosen; only what is drawn is limited.
+  const agentShown = clampAgentWidth(agentWidth, agentMax);
 
   useEffect(() => {
     if (narrow && !sidebarCollapsed) setSidebarCollapsed(true);
@@ -298,14 +309,18 @@ function MailWorkspace({ narrow, medium }: { narrow: boolean; medium: boolean })
         )}
 
         {agentOpen ? (
-          <>
-            {!medium ? (
-              <Splitter value={agentWidth} onChange={setAgentWidth} min={340} max={560} defaultValue={400} invert label="Agent panel" />
-            ) : null}
-            <div className={cn(medium && 'absolute inset-y-0 end-0 z-30 shadow-dialog')}>
-              <AgentPanel width={agentWidth} overlay={medium} onClose={() => setAgentOpen(false)} />
-            </div>
-          </>
+          <div className={cn('flex min-h-0 shrink-0', medium && 'absolute inset-y-0 end-0 z-30 shadow-dialog')}>
+            <Splitter
+              value={agentShown}
+              onChange={setAgentWidth}
+              min={AGENT_MIN_WIDTH}
+              max={agentMax}
+              defaultValue={Math.min(400, agentMax)}
+              invert
+              label="Agent panel"
+            />
+            <AgentPanel width={agentShown} overlay={medium} onClose={() => setAgentOpen(false)} />
+          </div>
         ) : null}
       </div>
     </div>

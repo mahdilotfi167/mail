@@ -479,7 +479,11 @@ async fn drive(
                                 let entry = calls.entry(index).or_default();
                                 entry.id = Some(id.clone());
                                 entry.name = Some(name.clone());
-                                send!(AgentEventKind::ToolCallStarted { call_id: id, name });
+                                send!(AgentEventKind::ToolCallStarted {
+                                    message_id: assistant_id.clone(),
+                                    call_id: id,
+                                    name,
+                                });
                             }
                             ModelEvent::ToolCallArgs { index, delta } => {
                                 calls.entry(index).or_default().args.push_str(&delta);

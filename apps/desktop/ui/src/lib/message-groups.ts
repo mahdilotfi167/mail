@@ -17,6 +17,18 @@ export function dateGroup(value: string, t: (key: string) => string, now = new D
 }
 
 /**
+ * The identity of a row in the virtualized list. Measured heights are cached by
+ * this key, so it must belong to the row itself. The library's default is the
+ * row's position, which hands a new message at the top the heights of whatever
+ * row used to sit there and draws rows over each other until they are measured
+ * again.
+ */
+export function rowKey(row: MessageRow | undefined, index: number): string | number {
+  if (!row) return index;
+  return row.type === 'group' ? `g-${row.key}` : row.item.id;
+}
+
+/**
  * Insert a date header whenever the group changes. Header keys are unique even
  * when the same group comes back later in the list, because rows are keyed by
  * them and duplicate keys make a virtualized list reuse and overlap rows.

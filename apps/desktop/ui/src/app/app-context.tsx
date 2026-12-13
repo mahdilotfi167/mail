@@ -24,6 +24,7 @@ import type {
   Task,
 } from '@/api/types';
 import { useBootstrap } from '@/data/hooks';
+import { AGENT_MIN_WIDTH, AGENT_STORED_MAX_WIDTH } from '@/lib/panel-limits';
 import { useSettings } from './settings-context';
 
 export interface Toast {
@@ -148,7 +149,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [lastSelectedIndex, setLastSelectedIndex] = useState<number | null>(null);
   const [agentOpen, setAgentOpen] = usePersistentBool('mailagent:agent-open:v1', true);
-  const [agentWidth, setAgentWidth] = usePersistentNumber('mailagent:agent-width:v1', 400, 340, 560);
+  const [agentWidth, setAgentWidth] = usePersistentNumber('mailagent:agent-width:v1', 400, AGENT_MIN_WIDTH, AGENT_STORED_MAX_WIDTH);
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistentBool('mailagent:sidebar-collapsed:v1', false);
   const [sidebarWidth, setSidebarWidth] = usePersistentNumber('mailagent:sidebar-width:v1', 240, 200, 360);
   const [listWidth, setListWidth] = usePersistentNumber('mailagent:message-list-width:v1', 380, 300, 560);

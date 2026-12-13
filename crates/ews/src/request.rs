@@ -55,9 +55,11 @@ pub fn item_shape(shape: &ItemShape) -> String {
     xml
 }
 
+/// Exchange leaves `FolderClass` out of the default folder shape, so ask for it
+/// by name. Without it a calendar, a contact list and a mail folder look alike.
 pub fn folder_shape(base_shape: BaseShape) -> String {
     format!(
-        r#"<m:FolderShape><t:BaseShape>{}</t:BaseShape></m:FolderShape>"#,
+        r#"<m:FolderShape><t:BaseShape>{}</t:BaseShape><t:AdditionalProperties><t:FieldURI FieldURI="folder:FolderClass"/></t:AdditionalProperties></m:FolderShape>"#,
         base_shape.as_str()
     )
 }
@@ -508,8 +510,30 @@ pub fn create_attachment(parent: &ItemId, attachment: &NewAttachment) -> String 
     )
 }
 
-pub fn meeting_response(id: &ItemId) -> String {
-    item_id(id, true)
+/// Answer a meeting request.
+///
+/// A response is not an operation of its own: Exchange lists `AcceptItem`,
+/// `TentativelyAcceptItem` and `DeclineItem` as items of `CreateItem`, each
+/// pointing at the request it answers through `ReferenceItemId`. The
+/// disposition sends the answer to the organizer and keeps a copy.
+pub fn meeting_response(id: &ItemId, response: MeetingResponse) -> (String, String) {
+    let element = match response {
+        MeetingResponse::Accept => "AcceptItem",
+        MeetingResponse::Tentative => "TentativelyAcceptItem",
+        MeetingResponse::Decline => "DeclineItem",
+    };
+    let change_key = id
+        .change_key
+        .as_ref()
+        .map(|key| format!(r#" ChangeKey="{}""#, xml_escape(key.as_str())))
+        .unwrap_or_default();
+    (
+        r#" MessageDisposition="SendAndSaveCopy""#.to_owned(),
+        format!(
+            r#"<m:Items><t:{element}><t:ReferenceItemId Id="{}"{change_key}/></t:{element}></m:Items>"#,
+            xml_escape(&id.id)
+        ),
+    )
 }
 
 pub fn create_folder(parent: FolderRef<'_>, name: &str) -> String {
@@ -891,6 +915,51 @@ mod conversation_shape_tests {
             xml.contains(r#"<t:FieldURI FieldURI="item:DateTimeReceived"/>"#),
             "sync must ask Exchange for DateTimeReceived: {xml}"
         );
+    }
+
+    #[test]
+    fn a_meeting_answer_is_a_create_item_with_a_reference_to_the_request() {
+        let id = ItemId::with_change_key("req-1", "ck&1");
+        for (response, element) in [
+            (MeetingResponse::Accept, "AcceptItem"),
+            (MeetingResponse::Tentative, "TentativelyAcceptItem"),
+            (MeetingResponse::Decline, "DeclineItem"),
+        ] {
+            let (attrs, body) = meeting_response(&id, response);
+            assert_eq!(attrs, r#" MessageDisposition="SendAndSaveCopy""#);
+            assert_eq!(
+                body,
+                format!(
+                    r#"<m:Items><t:{element}><t:ReferenceItemId Id="req-1" ChangeKey="ck&amp;1"/></t:{element}></m:Items>"#
+                )
+            );
+        }
+        let (_, bare) = meeting_response(&ItemId::new("req-2"), MeetingResponse::Accept);
+        assert!(bare.contains(r#"<t:ReferenceItemId Id="req-2"/>"#));
+    }
+
+    #[test]
+    fn the_sync_feed_asks_for_every_property_so_meeting_messages_keep_their_sender() {
+        let xml = sync_folder_items(
+            FolderRef::distinguished("inbox"),
+            None,
+            &ItemShape::sync_feed(),
+        );
+        assert!(xml.contains("<t:BaseShape>AllProperties</t:BaseShape>"));
+        assert!(xml.contains("item:ConversationId"));
+        assert!(xml.contains("item:DateTimeReceived"));
+        assert_eq!(xml.matches("item:ConversationId").count(), 1, "no duplicate property");
+    }
+
+    #[test]
+    fn folder_requests_name_the_folder_class_because_the_default_shape_omits_it() {
+        for xml in [
+            get_folder(FolderRef::distinguished("inbox")),
+            find_folder(FolderRef::distinguished("msgfolderroot"), Traversal::Deep),
+            sync_folder_hierarchy(None),
+        ] {
+            assert!(xml.contains(r#"FieldURI="folder:FolderClass""#), "{xml}");
+        }
     }
 
     #[test]

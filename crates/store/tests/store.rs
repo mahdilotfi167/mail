@@ -693,6 +693,64 @@ fn detail_write_is_rejected_after_a_newer_sync() {
 }
 
 #[test]
+fn a_row_without_a_sender_accepts_the_one_the_detail_fetch_found() {
+    let (_directory, store) = temp_store();
+    let mut current = item("i1", "inbox", "subject", 10);
+    current.change_key = Some("k1".to_string());
+    current.sender = None;
+    store.upsert_item(&current).expect("seed item");
+
+    let mut fetched = current.clone();
+    fetched.sender = Some(Participant {
+        name: Some("Dan Park".to_string()),
+        address: "dpark@example.com".to_string(),
+    });
+    let body = MessageBody {
+        item_id: "i1".to_string(),
+        text: Some("body".to_string()),
+        version: 4,
+        fetched_at: 1,
+        ..MessageBody::default()
+    };
+    assert!(
+        store
+            .put_details_if_current(Some("k1"), &fetched, &body, &[])
+            .expect("detail write"),
+        "a missing sender is not a conflicting edit"
+    );
+    let row = store.get_item("i1").unwrap().unwrap();
+    assert_eq!(row.sender.unwrap().address, "dpark@example.com");
+    assert!(store.get_body("i1").unwrap().is_some());
+
+    // A different sender than the one already known is still a real change.
+    let mut other = fetched.clone();
+    other.sender = Some(Participant {
+        name: None,
+        address: "someone-else@example.com".to_string(),
+    });
+    assert!(
+        !store
+            .put_details_if_current(Some("k1"), &other, &body, &[])
+            .expect("conflicting write")
+    );
+}
+
+#[test]
+fn deleting_a_folders_items_keeps_the_folder_and_other_folders() {
+    let (_directory, store) = temp_store();
+    store.upsert_item(&item("a", "calendar", "event", 1)).unwrap();
+    store.upsert_item(&item("b", "calendar", "event two", 2)).unwrap();
+    store.upsert_item(&item("c", "inbox", "mail", 3)).unwrap();
+    assert_eq!(store.delete_folder_items("calendar").unwrap(), 2);
+    assert_eq!(store.delete_folder_items("calendar").unwrap(), 0);
+    assert!(store.get_item("a").unwrap().is_none());
+    assert!(store.get_item("c").unwrap().is_some());
+    let found = store.search(&SearchQuery::text("event")).unwrap();
+    assert!(found.hits.is_empty(), "removed rows leave the search index too");
+    assert_eq!(store.search(&SearchQuery::text("mail")).unwrap().hits.len(), 1);
+}
+
+#[test]
 fn sync_cursors_and_outbox_survive_reopen() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join("mail.db");
@@ -720,6 +778,29 @@ fn sync_cursors_and_outbox_survive_reopen() {
     assert_eq!(entry.created_at, 10);
 
     assert_eq!(store.clear_all_sync_cursors().unwrap(), 1);
+    assert!(store.get_sync_cursor(&scope).unwrap().is_none());
+}
+
+#[test]
+fn one_time_markers_persist_and_survive_a_cursor_reset() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("mail.db");
+    let scope = SyncScope::folder("inbox");
+    {
+        let store = Store::open(&path, &key()).unwrap();
+        assert!(!store.has_marker("job:inbox").unwrap());
+        store.set_marker("job:inbox", 5).unwrap();
+        store.set_marker("job:inbox", 6).unwrap();
+        store.set_sync_cursor(&scope, "state", 7).unwrap();
+        assert!(store.has_marker("job:inbox").unwrap());
+        assert!(!store.has_marker("job:other").unwrap());
+        // A marker is not a cursor: it is not counted, and a full cursor reset
+        // keeps it, so a finished job does not run again.
+        assert_eq!(store.clear_all_sync_cursors().unwrap(), 1);
+        assert!(store.has_marker("job:inbox").unwrap());
+    }
+    let store = Store::open(&path, &key()).unwrap();
+    assert!(store.has_marker("job:inbox").unwrap());
     assert!(store.get_sync_cursor(&scope).unwrap().is_none());
 }
 

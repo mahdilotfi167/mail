@@ -13,11 +13,14 @@ export function ChatMessage({
   onRetry,
   onApprovalReview,
   approvalState,
+  streaming = false,
 }: {
   message: AgentMessage;
   onRetry?: () => void;
   onApprovalReview?: (approvalId: string) => void;
   approvalState?: 'pending' | 'approved' | 'denied';
+  /** This message is still being written. Only its last part is growing. */
+  streaming?: boolean;
 }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
@@ -40,7 +43,8 @@ export function ChatMessage({
   return (
     <article className="group/message space-y-2">
       {message.parts.map((part, index) => {
-        if (part.type === 'reasoning') return <Reasoning key={`r-${index}`} text={part.text} durationMs={part.durationMs} />;
+        const growing = streaming && index === message.parts.length - 1;
+        if (part.type === 'reasoning') return <Reasoning key={`r-${index}`} text={part.text} durationMs={part.durationMs} streaming={growing} />;
         if (part.type === 'tool') return <ToolLine key={part.tool.id} tool={part.tool} />;
         if (part.type === 'approval') {
           if (approvalState === 'pending' || approvalState === undefined) {
@@ -67,12 +71,12 @@ export function ChatMessage({
           );
         }
         return (
-          <div key={`t-${index}`} className="space-y-2 text-sm leading-relaxed text-content-default-primary">
-            <Markdown text={part.text} />
+          <div key={`t-${index}`} className="text-base leading-relaxed text-content-default-primary">
+            <Markdown streaming={growing}>{part.text}</Markdown>
           </div>
         );
       })}
-      {text ? (
+      {text && !streaming ? (
         <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/message:opacity-100">
           <Button
             variant="ghost"

@@ -41,6 +41,17 @@ impl RuntimeState {
     #[cfg(not(feature = "app-runtime"))]
     pub async fn restore_session(&self) {}
 
+    /// Route live assistant steps to the webview.
+    #[cfg(feature = "app-runtime")]
+    pub fn set_live_sink(
+        &self,
+        sink: std::sync::Arc<dyn mail_agent_app_runtime::agent_service::LiveSink>,
+    ) {
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime.set_live_sink(sink);
+        }
+    }
+
     #[cfg(feature = "app-runtime")]
     pub fn set_app_active(&self, active: bool) {
         if let Some(runtime) = self.runtime.as_ref() {

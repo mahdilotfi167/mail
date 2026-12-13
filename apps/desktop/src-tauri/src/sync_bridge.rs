@@ -172,6 +172,13 @@ fn emit(
     changed_folders: &[String],
     new_count: usize,
 ) {
+    if std::env::var("MAIL_AGENT_SYNC_LOG").is_ok_and(|value| value == "1") {
+        eprintln!(
+            "[sync {}] ui-event: status={status} changed_folders={} new={new_count}",
+            now_ms(),
+            changed_folders.len()
+        );
+    }
     let payload = SyncPayload {
         status,
         last_synced_at,

@@ -79,7 +79,25 @@ pub struct ItemRecord {
     pub reminder_minutes: Option<u32>,
     pub required_attendees: Vec<(Option<String>, String)>,
     pub optional_attendees: Vec<(Option<String>, String)>,
+    /// For a meeting message: the answer recorded for the mailbox owner, as
+    /// Exchange names it (`NoResponseReceived`, `Accept`, `Tentative`,
+    /// `Decline`) or, on a reply, the replier's answer.
+    pub meeting_response: Option<String>,
+    pub meeting_conflicts: u32,
+    pub meeting_online: bool,
+    pub meeting_out_of_date: bool,
+    pub meeting_time_zone: Option<String>,
     pub deleted: bool,
+}
+
+/// An answer to a meeting request that a client sent through `CreateItem`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeetingAnswer {
+    pub request_id: String,
+    /// `AcceptItem`, `TentativelyAcceptItem` or `DeclineItem`.
+    pub element: String,
+    pub change_key: Option<String>,
+    pub disposition: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +153,7 @@ pub struct RoomListRecord {
 
 #[derive(Debug, Clone)]
 pub struct Mailbox {
+    pub meeting_answers: Vec<MeetingAnswer>,
     pub folders: BTreeMap<String, FolderRecord>,
     pub items: BTreeMap<String, ItemRecord>,
     pub attachments: BTreeMap<String, AttachmentRecord>,
@@ -161,6 +180,7 @@ impl Default for Mailbox {
 impl Mailbox {
     pub fn empty() -> Self {
         Self {
+            meeting_answers: Vec::new(),
             folders: BTreeMap::new(),
             items: BTreeMap::new(),
             attachments: BTreeMap::new(),
@@ -542,6 +562,11 @@ impl Mailbox {
             reminder_minutes: None,
             required_attendees: Vec::new(),
             optional_attendees: Vec::new(),
+            meeting_response: None,
+            meeting_conflicts: 0,
+            meeting_online: false,
+            meeting_out_of_date: false,
+            meeting_time_zone: None,
             deleted: false,
         }
     }

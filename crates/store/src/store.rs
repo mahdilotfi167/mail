@@ -317,6 +317,21 @@ impl Store {
         Ok(items)
     }
 
+    /// Remove every stored item of a folder, keeping the folder row. Returns how
+    /// many were removed.
+    pub fn delete_folder_items(&self, folder_id: &str) -> StoreResult<u32> {
+        let mut guard = self.lock()?;
+        let transaction = guard.transaction()?;
+        transaction.execute(
+            "DELETE FROM item_fts WHERE rowid IN \
+             (SELECT rowid FROM items WHERE folder_id = ?1)",
+            [folder_id],
+        )?;
+        let removed = transaction.execute("DELETE FROM items WHERE folder_id = ?1", [folder_id])?;
+        transaction.commit()?;
+        Ok(removed as u32)
+    }
+
     pub fn delete_item(&self, id: &str) -> StoreResult<bool> {
         let mut guard = self.lock()?;
         let transaction = guard.transaction()?;
@@ -390,7 +405,11 @@ impl Store {
             && current.received_at == item.received_at
             && current.subject == item.subject
             && current.conversation_id == item.conversation_id
-            && current.sender == item.sender
+            // A row that never learned its sender accepts the one the detail
+            // fetch found. Treating that as a concurrent edit would refuse the
+            // write on every retry and the message could never be opened. A
+            // sender that differs from a known one is still a real change.
+            && (current.sender.is_none() || current.sender == item.sender)
             && current.change_key == item.change_key;
         if !same_revision {
             return Ok(false);
@@ -612,6 +631,39 @@ impl Store {
         })
     }
 
+    /// Whether a one-time job has been recorded as done. Markers live beside the
+    /// cursors, so they are kept and dropped with the same account database.
+    pub fn has_marker(&self, name: &str) -> StoreResult<bool> {
+        let connection = self.lock()?;
+        Ok(connection
+            .query_row(
+                "SELECT 1 FROM sync_state WHERE kind = 'marker' AND scope_id = ?1",
+                params![name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn set_marker(&self, name: &str, now: i64) -> StoreResult<()> {
+        let connection = self.lock()?;
+        connection.execute(
+            "INSERT INTO sync_state (kind, scope_id, state, updated_at) \
+             VALUES ('marker', ?1, 'done', ?2) \
+             ON CONFLICT(kind, scope_id) DO UPDATE SET updated_at = excluded.updated_at",
+            params![name, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_marker(&self, name: &str) -> StoreResult<bool> {
+        let connection = self.lock()?;
+        Ok(connection.execute(
+            "DELETE FROM sync_state WHERE kind = 'marker' AND scope_id = ?1",
+            params![name],
+        )? > 0)
+    }
+
     pub fn clear_sync_cursor(&self, scope: &SyncScope) -> StoreResult<bool> {
         let connection = self.lock()?;
         let (kind, scope_id) = (scope.kind(), scope.scope_id());
@@ -625,7 +677,7 @@ impl Store {
     /// performs a full enumeration for every scope.
     pub fn clear_all_sync_cursors(&self) -> StoreResult<usize> {
         let connection = self.lock()?;
-        Ok(connection.execute("DELETE FROM sync_state", [])?)
+        Ok(connection.execute("DELETE FROM sync_state WHERE kind != 'marker'", [])?)
     }
 
     /// Apply all changes and the next cursor in one transaction.

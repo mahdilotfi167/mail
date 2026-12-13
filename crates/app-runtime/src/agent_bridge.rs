@@ -313,10 +313,12 @@ impl MailReadProvider for LocalMailReads {
     }
 
     async fn read_conversation(&self, id: &str) -> Result<Vec<MailBody>, ReadError> {
-        let items = self
-            .store
-            .list_conversation_items(id)
-            .map_err(|_| Self::read_failed())?;
+        let items = crate::mail_items_only(
+            &self.store,
+            self.store
+                .list_conversation_items(id)
+                .map_err(|_| Self::read_failed())?,
+        );
         let start = items.len().saturating_sub(MAX_CONVERSATION_READ);
         let mut messages = Vec::with_capacity(items.len() - start);
         for item in &items[start..] {
