@@ -1,0 +1,11 @@
+{
+  "accountId": "acc-1",
+  "to": [{ "name": "Sender Name", "email": "sender@example.test", "directory": true, "external": false, "title": "T", "company": "C", "id": "p-1" }],
+  "cc": [],
+  "bcc": [],
+  "subject": "RE: Contract",
+  "body": "Reply prefix",
+  "attachments": [],
+  "replyTo": "message-1",
+  "kind": "reply"
+}

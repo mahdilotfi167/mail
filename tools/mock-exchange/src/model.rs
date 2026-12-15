@@ -87,6 +87,12 @@ pub struct ItemRecord {
     pub meeting_online: bool,
     pub meeting_out_of_date: bool,
     pub meeting_time_zone: Option<String>,
+    /// What names the meeting. Absent models a server that does not say.
+    pub meeting_uid: Option<String>,
+    pub meeting_recurrence_id: Option<String>,
+    pub meeting_calendar_item_type: Option<String>,
+    pub meeting_sequence: Option<i64>,
+    pub meeting_stamp: Option<String>,
     pub deleted: bool,
 }
 
@@ -567,6 +573,11 @@ impl Mailbox {
             meeting_online: false,
             meeting_out_of_date: false,
             meeting_time_zone: None,
+            meeting_uid: None,
+            meeting_recurrence_id: None,
+            meeting_calendar_item_type: None,
+            meeting_sequence: None,
+            meeting_stamp: None,
             deleted: false,
         }
     }

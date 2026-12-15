@@ -34,7 +34,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
 import { AiBlock } from '@/components/ai/ai-block';
 import { ProviderChip } from '@/components/ai/provider-chip';
 import { AttachmentTile } from '@/components/mail/attachment-tile';
-import { RecipientField } from './recipient-field';
+import { RecipientField, validRecipientAddress } from './recipient-field';
 
 const AI_ACTIONS = [
   'Improve writing',
@@ -49,11 +49,13 @@ const AI_ACTIONS = [
 
 export function Composer({
   initial,
+  originalText,
   inline = false,
   onClose,
   standalone = false,
 }: {
   initial: ComposerDraft;
+  originalText?: string;
   inline?: boolean;
   onClose: () => void;
   standalone?: boolean;
@@ -74,25 +76,58 @@ export function Composer({
   const [aiPreview, setAiPreview] = useState<{ before: string; after: string; label: string } | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string>();
+  const [recipientPending, setRecipientPending] = useState<string[]>([]);
+  const sendingRef = useRef(false);
+  const recovery = useRef(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const saveTimer = useRef<number | null>(null);
   const dirty = useRef(false);
+  // The server's id for this draft once it has been saved. Every later autosave
+  // and the send itself carry it, so one composer is one draft and a sent
+  // message does not leave a copy of itself in Drafts.
+  const draftId = useRef<string | undefined>(initial.id);
+  const sent = useRef(false);
+  const saveChain = useRef<Promise<unknown>>(Promise.resolve());
 
-  const account = accounts.find((item) => item.id === (draft.accountId || activeAccountId)) ?? accounts[0];
-  const hasContent = draft.to.length > 0 || draft.subject.trim().length > 0 || draft.body.trim().length > 0 || draft.attachments.length > 0;
+  const isResponse = !!draft.replyTo;
+  const lockedAccount = isResponse || !!draftId.current;
+  const account = accounts.find((item) => item.id === (draft.accountId || activeAccountId)) ?? (lockedAccount ? undefined : accounts[0]);
+  const recipients = [...draft.to, ...draft.cc, ...draft.bcc];
+  const hasContent = recipients.length > 0 || draft.subject.trim().length > 0 || draft.body.trim().length > 0 || draft.attachments.length > 0;
+
+  const stopForRecovery = (reason: string) => {
+    recovery.current = true;
+    setSaving(false);
+    setCheck(null);
+    setSendError(`${t(reason)} ${t('Send and autosave are blocked. Check Sent Items and Drafts in Outlook. A missing Sent copy does not prove the message was not sent. Copy any unsaved edits before closing; do not resend while the outcome is uncertain.')}`);
+  };
 
   useEffect(() => {
-    if (!dirty.current) return;
+    if (!dirty.current || isResponse || recovery.current || sent.current) return;
     setSaving(true);
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
-      void actions.saveDraft.mutateAsync(draft).then(
-        () => {
+      // One save at a time: a second save that started before the first one
+      // returned its id would create a second draft.
+      saveChain.current = saveChain.current.then(async () => {
+        if (sent.current || sendingRef.current || recovery.current) return;
+        try {
+          const saved = await actions.saveDraft.mutateAsync({ ...draft, id: draftId.current });
           setSaving(false);
-          setSavedAt(new Date());
-        },
-        () => setSaving(false),
-      );
+          if (saved?.status === 'confirmed' && typeof saved.draftId === 'string' && saved.draftId.length > 0) {
+            draftId.current = saved.draftId;
+            setSavedAt(new Date());
+          } else if (saved?.status === 'rejected' && typeof saved.error === 'string') {
+            setSavedAt(null);
+          } else {
+            stopForRecovery((saved?.status === 'unknown' || saved?.status === 'blocked') && typeof saved.error === 'string'
+              ? saved.error : 'The draft save was not confirmed.');
+          }
+        } catch {
+          stopForRecovery('The draft save was not confirmed.');
+        }
+      });
     }, 900);
     return () => {
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
@@ -103,6 +138,7 @@ export function Composer({
   }, [draft]);
 
   const update = (patch: Partial<ComposerDraft>) => {
+    if (sendingRef.current) return;
     dirty.current = true;
     setDraft((current) => ({ ...current, ...patch }));
   };
@@ -135,11 +171,21 @@ export function Composer({
     setAiPreview({ before, after, label });
   };
 
+  const recipientError = recipientPending.length > 0 ? 'Finish entering the recipient addresses before sending.'
+    : recipients.length === 0 ? 'Add at least one recipient.'
+    : recipients.some((person) => !validRecipientAddress(person.email)) ? "One of the recipient addresses isn't valid."
+    : undefined;
+
   const preSend = () => {
+    if (sendingRef.current || sent.current || recovery.current) return;
+    if (recipientError) {
+      setSendError(t(recipientError));
+      return;
+    }
     const problems: string[] = [];
     if (!draft.subject.trim()) problems.push(t('The subject is empty.'));
     if (/(attached|attachment|پیوست)/i.test(draft.body) && draft.attachments.length === 0) problems.push(t('You mentioned an attachment, but none is attached.'));
-    const external = [...draft.to, ...draft.cc, ...draft.bcc].some((person) => !person.email.toLowerCase().endsWith('@bluteam.ir'));
+    const external = recipients.some((person) => !person.email.toLowerCase().endsWith('@bluteam.ir'));
     if (external && settings.warnExternal) problems.push(t('This message has external recipients.'));
     if (problems.length > 0) {
       setCheck(problems);
@@ -149,40 +195,78 @@ export function Composer({
   };
 
   const send = async () => {
+    // Never a second send while one is in flight or after one went through.
+    if (sendingRef.current || sent.current || recovery.current) return;
+    if (recipientError) {
+      setSendError(t(recipientError));
+      return;
+    }
+    sendingRef.current = true;
+    setSendError(undefined);
     setCheck(null);
     setSending(true);
+    setSaving(false);
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
     try {
-      const response = await actions.send.mutateAsync(draft);
-      toast(t('Sending… Undo'), {
-        actionLabel: t('Undo'),
-        action: () => toast(t('Message sent.')),
-      });
-      void response;
+      // Let a save that is already running finish first, so the send carries
+      // the draft's id instead of racing it into a second copy.
+      await saveChain.current;
+      if (recovery.current) return;
+      const response = await actions.send.mutateAsync({ ...draft, id: draftId.current });
+      if (response?.status === 'rejected' && typeof response.error === 'string') {
+        setSendError(`${response.error} ${t('Nothing was sent by this attempt. Unsaved edits are still in this window; copy them before closing.')}`);
+        return;
+      }
+      if (response?.status !== 'confirmed' || (response.messageId !== null && typeof response.messageId !== 'string')
+        || !Number.isFinite(response.undoSeconds) || response.undoSeconds < 0) {
+        stopForRecovery((response?.status === 'unknown' || response?.status === 'blocked') && typeof response.error === 'string'
+          ? response.error : 'The send outcome is unknown.');
+        return;
+      }
+      // The server confirmed the send. Nothing below may report a failure or
+      // keep the composer open, or the user would send the same message again.
+      sent.current = true;
+      if (typeof response.receipt === 'string') {
+        void actions.acknowledgeSend(draft.accountId, response.receipt).catch(() => { /* Keep the native guard. */ });
+      }
+      const undoable = response.undoSeconds > 0;
+      toast(undoable ? t('Sending… Undo') : t('Message sent.'), undoable ? { actionLabel: t('Undo'), action: () => toast(t('Message sent.')) } : undefined);
       onClose();
-    } catch (error) {
-      toast(error instanceof Error ? error.message : t('Something went wrong.'), { tone: 'negative' });
+    } catch {
+      // An IPC rejection is not a definitive rejection by Exchange.
+      if (!sent.current) stopForRecovery('The send outcome is unknown.');
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
 
   const discard = () => {
+    if (sendingRef.current) return;
     if (hasContent) setDiscardOpen(true);
     else onClose();
   };
 
   const popOut = async () => {
-    const opened = await openComposerWindow({ draft });
+    if (sendingRef.current || recovery.current || isResponse) return;
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    await saveChain.current;
+    if (sendingRef.current || recovery.current || sent.current) return;
+    const opened = await openComposerWindow({ draft: { ...draft, id: draftId.current } });
     if (opened) onClose();
     else toast(t('This action is not available right now.'), { tone: 'negative' });
   };
 
   useAction('send', () => { preSend(); return true; }, { when: ['composer'] });
   useAction('dismiss', () => { discard(); return true; }, { when: ['composer'] });
+  const responseLabel = draft.kind === 'forward' ? 'Forward' : draft.kind === 'reply-all' ? 'Reply all' : 'Reply';
+  const trackRecipient = (role: string, pending: boolean) => setRecipientPending((current) => pending
+    ? current.includes(role) ? current : [...current, role]
+    : current.filter((entry) => entry !== role));
 
   return (
     <section
-      aria-label={t('New message')}
+      aria-label={t(isResponse ? responseLabel : 'New message')}
       data-composer
       onDragOver={(event) => {
         event.preventDefault();
@@ -207,9 +291,9 @@ export function Composer({
       ) : null}
 
       <header className="flex h-12 shrink-0 items-center gap-2 border-b border-border-default-secondary px-3">
-        <span className="text-sm font-medium">{t(inline ? 'Reply' : 'New message')}</span>
+        <span className="text-sm font-medium">{t(isResponse ? responseLabel : inline ? 'Reply' : 'New message')}</span>
         <div className="ms-auto flex items-center gap-1">
-          {inline ? <Button variant="ghost" size="sm" onClick={() => void popOut()}>{t('Pop out')}</Button> : null}
+          {inline && !isResponse ? <Button variant="ghost" size="sm" disabled={sending || recovery.current} onClick={() => void popOut()}>{t('Pop out')}</Button> : null}
           <IconButton label={t('Discard')} size="sm" onClick={discard}><X /></IconButton>
         </div>
       </header>
@@ -217,7 +301,7 @@ export function Composer({
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="flex min-h-9 items-center gap-2 border-b border-border-default-secondary px-3 py-1.5">
           <span className="w-16 shrink-0 text-sm text-content-default-secondary">{t('From')}</span>
-          <DropdownMenu>
+          {lockedAccount ? <span className="text-sm">{account?.email ?? draft.accountId}</span> : <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <button type="button" className="inline-flex h-6 items-center gap-1.5 rounded-md px-1 text-sm hover:bg-surface-hover">
                 {account ? <Avatar name={account.displayName} email={account.email} size={18} /> : null}
@@ -232,11 +316,13 @@ export function Composer({
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>
-          </DropdownMenu>
+          </DropdownMenu>}
         </div>
-        <RecipientField id="composer-to" label="To" value={draft.to} onChange={(to) => update({ to })} autoFocus />
-        {ccOpen ? <RecipientField id="composer-cc" label="Cc" value={draft.cc} onChange={(cc) => update({ cc })} /> : null}
-        {bccOpen ? <RecipientField id="composer-bcc" label="Bcc" value={draft.bcc} onChange={(bcc) => update({ bcc })} /> : null}
+        <fieldset disabled={sending}>
+          <RecipientField id="composer-to" label="To" value={draft.to} onChange={(to) => update({ to })} onPendingChange={(pending) => trackRecipient('to', pending)} autoFocus />
+          {ccOpen ? <RecipientField id="composer-cc" label="Cc" value={draft.cc} onChange={(cc) => update({ cc })} onPendingChange={(pending) => trackRecipient('cc', pending)} /> : null}
+          {bccOpen ? <RecipientField id="composer-bcc" label="Bcc" value={draft.bcc} onChange={(bcc) => update({ bcc })} onPendingChange={(pending) => trackRecipient('bcc', pending)} /> : null}
+        </fieldset>
         <div className="flex items-center gap-2 border-b border-border-default-secondary px-3 py-1">
           {!ccOpen ? <Button variant="ghost" size="sm" className="h-6 px-1 text-2xs" onClick={() => setCcOpen(true)}>{t('Add Cc')}</Button> : null}
           {!bccOpen ? <Button variant="ghost" size="sm" className="h-6 px-1 text-2xs" onClick={() => setBccOpen(true)}>{t('Add Bcc')}</Button> : null}
@@ -247,6 +333,7 @@ export function Composer({
             id="composer-subject"
             bare
             value={draft.subject}
+            disabled={sending}
             onChange={(event) => update({ subject: event.target.value })}
             dir="auto"
             placeholder={t('Add a subject')}
@@ -310,6 +397,7 @@ export function Composer({
           <Textarea
             bare
             value={draft.body}
+            disabled={sending}
             onChange={(event) => update({ body: event.target.value })}
             dir="auto"
             placeholder={t('Write your message…')}
@@ -317,6 +405,13 @@ export function Composer({
           />
           <div className="mt-2 border-t border-border-default-secondary pt-2 text-xs text-content-default-secondary">-- {t('Signature')}</div>
         </div>
+
+        {isResponse ? (
+          <div className="border-t border-border-default-secondary px-4 py-3 text-sm text-content-default-secondary">
+            {t('Exchange will quote the original message.')}
+            {originalText ? <details className="mt-1"><summary>{t('Original message')}</summary><blockquote dir="auto" className="whitespace-pre-wrap">{originalText}</blockquote></details> : null}
+          </div>
+        ) : null}
 
         {draft.attachments.length > 0 ? (
           <div className="flex flex-wrap gap-2 border-t border-border-default-secondary px-3 py-2">
@@ -330,24 +425,25 @@ export function Composer({
         ) : null}
       </div>
 
+      {sendError ? <p role="alert" className="px-3 py-2 text-sm text-content-negative-primary">{sendError}</p> : null}
       <footer className="flex min-h-12 shrink-0 items-center gap-2 border-t border-border-default-secondary px-3 py-2">
         <div className="inline-flex">
-          <Button variant="primary" size="lg" disabled={sending} onClick={preSend} className="rounded-e-none">
+          <Button variant="primary" size="lg" disabled={sending || recovery.current} onClick={preSend} className={cn(!isResponse && 'rounded-e-none')}>
             {sending ? t('Sending…') : t('Send')}
           </Button>
-          <DropdownMenu>
+          {!isResponse ? <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="primary" size="lg" className="rounded-s-none border-s border-black/10 px-1.5"><ChevronDown className="size-3.5" /></Button>
+              <Button variant="primary" size="lg" disabled={sending || recovery.current} aria-label={t('Send options')} className="rounded-s-none border-s border-black/10 px-1.5"><ChevronDown className="size-3.5" /></Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start">
               <DropdownMenuItem onSelect={() => toast(t('Send later…'))}>{t('Send later…')}</DropdownMenuItem>
               <DropdownMenuItem onSelect={() => void send()}>{t('Send and archive')}</DropdownMenuItem>
             </DropdownMenuContent>
-          </DropdownMenu>
+          </DropdownMenu> : null}
         </div>
         <Button variant="ghost" size="sm" onClick={discard}>{t('Discard')}</Button>
         <span className="ms-auto flex items-center gap-2 text-2xs text-content-default-secondary">
-          {saving ? t('Saving') : savedAt ? t('Saved {time}', { time: time(savedAt) }) : draft.body ? t('Saved just now') : null}
+          {recovery.current ? t('Autosave paused') : isResponse ? t('Not saved before Send') : saving ? t('Saving') : savedAt ? t('Saved {time}', { time: time(savedAt) }) : null}
           <ProviderChip provider={provider} compact />
         </span>
         <input ref={fileRef} type="file" multiple hidden onChange={(event) => addFiles(event.target.files)} aria-label={t('Add attachment')} />
@@ -355,7 +451,7 @@ export function Composer({
 
       <Dialog open={discardOpen} onOpenChange={setDiscardOpen}>
         <DialogContent width={420}>
-          <DialogHeader title={t('Keep draft?')} onClose={() => setDiscardOpen(false)} closeLabel={t('Close')} />
+          <DialogHeader title={t(isResponse ? 'Discard this composition?' : 'Keep draft?')} onClose={() => setDiscardOpen(false)} closeLabel={t('Close')} />
           <DialogFooter>
             <Button variant="ghost" onClick={() => { setDiscardOpen(false); onClose(); }}>{t('Discard')}</Button>
             <Button variant="secondary" onClick={() => setDiscardOpen(false)}>{t('Keep')}</Button>

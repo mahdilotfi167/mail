@@ -46,3 +46,24 @@ export function buildRows(items: ConversationSummary[], t: (key: string) => stri
   }
   return rows;
 }
+
+/**
+ * The date header that should stay pinned at the top of the list: the last
+ * header at or above the first visible row. `undefined` before the first one.
+ */
+export function activeStickyIndex(rows: readonly MessageRow[], startIndex: number): number | undefined {
+  for (let index = Math.min(startIndex, rows.length - 1); index >= 0; index -= 1) {
+    if (rows[index]?.type === 'group') return index;
+  }
+  return undefined;
+}
+
+/**
+ * The rows to render for a visible range. The pinned header is always included,
+ * even when it has scrolled far above the window, because a sticky element
+ * only works while it is in the DOM. Indexes stay sorted and unique.
+ */
+export function withStickyIndex(indexes: readonly number[], sticky: number | undefined): number[] {
+  if (sticky === undefined || indexes.includes(sticky)) return [...indexes];
+  return [sticky, ...indexes].sort((a, b) => a - b);
+}

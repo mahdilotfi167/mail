@@ -38,16 +38,14 @@ describe('message row action buttons', () => {
     expect(buttonIn(rowOf(container, 'c-budget'), 'Mark read')).toBeInTheDocument();
   });
 
-  it('"Flag" flags the message and shows the flag on the row', async () => {
+  it('shows the flag and offers its opposite action after an item update', async () => {
     const container = await ready('c-meeting');
-    const before = within(rowOf(container, 'c-meeting')).queryByLabelText('Flagged') !== null;
-
-    fireEvent.click(buttonIn(rowOf(container, 'c-meeting'), 'Flag'));
-
-    await waitFor(() => {
-      const after = within(rowOf(container, 'c-meeting')).queryByLabelText('Flagged') !== null;
-      expect(after).toBe(!before);
-    });
+    const row = () => rowOf(container, 'c-meeting');
+    expect(within(row()).getByLabelText('Flagged')).toBeInTheDocument();
+    fireEvent.click(buttonIn(row(), 'Clear flag'));
+    await waitFor(() => expect(within(row()).queryByLabelText('Flagged')).not.toBeInTheDocument());
+    fireEvent.click(buttonIn(row(), 'Flag'));
+    await waitFor(() => expect(within(row()).getByLabelText('Flagged')).toBeInTheDocument());
   });
 
   it('"Delete" removes the message from the inbox and confirms with a toast', async () => {

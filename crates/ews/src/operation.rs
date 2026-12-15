@@ -19,6 +19,7 @@ pub enum Operation {
     CreateAttachment,
     CreateFolder,
     UpdateFolder,
+    DeleteFolder,
     MoveFolder,
     GetUserOofSettings,
     SetUserOofSettings,
@@ -52,6 +53,7 @@ impl Operation {
             Self::CreateAttachment => "CreateAttachment",
             Self::CreateFolder => "CreateFolder",
             Self::UpdateFolder => "UpdateFolder",
+            Self::DeleteFolder => "DeleteFolder",
             Self::MoveFolder => "MoveFolder",
             Self::GetUserOofSettings => "GetUserOofSettings",
             Self::SetUserOofSettings => "SetUserOofSettings",
@@ -86,6 +88,7 @@ impl Operation {
                 | Self::CreateAttachment
                 | Self::CreateFolder
                 | Self::UpdateFolder
+                | Self::DeleteFolder
                 | Self::MoveFolder
                 | Self::SetUserOofSettings
                 | Self::UpdateInboxRules

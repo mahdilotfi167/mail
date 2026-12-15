@@ -87,6 +87,21 @@ impl MailError {
         }
     }
 
+    /// A read the server refused because of a property it does not accept. The
+    /// request ran no further, so the same read may be repeated without it.
+    pub fn is_property_rejection(&self) -> bool {
+        matches!(
+            self.ews_code(),
+            Some(
+                "ErrorInvalidPropertyRequest"
+                    | "ErrorInvalidPropertyForOperation"
+                    | "ErrorInvalidProperty"
+                    | "ErrorSchemaValidation"
+                    | "ErrorInvalidRequest"
+            )
+        )
+    }
+
     pub fn ews_code(&self) -> Option<&str> {
         match self {
             Self::Ews { code, .. } => Some(code),

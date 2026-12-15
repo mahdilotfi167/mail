@@ -188,6 +188,32 @@ pub fn ensure_success(parsed: &ParsedResponse) -> Result<(), MailError> {
     Ok(())
 }
 
+/// A checked envelope for a single-item write. Verify the operation and shape
+/// before interpreting a response class as either success or rejection.
+pub(crate) fn exact_item_response<'a>(root: &'a XmlNode, operation: &str) -> Result<&'a XmlNode, MailError> {
+    let response = format!("{operation}Response");
+    let Some([message]) = (root.name == "Envelope").then_some(root)
+        .and_then(|root| root.child("Body"))
+        .and_then(|body| match body.children.as_slice() {
+            [only] if only.name == response => Some(only),
+            _ => None,
+        })
+        .and_then(|response| response.child("ResponseMessages"))
+        .map(|messages| messages.children.as_slice())
+    else {
+        return Err(MailError::Missing("one item response message"));
+    };
+    let codes: Vec<_> = message.children_named("ResponseCode").collect();
+    if message.name != format!("{operation}ResponseMessage")
+        || message.attr("ResponseClass").is_none()
+        || !matches!(codes.as_slice(), [code] if !code.text.trim().is_empty())
+        || !matches!(response_messages(root).as_slice(), [only] if std::ptr::eq(*only, message))
+    {
+        return Err(MailError::InvalidResponse("unexpected item response".into()));
+    }
+    Ok(message)
+}
+
 pub fn first_message(root: &XmlNode) -> Result<&XmlNode, MailError> {
     response_messages(root)
         .into_iter()
@@ -228,13 +254,13 @@ fn parse_tree(text: &str) -> Result<XmlNode, MailError> {
             Event::Start(event) => stack.push(node_from_start(&event)?),
             Event::Empty(event) => {
                 let node = node_from_start(&event)?;
-                attach(node, &mut stack, &mut root);
+                attach(node, &mut stack, &mut root)?;
             }
             Event::End(_) => {
                 let node = stack
                     .pop()
                     .ok_or_else(|| MailError::Xml("unexpected closing tag".to_owned()))?;
-                attach(node, &mut stack, &mut root);
+                attach(node, &mut stack, &mut root)?;
             }
             Event::Text(event) => {
                 if let Some(node) = stack.last_mut() {
@@ -269,12 +295,15 @@ fn parse_tree(text: &str) -> Result<XmlNode, MailError> {
     root.ok_or_else(|| MailError::Xml("empty XML document".to_owned()))
 }
 
-fn attach(node: XmlNode, stack: &mut [XmlNode], root: &mut Option<XmlNode>) {
+fn attach(node: XmlNode, stack: &mut [XmlNode], root: &mut Option<XmlNode>) -> Result<(), MailError> {
     if let Some(parent) = stack.last_mut() {
         parent.children.push(node);
     } else if root.is_none() {
         *root = Some(node);
+    } else {
+        return Err(MailError::Xml("multiple document elements".to_owned()));
     }
+    Ok(())
 }
 
 fn node_from_start(event: &BytesStart<'_>) -> Result<XmlNode, MailError> {

@@ -37,8 +37,8 @@ use mail_agent_ews::{
     ItemShape, MailError, Mailbox, SyncItemsResult, Traversal,
 };
 use mail_agent_store::{
-    AttachmentRecord, CURRENT_BODY_VERSION, FolderRecord, ItemRecord, MessageBody, NewMailRef,
-    Participant, Store, StoreError, SyncBatch, SyncChange, SyncOutcome, SyncScope, now_millis,
+    AttachmentRecord, CURRENT_BODY_VERSION, FolderRecord, ItemRecord, MeetingIdentity, MessageBody,
+    NewMailRef, Participant, Store, StoreError, SyncBatch, SyncChange, SyncOutcome, SyncScope, now_millis,
 };
 
 use crate::presentation;
@@ -201,7 +201,10 @@ impl<'a> SyncEngine<'a> {
                 .ok()
                 .flatten()
                 .is_some();
-        let result = self.sync_folder_pages(folder_id).await;
+        let mut result = self.sync_folder_pages(folder_id).await;
+        if let Ok(summary) = &mut result {
+            summary.upserted_folders += self.refresh_folder_counts(folder_id).await;
+        }
         let tag = crate::synclog::tag(folder_id);
         let is_inbox = self
             .new_mail_filter
@@ -223,6 +226,44 @@ impl<'a> SyncEngine<'a> {
             )),
         }
         result
+    }
+
+    /// Re-read the server's own item counts for one cached mail folder.
+    ///
+    /// `SyncFolderHierarchy` only lists folders whose properties changed, and
+    /// new or read mail does not always count as one, so counts stored from the
+    /// hierarchy go stale while the items themselves keep syncing. Outlook shows
+    /// the server counts, so refresh them after every folder sync. Returns 1
+    /// when a stored count changed, so the UI reloads the folder list. A failed
+    /// read is logged and leaves the previous counts; it never fails the sync.
+    async fn refresh_folder_counts(&mut self, folder_id: &str) -> u32 {
+        let folder_id = folder_id.trim();
+        match self.store.get_folder(folder_id) {
+            Ok(Some(folder)) if is_mail_folder(folder.folder_class.as_deref()) => {}
+            _ => return 0,
+        }
+        let id = FolderId::new(folder_id);
+        let counts = match self.client.get_folder(FolderRef::id(&id)).await {
+            Ok(folder) => folder.total_count.zip(folder.unread_count),
+            Err(error) => {
+                crate::synclog::line(format_args!(
+                    "folder {}: count refresh failed: {}",
+                    crate::synclog::tag(folder_id),
+                    describe(&error.into())
+                ));
+                return 0;
+            }
+        };
+        let Some((total, unread)) = counts else {
+            return 0;
+        };
+        match self
+            .store
+            .update_folder_counts(folder_id, i64::from(unread), i64::from(total))
+        {
+            Ok(changed) => u32::from(changed),
+            Err(_) => 0,
+        }
     }
 
     async fn sync_folder_pages(&mut self, folder_id: &str) -> Result<SyncSummary, SyncError> {
@@ -978,13 +1019,14 @@ fn is_drafts_folder(folder: Option<&FolderRecord>, folder_id: &str) -> bool {
         || folder_id.eq_ignore_ascii_case("drafts")
 }
 
-fn folder_record(folder: &Folder, existing: Option<&FolderRecord>, now: i64) -> FolderRecord {
+pub(crate) fn folder_record(folder: &Folder, existing: Option<&FolderRecord>, now: i64) -> FolderRecord {
     FolderRecord {
         id: folder.id.0.clone(),
         parent_id: folder.parent_id.as_ref().map(|id| id.0.clone()),
         display_name: folder.display_name.clone().unwrap_or_default(),
         folder_class: folder.folder_class.clone(),
-        change_key: existing.and_then(|folder| folder.change_key.clone()),
+        change_key: folder.change_key.as_ref().map(|key| key.0.clone())
+            .or_else(|| existing.and_then(|folder| folder.change_key.clone())),
         unread_count: folder.unread_count.map(i64::from).unwrap_or(0),
         total_count: folder.total_count.map(i64::from).unwrap_or(0),
         last_synced_at: Some(now),
@@ -1006,6 +1048,7 @@ fn item_record(item: &Item, folder_id: &str, is_drafts: bool) -> ItemRecord {
         received_at: item.received_at.as_deref().and_then(parse_ews_timestamp),
         sent_at: item.sent_at.as_deref().and_then(parse_ews_timestamp),
         is_read: item.is_read.unwrap_or(false),
+        flagged: item.flag_status.map(|status| status == mail_agent_ews::FlagStatus::Flagged),
         is_draft: is_drafts,
         has_attachments: item.has_attachments.unwrap_or(false),
         importance: item.importance.clone(),
@@ -1014,7 +1057,53 @@ fn item_record(item: &Item, folder_id: &str, is_drafts: bool) -> ItemRecord {
         preview: item.body_preview.clone(),
         size_bytes: None,
         reply_to: participants(&item.reply_to),
+        meeting: meeting_identity(item),
     }
+}
+
+/// Who a meeting message is about, from the properties the server names it by.
+///
+/// The key is the meeting's `UID` (or, without one, the mailbox's own calendar
+/// item) plus the occurrence. A recurring series and each of its occurrences
+/// have different keys, so an update to one never replaces another. When the
+/// server does not say which occurrence a recurring message is about, there is
+/// no key and the message is never compared with another.
+fn meeting_identity(item: &Item) -> Option<MeetingIdentity> {
+    let info = item.meeting.as_ref()?;
+    let kind = if info.request_type.as_deref() == Some("Outdated") {
+        "outdated"
+    } else {
+        presentation::meeting_kind_label(item, info)
+    };
+    let base = match (&info.uid, &info.associated_calendar_item) {
+        (Some(uid), _) => Some(format!("uid:{uid}")),
+        (None, Some(calendar_item)) => Some(format!("cal:{calendar_item}")),
+        (None, None) => None,
+    };
+    let occurrence = match info.calendar_item_type.as_deref() {
+        Some("Occurrence") | Some("Exception") => info
+            .recurrence_id
+            .clone()
+            .or_else(|| info.original_start.clone())
+            .map(Some),
+        Some("RecurringMaster") => Some(None),
+        Some("Single") | None if !info.is_recurring => Some(None),
+        _ => info.recurrence_id.clone().map(Some),
+    };
+    let key = match (base, occurrence) {
+        (Some(base), Some(Some(occurrence))) => Some(format!("{base}|occ:{occurrence}")),
+        (Some(base), Some(None)) => Some(base),
+        _ => None,
+    };
+    Some(MeetingIdentity {
+        kind: kind.to_owned(),
+        key,
+        sequence: info.sequence,
+        stamp: info
+            .date_time_stamp
+            .as_deref()
+            .and_then(parse_ews_timestamp),
+    })
 }
 
 fn participants(mailboxes: &[Mailbox]) -> Vec<Participant> {
@@ -1252,9 +1341,80 @@ mod tests {
     use mail_agent_store::{Store, StoreKey};
     use mock_exchange::{MockConfig, MockServer};
 
+    #[test]
+    fn response_card_keeps_the_organizer_separate_from_the_attendee() {
+        // An organizer's mailbox receives a response with From and To, but
+        // EWS MeetingResponse need not supply an Organizer element.
+        let xml = br#"
+          <m:GetItemResponseMessage xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+            xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types" ResponseClass="Success">
+            <m:ResponseCode>NoError</m:ResponseCode>
+            <m:Items><t:MeetingResponse>
+              <t:ItemId Id="reply-1" ChangeKey="rev-1"/>
+              <t:ItemClass>IPM.Schedule.Meeting.Resp.Pos</t:ItemClass>
+              <t:Subject>Accepted: Review</t:Subject>
+              <t:Body BodyType="Text">Accepted.</t:Body>
+              <t:ToRecipients><t:Mailbox><t:Name>Meeting Owner</t:Name><t:EmailAddress>owner@example.test</t:EmailAddress></t:Mailbox></t:ToRecipients>
+              <t:From><t:Mailbox><t:Name>Invited Attendee</t:Name><t:EmailAddress>guest@example.test</t:EmailAddress></t:Mailbox></t:From>
+              <t:ResponseType>Accept</t:ResponseType>
+              <t:Start>2026-12-17T09:00:00Z</t:Start><t:End>2026-12-17T10:00:00Z</t:End>
+              <t:UID>review-123</t:UID><t:AppointmentSequenceNumber>3</t:AppointmentSequenceNumber>
+            </t:MeetingResponse></m:Items>
+          </m:GetItemResponseMessage>"#;
+        let parsed = mail_agent_ews::xml::parse_response(xml, mail_agent_ews::MAX_RESPONSE_BYTES)
+            .unwrap();
+        let items = mail_agent_ews::response::parse_get_item(&parsed.root).unwrap();
+        let item = &items[0];
+        let details = prepare_details("reply-1", item, None).unwrap();
+        let message = presentation::message_from_store(
+            &details.header,
+            Some(&details.body),
+            &details.attachments,
+            "owner-account",
+            Some("owner@example.test"),
+        );
+        let message = serde_json::to_value(message).unwrap();
+        assert_eq!(message["from"]["email"], "guest@example.test");
+        let card = &message["meeting"];
+        assert_eq!(card["kind"], "response");
+        assert_eq!(card["organizer"]["email"], "owner@example.test");
+        assert_eq!(card["organizer"]["name"], "Meeting Owner");
+        assert_eq!(card["replier"]["contact"]["email"], "guest@example.test");
+        assert_eq!(card["replier"]["response"], "accepted");
+        assert_eq!(card["myResponse"], "needs-action");
+        assert_eq!(card["identityKey"], "uid:review-123");
+        assert_eq!(card["sequence"], 3);
+    }
+
     fn store() -> Store {
         Store::open_in_memory(&StoreKey::from_passphrase("app-runtime-sync-test-key"))
             .expect("open in-memory store")
+    }
+
+    #[test]
+    fn outlook_follow_up_flag_updates_flow_through_sync_without_changing_read_state() {
+        let mut client = EwsClient::new(EwsClientConfig::default()).unwrap();
+        let store = store();
+        let engine = SyncEngine::new(&mut client, &store);
+        let scope = SyncScope::folder("inbox");
+        let mut cursor = None;
+        for (index, (status, flagged)) in [("Flagged", true), ("NotFlagged", false), ("Flagged", true), ("Complete", false)].into_iter().enumerate() {
+            let next = format!("page-{index}");
+            let xml = format!(r#"<m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{next}</m:SyncState><m:Changes><t:Update><t:Message><t:ItemId Id="m1" ChangeKey="{next}"/><t:Subject>Keep subject</t:Subject><t:IsRead>true</t:IsRead><t:Categories><t:String>Blue</t:String></t:Categories><t:Flag><t:FlagStatus>{status}</t:FlagStatus></t:Flag></t:Message></t:Update></m:Changes></m:SyncFolderItemsResponseMessage>"#);
+            let root = mail_agent_ews::xml::parse_response(xml.as_bytes(), mail_agent_ews::MAX_RESPONSE_BYTES).unwrap().root;
+            let delta = mail_agent_ews::response::parse_sync_items(&root).unwrap();
+            let changes = engine.item_changes("inbox", false, &delta).unwrap();
+            let mut batch = SyncBatch::new(scope.clone(), cursor, next.clone());
+            batch.changes = changes;
+            store.apply_sync_batch(&batch).unwrap();
+            let item = store.get_item("m1").unwrap().unwrap();
+            let message = presentation::message_from_store(&item, None, &[], "acct", None);
+            assert_eq!(message.flagged, flagged);
+            assert!(!message.unread);
+            assert_eq!(message.subject, "Keep subject");
+            assert_eq!(item.categories, ["Blue"]);
+            cursor = Some(next);
+        }
     }
 
     async fn engine() -> (MockServer, EwsClient, Store) {
@@ -1512,6 +1672,88 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn folder_counts_follow_the_server_between_hierarchy_changes() {
+        let (server, mut client, store) = engine().await;
+        {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_all().await.expect("first sync_all");
+        }
+        let first = store.get_folder("inbox").unwrap().expect("inbox row");
+        assert_eq!((first.total_count, first.unread_count), (3, 2));
+
+        // New mail does not change the folder hierarchy, so only the item
+        // delta sees it. The stored counts must still match the server.
+        server
+            .exchange()
+            .deliver_message("inbox", "Counted one", "2026-12-09T11:00:00Z");
+        server
+            .exchange()
+            .deliver_message("inbox", "Counted two", "2026-12-09T11:05:00Z");
+        let summary = {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_folder("inbox").await.expect("inbox delta")
+        };
+        assert_eq!(summary.upserted_folders, 1, "a changed count reloads the folder list");
+        let after = store.get_folder("inbox").unwrap().expect("inbox row");
+        assert_eq!((after.total_count, after.unread_count), (5, 4));
+        let stored = store.list_items_in_folder("inbox", 50, 0).unwrap();
+        assert_eq!(after.total_count as usize, stored.len());
+
+        // Reading a message lowers only the unread count.
+        let unread = stored.iter().find(|item| !item.is_read).expect("unread item").clone();
+        let mut change = ItemChange::new(
+            ItemKind::Message,
+            ItemId::with_change_key(&unread.id, unread.change_key.clone().expect("change key")),
+        );
+        change.is_read = Some(true);
+        client.update_item(change).await.expect("mark read");
+        {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_folder("inbox").await.expect("read delta");
+        }
+        let read = store.get_folder("inbox").unwrap().expect("inbox row");
+        assert_eq!((read.total_count, read.unread_count), (5, 3));
+
+        // Nothing changed: no folder churn and no UI reload.
+        let idle = {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_folder("inbox").await.expect("idle")
+        };
+        assert_eq!(idle.total_changes(), 0);
+    }
+
+    #[tokio::test]
+    async fn counts_for_mail_deleted_on_the_server_drop_too() {
+        let (server, mut client, store) = engine().await;
+        {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_all().await.expect("first sync_all");
+        }
+        let victim = store
+            .list_items_in_folder("inbox", 50, 0)
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("inbox item");
+        client
+            .delete_item(
+                &ItemId::with_change_key(&victim.id, victim.change_key.clone().expect("key")),
+                DeleteMode::HardDelete,
+            )
+            .await
+            .expect("delete");
+        server
+            .exchange()
+            .deliver_message("inbox", "Replacement", "2026-12-09T11:00:00Z");
+        {
+            let mut sync = SyncEngine::new(&mut client, &store);
+            sync.sync_folder("inbox").await.expect("delta");
+        }
+        let row = store.get_folder("inbox").unwrap().expect("inbox row");
+        assert_eq!(row.total_count as usize, store.list_items_in_folder("inbox", 50, 0).unwrap().len());
     }
 
     #[tokio::test]

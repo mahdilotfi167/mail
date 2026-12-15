@@ -8,7 +8,9 @@ import { Avatar } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { useSettings } from '@/app/settings-context';
 
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export function validRecipientAddress(value: string) {
+  return /^[^\s@<> ,;:"\p{Cc}]+@[^\s@<> ,;:"\p{Cc}]+\.[^\s@<> ,;:"\p{Cc}]+$/u.test(value.trim());
+}
 
 export function parseRecipients(value: string): Contact[] {
   return value
@@ -28,12 +30,14 @@ export function RecipientField({
   value,
   onChange,
   autoFocus,
+  onPendingChange,
   id,
 }: {
   label: string;
   value: Contact[];
   onChange: (contacts: Contact[]) => void;
   autoFocus?: boolean;
+  onPendingChange?: (pending: boolean) => void;
   id?: string;
 }) {
   const { t, bdi } = useI18n();
@@ -45,7 +49,7 @@ export function RecipientField({
   const suggestions = useMemo(() => {
     const existing = new Set(value.map((contact) => contact.email.toLowerCase()));
     const found = (people.data?.people ?? []).filter((person) => !existing.has(person.email.toLowerCase())).slice(0, 7);
-    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(query.trim()) && !existing.has(query.trim().toLowerCase())) {
+    if (validRecipientAddress(query) && !existing.has(query.trim().toLowerCase())) {
       found.unshift({ name: query.trim(), email: query.trim() });
     }
     return found;
@@ -61,6 +65,7 @@ export function RecipientField({
     }
     onChange(next);
     setQuery('');
+    onPendingChange?.(false);
     setOpen(false);
   };
 
@@ -74,7 +79,7 @@ export function RecipientField({
       <label htmlFor={id} className="w-16 shrink-0 pt-1 text-sm text-content-default-secondary">{t(label)}</label>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
         {value.map((contact) => {
-          const valid = EMAIL_PATTERN.test(contact.email);
+          const valid = validRecipientAddress(contact.email);
           const external = !contact.email.toLowerCase().endsWith('@bluteam.ir');
           return (
             <span
@@ -110,6 +115,7 @@ export function RecipientField({
           onBlur={() => window.setTimeout(() => setOpen(false), 120)}
           onChange={(event) => {
             setQuery(event.target.value);
+            onPendingChange?.(!!event.target.value.trim());
             setOpen(true);
           }}
           onKeyDown={(event) => {

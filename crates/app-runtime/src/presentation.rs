@@ -204,6 +204,10 @@ pub struct ConversationSummary {
     pub message_count: u32,
     pub has_attachments: bool,
     pub flagged: bool,
+    /// Exact message for the list flag action: newest flagged in scope, or
+    /// newest in scope when none is flagged. Never a conversation ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag_target_id: Option<Id>,
     pub categories: Vec<CategoryColor>,
     pub importance: Importance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -292,7 +296,9 @@ pub struct Meeting {
     pub time_zone: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
-    pub organizer: Contact,
+    /// Omitted when a meeting response does not identify its organizer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organizer: Option<Contact>,
     pub attendees: Vec<Contact>,
     pub my_response: MeetingResponse,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +319,17 @@ pub struct Meeting {
     /// A newer version of the invitation exists, so this one cannot be answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_of_date: Option<bool>,
+    /// Names the meeting occurrence this message is about. Two messages with
+    /// the same key are about the same meeting. Absent when the server gave no
+    /// reliable identity, in which case nothing is ever matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_key: Option<String>,
+    /// The organizer's revision counter for this version of the meeting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<i64>,
+    /// When the organizer produced this version, UNIX milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<i64>,
     /// For a reply: the person who answered and what they said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replier: Option<MeetingReplier>,
@@ -623,7 +640,8 @@ pub fn conversation_summary_from_store_item(
         unread_count: if item.is_read { 0 } else { 1 },
         message_count: 1,
         has_attachments: item.has_attachments,
-        flagged: false,
+        flagged: item.flagged == Some(true),
+        flag_target_id: Some(item.id.clone()),
         categories: category_colors(&item.categories),
         importance: importance_from_label(item.importance.as_deref()),
         draft: Some(item.is_draft),
@@ -636,8 +654,8 @@ pub fn conversation_summary_from_store_item(
 ///
 /// The newest row supplies the subject, preview, folder and received time;
 /// participants, unread count, attachments, categories and importance are
-/// combined across all rows. Store rows do not carry flags or meeting state, so
-/// those stay `false`/`None`.
+/// combined across all rows. A summary is flagged if any supplied message has
+/// an active flag. The caller chooses the folder (list) or mailbox (reader) scope.
 pub fn conversation_summary_from_store_items(
     items: &[store::ItemRecord],
     account_id: &str,
@@ -645,6 +663,10 @@ pub fn conversation_summary_from_store_items(
     let latest = items
         .iter()
         .max_by_key(|item| item.received_at.or(item.sent_at).unwrap_or(i64::MIN))?;
+    let latest_flagged = items
+        .iter()
+        .filter(|item| item.flagged == Some(true))
+        .max_by_key(|item| item.received_at.or(item.sent_at).unwrap_or(i64::MIN));
     let subject = non_empty(&latest.subject)
         .map(str::to_owned)
         .or_else(|| first_non_empty(items.iter().rev().map(|item| item.subject.as_str())))
@@ -673,7 +695,8 @@ pub fn conversation_summary_from_store_items(
         unread_count: count_u32(items.iter().filter(|item| !item.is_read).count()),
         message_count: count_u32(items.len()),
         has_attachments: items.iter().any(|item| item.has_attachments),
-        flagged: false,
+        flagged: latest_flagged.is_some(),
+        flag_target_id: Some(latest_flagged.unwrap_or(latest).id.clone()),
         categories: category_colors_from_store_items(items),
         importance: max_importance(items.iter().map(|item| item.importance.as_deref())),
         draft: Some(items.iter().any(|item| item.is_draft)),
@@ -702,7 +725,8 @@ pub fn conversation_summary_from_ews_item(
         unread_count: if item.is_read == Some(false) { 1 } else { 0 },
         message_count: 1,
         has_attachments: item.has_attachments.unwrap_or(false),
-        flagged: false,
+        flagged: item.flag_status == Some(ews::FlagStatus::Flagged),
+        flag_target_id: Some(item.id.id.clone()),
         categories: category_colors(&item.categories),
         importance: importance_from_label(item.importance.as_deref()),
         draft: None,
@@ -776,7 +800,12 @@ pub fn conversation_summary_from_ews_items(
         has_attachments: items
             .iter()
             .any(|item| item.has_attachments.unwrap_or(false)),
-        flagged: false,
+        flagged: items.iter().any(|item| item.flag_status == Some(ews::FlagStatus::Flagged)),
+        flag_target_id: items.iter()
+            .filter(|item| item.flag_status == Some(ews::FlagStatus::Flagged))
+            .max_by_key(|item| item.received_at.as_deref().or(item.sent_at.as_deref()).unwrap_or_default())
+            .or(Some(latest))
+            .map(|item| item.id.id.clone()),
         categories: category_colors_from_ews_items(items),
         importance: max_importance(items.iter().map(|item| item.importance.as_deref())),
         draft: None,
@@ -865,11 +894,9 @@ fn stored_person(mailbox: &ews::Mailbox) -> StoredPerson {
     }
 }
 
-/// The meeting facts of an EWS item, or `None` for anything that is not a
-/// meeting message.
-pub(crate) fn stored_meeting(item: &ews::Item) -> Option<StoredMeeting> {
-    let info = item.meeting.as_ref()?;
-    let kind = if info.is_cancelled {
+/// `request`, `response` or `cancellation`.
+pub(crate) fn meeting_kind_label(item: &ews::Item, info: &ews::MeetingInfo) -> &'static str {
+    if info.is_cancelled {
         "cancellation"
     } else if item
         .item_class
@@ -879,7 +906,14 @@ pub(crate) fn stored_meeting(item: &ews::Item) -> Option<StoredMeeting> {
         "response"
     } else {
         "request"
-    };
+    }
+}
+
+/// The meeting facts of an EWS item, or `None` for anything that is not a
+/// meeting message.
+pub(crate) fn stored_meeting(item: &ews::Item) -> Option<StoredMeeting> {
+    let info = item.meeting.as_ref()?;
+    let kind = meeting_kind_label(item, info);
     let attendees = |list: &[ews::Attendee]| -> Vec<StoredAttendee> {
         list.iter()
             .map(|attendee| StoredAttendee {
@@ -899,7 +933,8 @@ pub(crate) fn stored_meeting(item: &ews::Item) -> Option<StoredMeeting> {
         required: attendees(&info.required),
         optional: attendees(&info.optional),
         response: info.response_type.clone(),
-        out_of_date: info.is_out_of_date,
+        // `Outdated` is the server's own word for a request a newer one replaced.
+        out_of_date: info.is_out_of_date || info.request_type.as_deref() == Some("Outdated"),
         recurring: info.is_recurring,
         online: info.is_online_meeting,
         conflicts: info.conflicting_meetings,
@@ -1209,8 +1244,24 @@ pub(crate) fn meeting_from_store(
     let organizer = stored
         .organizer
         .as_ref()
+        .filter(|person| {
+            non_empty(&person.email).is_some()
+                || person.name.as_deref().and_then(non_empty).is_some()
+        })
         .map(contact_from_stored_person)
-        .unwrap_or_else(|| from.clone());
+        .or_else(|| match kind {
+            // A direct meeting response is addressed to the organizer, not
+            // sent by them. Don't guess from the account, subject or CC list.
+            MeetingKind::Response => {
+                let [recipient] = item.to.as_slice() else {
+                    return None;
+                };
+                let address = non_empty(&recipient.address)?;
+                let sender = non_empty(&from.email)?;
+                (!same_address(address, sender)).then(|| contact_from_store(recipient))
+            }
+            _ => Some(from.clone()),
+        });
     let answer = meeting_response_from_label(stored.response.as_deref());
     let invitees: Vec<MeetingInvitee> = stored
         .required
@@ -1250,6 +1301,9 @@ pub(crate) fn meeting_from_store(
         all_day: stored.all_day.then_some(true),
         recurring: stored.recurring.then_some(true),
         out_of_date: stored.out_of_date.then_some(true),
+        identity_key: item.meeting.as_ref().and_then(|identity| identity.key.clone()),
+        sequence: item.meeting.as_ref().and_then(|identity| identity.sequence),
+        stamp: item.meeting.as_ref().and_then(|identity| identity.stamp),
         replier,
         invitees: (!invitees.is_empty()).then_some(invitees),
     })
@@ -1264,11 +1318,15 @@ pub fn message_from_store(
 ) -> MailMessage {
     let full_body = body_from_store(body);
     let content = content_from_store(body);
-    let from = item
-        .sender
-        .as_ref()
-        .map(contact_from_store)
-        .unwrap_or_else(unknown_sender);
+    // A draft has no sender until it is sent: Exchange fills `From` in then.
+    // Outlook shows the mailbox owner, so do the same instead of "Unknown".
+    let from = match (&item.sender, account_email) {
+        (Some(sender), _) => contact_from_store(sender),
+        (None, Some(account)) if item.is_draft && !account.trim().is_empty() => {
+            contact(None, account)
+        }
+        _ => unknown_sender(),
+    };
     let preview = item
         .preview
         .clone()
@@ -1300,7 +1358,7 @@ pub fn message_from_store(
         received_at: received_at_from_store(item),
         sent_at: item.sent_at.map(iso8601_from_unix_millis),
         unread: !item.is_read,
-        flagged: false,
+        flagged: item.flagged == Some(true),
         categories: category_colors(&item.categories),
         importance: importance_from_label(item.importance.as_deref()),
         body: full_body.clone(),
@@ -1369,7 +1427,7 @@ pub fn message_from_ews(
             .unwrap_or_default(),
         sent_at: item.sent_at.clone(),
         unread: item.is_read == Some(false),
-        flagged: false,
+        flagged: item.flag_status == Some(ews::FlagStatus::Flagged),
         categories: category_colors(&item.categories),
         importance: importance_from_label(item.importance.as_deref()),
         body: body.clone(),
@@ -1974,6 +2032,25 @@ mod tests {
     }
 
     #[test]
+    fn flag_summary_uses_one_exact_item_and_keeps_message_state_separate() {
+        let mut old = item("thread", "older");
+        old.flagged = Some(true);
+        let mut new = item("thread", "newest");
+        new.received_at = old.received_at.map(|time| time + 1);
+        new.flagged = Some(false);
+        let summary = conversation_summary_from_store_items(&[old.clone(), new.clone()], "acct").unwrap();
+        assert_eq!(summary.id, "thread");
+        assert!(summary.flagged);
+        assert_eq!(summary.flag_target_id.as_deref(), Some("older"));
+        assert!(message_from_store(&old, None, &[], "acct", None).flagged);
+        assert!(!message_from_store(&new, None, &[], "acct", None).flagged);
+        old.flagged = Some(false);
+        let summary = conversation_summary_from_store_items(&[old, new], "acct").unwrap();
+        assert!(!summary.flagged);
+        assert_eq!(summary.flag_target_id.as_deref(), Some("newest"));
+    }
+
+    #[test]
     fn contract_field_names_are_camel_case() {
         let folder = Folder {
             id: "f1".to_owned(),
@@ -2025,6 +2102,89 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_draft_shows_the_mailbox_owner_as_its_sender() {
+        // Exchange stores a draft with no `From`; Outlook shows the owner.
+        let mut draft = item("conv-1", "draft-1");
+        draft.sender = None;
+        draft.is_draft = true;
+        let message = message_from_store(&draft, None, &[], "acct-1", Some("me@example.test"));
+        assert_eq!(message.from.email, "me@example.test");
+        assert_ne!(message.from.name, "Unknown sender");
+        assert!(message.is_me);
+
+        // Only a draft gets this: received mail without a sender stays unknown,
+        // and so does a draft when the owner's address is not known.
+        let mut received = item("conv-2", "msg-2");
+        received.sender = None;
+        let message = message_from_store(&received, None, &[], "acct-1", Some("me@example.test"));
+        assert_eq!(message.from.name, "Unknown sender");
+        let message = message_from_store(&draft, None, &[], "acct-1", None);
+        assert_eq!(message.from.name, "Unknown sender");
+
+        // A stored sender always wins.
+        draft.sender = Some(participant("Mina", "mina@example.com"));
+        let message = message_from_store(&draft, None, &[], "acct-1", Some("me@example.test"));
+        assert_eq!(message.from.email, "mina@example.com");
+    }
+
+    #[test]
+    fn response_card_omits_unknown_organizers_and_keeps_explicit_ones() {
+        let mut reply = item("conv-1", "reply-1");
+        reply.cc = vec![participant("Omid", "omid@example.com")];
+        let card = |reply: &store::ItemRecord, organizer| {
+            let parts = StoredMailParts {
+                meeting: Some(StoredMeeting {
+                    kind: "response".into(),
+                    start: Some("2026-12-17T09:00:00Z".into()),
+                    response: Some("Accept".into()),
+                    organizer,
+                    ..StoredMeeting::default()
+                }),
+                ..StoredMailParts::default()
+            };
+            let body = store::MessageBody {
+                parts_json: Some(serde_json::to_string(&parts).unwrap()),
+                ..store::MessageBody::default()
+            };
+            let message =
+                message_from_store(reply, Some(&body), &[], "acct-1", Some("omid@example.com"));
+            assert_eq!(message.from.email, "mina@example.com");
+            let meeting = message.meeting.unwrap();
+            let replier = meeting.replier.as_ref().unwrap();
+            assert_eq!(replier.contact, message.from);
+            assert_eq!(replier.response, MeetingResponse::Accepted);
+            serde_json::to_value(meeting).unwrap()
+        };
+
+        // A copy recipient is not evidence that the mailbox owner organized it.
+        reply.to.clear();
+        assert!(card(&reply, None).get("organizer").is_none());
+        reply.to = vec![participant("Mina", " MINA@example.com ")];
+        assert!(card(&reply, None).get("organizer").is_none());
+        reply.to = vec![participant("Unknown", " ")];
+        assert!(card(&reply, None).get("organizer").is_none());
+        reply.to = vec![
+            participant("Omid", "omid@example.com"),
+            participant("Sara", "sara@example.com"),
+        ];
+        assert!(
+            card(&reply, Some(StoredPerson::default()))
+                .get("organizer")
+                .is_none()
+        );
+
+        reply.to = vec![participant("Omid", "omid@example.com")];
+        let known = card(
+            &reply,
+            Some(StoredPerson {
+                name: Some("Sara".into()),
+                email: "sara@example.com".into(),
+            }),
+        );
+        assert_eq!(known["organizer"]["email"], "sara@example.com");
+    }
+
+    #[test]
     fn maps_ews_message_detail() {
         let mailbox = ews::Mailbox::named("Sara Nowak", "s.nowak@contoso.com");
         let item = ews::Item {
@@ -2042,6 +2202,7 @@ mod tests {
             received_at: Some("2026-12-09T00:00:00.000Z".to_owned()),
             sent_at: None,
             is_read: Some(false),
+            flag_status: Some(ews::FlagStatus::Flagged),
             has_attachments: Some(true),
             importance: Some("High".to_owned()),
             item_class: None,

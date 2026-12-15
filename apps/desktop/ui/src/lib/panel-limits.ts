@@ -4,14 +4,24 @@ import { useEffect, useState } from 'react';
 export const RAIL_WIDTH = 56;
 /** Below this the assistant's header and input no longer fit. */
 export const AGENT_MIN_WIDTH = 340;
-/** The reader keeps at least this much room beside the assistant. */
+/** Width to reserve for the reader when sizing its neighbours. */
 export const READER_MIN_WIDTH = 360;
+export const LIST_MIN_WIDTH = 300;
+export const LIST_DEFAULT_WIDTH = 380;
+export const LIST_MAX_WIDTH = 560;
 /** When the assistant floats over the mail, a strip of mail stays visible. */
 export const OVERLAY_GUTTER = 64;
 /** A sanity bound on a stored width, not a layout limit. */
 export const AGENT_STORED_MAX_WIDTH = 10_000;
 
 const SPLITTER = 1;
+
+/** Cap the displayed list, not the saved preference; overlays take no layout space. */
+export function messageListMax(viewport: number, sidebar: number, dockedAgent: boolean): number {
+  const room = viewport - RAIL_WIDTH - (sidebar ? sidebar + SPLITTER : 0)
+    - (dockedAgent ? AGENT_MIN_WIDTH + SPLITTER : 0) - SPLITTER - READER_MIN_WIDTH;
+  return Math.max(LIST_MIN_WIDTH, Math.min(LIST_MAX_WIDTH, Math.floor(room)));
+}
 
 export interface PanelLayout {
   /** The window's inner width. */

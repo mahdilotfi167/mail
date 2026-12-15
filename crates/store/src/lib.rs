@@ -37,7 +37,9 @@ mod sync;
 
 pub use error::{StoreError, StoreResult};
 pub use key::StoreKey;
-pub use model::{AttachmentRecord, FolderRecord, ItemRecord, MessageBody, Participant};
+pub use model::{
+    AttachmentRecord, FolderRecord, ItemRecord, MeetingIdentity, MessageBody, Participant,
+};
 pub use normalize::{fts_expression, normalize_for_search};
 pub use outbox::{
     ConflictDraft, ConflictRecord, ConflictResolution, ConflictStatus, EnqueueOutcome, OutboxDraft,

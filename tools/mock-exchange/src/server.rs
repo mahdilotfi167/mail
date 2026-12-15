@@ -119,6 +119,9 @@ struct Behavior {
     stream_timeout_ms: u64,
     reject_subscribe: Option<String>,
     drop_stream_after: Option<usize>,
+    send_omits_item_id: bool,
+    refuse_meeting_identity: bool,
+    identity_refusals: u64,
 }
 
 #[derive(Clone)]
@@ -170,6 +173,36 @@ impl MockExchange {
             .lock()
             .expect("mock behavior")
             .fail_next_writes = count;
+    }
+
+    /// Answer a message sent with `CreateItem` (`SendAndSaveCopy` or `SendOnly`)
+    /// the way Exchange does: success with an empty `Items`, no item id. Off by
+    /// default so existing tests that read the id of a sent message still work.
+    pub fn send_omits_item_id(&self, omit: bool) {
+        self.inner
+            .behavior
+            .lock()
+            .expect("mock behavior")
+            .send_omits_item_id = omit;
+    }
+
+    /// Behave like a server that rejects `calendar:UID` and its siblings in an
+    /// item shape with a schema fault, so a client has to read without them.
+    pub fn refuse_meeting_identity(&self, refuse: bool) {
+        self.inner
+            .behavior
+            .lock()
+            .expect("mock behavior")
+            .refuse_meeting_identity = refuse;
+    }
+
+    /// How many reads were refused for asking for the meeting identity.
+    pub fn identity_refusals(&self) -> u64 {
+        self.inner
+            .behavior
+            .lock()
+            .expect("mock behavior")
+            .identity_refusals
     }
 
     /// Hold the next `SyncFolderItems` responses for `millis` each. Tests use it
@@ -288,6 +321,47 @@ impl MockExchange {
             if let Some(body) = body_html {
                 item.body = body.to_owned();
             }
+        }
+    }
+
+    /// The organizer sent an update: Exchange marks the earlier request out of
+    /// date. That is a change to the item, so it gets a new `ChangeKey` and a
+    /// journal entry and the next `SyncFolderItems` lists it as updated.
+    pub fn supersede_meeting(&self, request_id: &str) {
+        let mut mailbox = self.inner.mailbox.lock().expect("mock mailbox");
+        let _ = mailbox.update_item(request_id, None, |item| item.meeting_out_of_date = true);
+    }
+
+    /// Name the meeting a delivered request or cancellation is about, the way
+    /// Exchange does with `UID`, the occurrence and the organizer's revision.
+    /// `recurrence_id` is set for one occurrence of a recurring meeting.
+    /// Without this call the message carries no identity, as on a server that
+    /// leaves those properties out.
+    pub fn set_meeting_identity(
+        &self,
+        item_id: &str,
+        uid: &str,
+        recurrence_id: Option<&str>,
+        sequence: i64,
+        stamp: &str,
+    ) {
+        let mut mailbox = self.inner.mailbox.lock().expect("mock mailbox");
+        if let Some(item) = mailbox.items.get_mut(item_id) {
+            item.meeting_uid = Some(uid.to_owned());
+            item.meeting_recurrence_id = recurrence_id.map(str::to_owned);
+            item.meeting_calendar_item_type =
+                Some(if recurrence_id.is_some() { "Occurrence" } else { "Single" }.to_owned());
+            item.meeting_sequence = Some(sequence);
+            item.meeting_stamp = Some(stamp.to_owned());
+        }
+    }
+
+    /// Change the time a delivered request announces, as an organizer's update does.
+    pub fn set_meeting_time(&self, item_id: &str, start: &str, end: &str) {
+        let mut mailbox = self.inner.mailbox.lock().expect("mock mailbox");
+        if let Some(item) = mailbox.items.get_mut(item_id) {
+            item.start = Some(start.to_owned());
+            item.end = Some(end.to_owned());
         }
     }
 
@@ -581,11 +655,113 @@ async fn ews_handler(
         }
     }
 
+    if let Some(message) = schema_violation(&action, &document) {
+        return schema_fault(&message);
+    }
+    if matches!(action.as_str(), "SyncFolderItems" | "GetItem" | "FindItem") {
+        let mut behavior = inner.behavior.lock().expect("mock behavior");
+        let asks = operation_element(&document).is_some_and(|request| {
+            request
+                .descendants()
+                .any(|node| attr(node, "FieldURI") == Some("calendar:UID"))
+        });
+        if behavior.refuse_meeting_identity && asks {
+            behavior.identity_refusals += 1;
+            drop(behavior);
+            return schema_fault("The property calendar:UID is not valid for this request.");
+        }
+    }
+    let omit_send_id = inner
+        .behavior
+        .lock()
+        .expect("mock behavior")
+        .send_omits_item_id
+        && is_sent_message(&action, &document);
+
+    let strip_identity = inner
+        .behavior
+        .lock()
+        .expect("mock behavior")
+        .refuse_meeting_identity;
+
     let mut mailbox = inner.mailbox.lock().expect("mock mailbox");
     match dispatch(&action, &document, &mut mailbox) {
+        Ok(_) if omit_send_id => xml_ok(&soap::envelope(&action, "<m:Items/>")),
+        Ok(inner_xml) if strip_identity => {
+            xml_ok(&soap::envelope(&action, &without_meeting_identity(&inner_xml)))
+        }
         Ok(inner_xml) => xml_ok(&soap::envelope(&action, &inner_xml)),
         Err(error) => xml_ok(&soap::error(&action, error.code, &error.message)),
     }
+}
+
+/// What a server without the meeting identity properties leaves out.
+fn without_meeting_identity(xml: &str) -> String {
+    let mut out = xml.to_owned();
+    for tag in [
+        "UID",
+        "RecurrenceId",
+        "CalendarItemType",
+        "AppointmentSequenceNumber",
+        "DateTimeStamp",
+    ] {
+        let (open, close) = (format!("<t:{tag}>"), format!("</t:{tag}>"));
+        while let Some(start) = out.find(&open) {
+            let Some(end) = out[start..].find(&close) else { break };
+            out.replace_range(start..start + end + close.len(), "");
+        }
+    }
+    out
+}
+
+fn operation_element<'a, 'input>(document: &'a Document<'input>) -> Option<Node<'a, 'input>> {
+    let body = document.descendants().find(|node| local(*node) == "Body")?;
+    body.children().find(|node| node.is_element())
+}
+
+/// `CreateItem` of a message that is sent in the same call.
+fn is_sent_message(action: &str, document: &Document<'_>) -> bool {
+    if action != "CreateItem" {
+        return false;
+    }
+    let Some(request) = operation_element(document) else {
+        return false;
+    };
+    matches!(
+        attr(request, "MessageDisposition"),
+        Some("SendAndSaveCopy" | "SendOnly")
+    ) && find_descendant(request, "Items")
+        .and_then(|items| items.children().find(|node| node.is_element()))
+        .is_some_and(|item| local(item) == "Message")
+}
+
+/// Requests Exchange refuses before running them. Real EWS validates the SOAP
+/// body against its schema and answers HTTP 500 with a fault, not a response
+/// message; nothing is applied.
+fn schema_violation(action: &str, document: &Document<'_>) -> Option<String> {
+    if action != "UpdateItem" {
+        return None;
+    }
+    let request = operation_element(document)?;
+    let value = attr(request, "ConflictResolution")?;
+    (!matches!(value, "NeverOverwrite" | "AutoResolve" | "AlwaysOverwrite")).then(|| {
+        format!(
+            "The request failed schema validation: The '{value}' value is not valid for ConflictResolution."
+        )
+    })
+}
+
+fn schema_fault(message: &str) -> Response {
+    let body = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode xmlns:a="http://schemas.microsoft.com/exchange/services/2006/types">a:ErrorSchemaValidation</faultcode><faultstring xml:lang="en-US">{0}</faultstring><detail><e:ResponseCode xmlns:e="http://schemas.microsoft.com/exchange/services/2006/errors">ErrorSchemaValidation</e:ResponseCode><e:Message xmlns:e="http://schemas.microsoft.com/exchange/services/2006/errors">{0}</e:Message></detail></s:Fault></s:Body></s:Envelope>"#,
+        soap::escape(message)
+    );
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        [(header::CONTENT_TYPE, "text/xml; charset=utf-8")],
+        body,
+    )
+        .into_response()
 }
 
 fn subscribe_response(inner: &Inner, document: &Document<'_>) -> Response {
@@ -1470,7 +1646,7 @@ fn update_item(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, M
 
     if let Some(updates) = find_descendant(item_change, "Updates") {
         for field in updates.descendants() {
-            if local(field) != "SetItemField" {
+            if !matches!(local(field), "SetItemField" | "DeleteItemField") {
                 continue;
             }
             let Some(field_uri) =
@@ -1478,6 +1654,15 @@ fn update_item(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<String, M
             else {
                 continue;
             };
+            if local(field) == "DeleteItemField" {
+                match field_uri {
+                    "message:ToRecipients" => to = Some(Vec::new()),
+                    "message:CcRecipients" => cc = Some(Vec::new()),
+                    "message:BccRecipients" => bcc = Some(Vec::new()),
+                    _ => return Err(ModelError::invalid("unsupported DeleteItemField")),
+                }
+                continue;
+            }
             match field_uri {
                 "item:Subject" => {
                     subject = find_descendant(field, "Subject")

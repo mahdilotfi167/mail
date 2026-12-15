@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useVirtualizer } from '@tanstack/react-virtual';
+import { defaultRangeExtractor, useVirtualizer } from '@tanstack/react-virtual';
 import {
   Archive,
   ArrowDownWideNarrow,
@@ -24,9 +24,10 @@ import { useSettings } from '@/app/settings-context';
 import { useI18n } from '@/i18n/i18n';
 import { navigate, useRoute } from '@/router';
 import { mailCommand } from '@/api/client';
-import type { ComposerDraft, ConversationFilter, ConversationSort, ConversationSummary } from '@/api/types';
+import type { ConversationFilter, ConversationSort, ConversationSummary } from '@/api/types';
 import { useInfiniteConversations, useMessageActions, useSearch } from '@/data/hooks';
 import { cn } from '@/lib/utils';
+import { responseDraft, responseSource, type ResponseKind } from '@/lib/response-draft';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
 import { Input } from '@/components/ui/input';
@@ -38,7 +39,7 @@ import { Tooltip } from '@/components/ui/tooltip';
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { EmptyState } from '@/components/states/empty-state';
 import { MessageRow as MessageRowView } from './message-row';
-import { buildRows, rowKey, type MessageRow } from '@/lib/message-groups';
+import { activeStickyIndex, buildRows, rowKey, withStickyIndex, type MessageRow } from '@/lib/message-groups';
 import { usePullToRefresh } from '@/lib/use-pull-to-refresh';
 import { PullIndicator } from './pull-indicator';
 import { useListCursor } from './list-cursor';
@@ -64,6 +65,7 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
     agentOpen,
     setAgentOpen,
     openComposer,
+    composer,
     setSidebarCollapsed,
     sidebarCollapsed,
   } = useApp();
@@ -77,12 +79,13 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
   const [announcement, setAnnouncement] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
   const parentRef = useRef<HTMLDivElement>(null);
+  const flagPending = useRef(false);
+  const responsePending = useRef(false);
   const actions = useMessageActions();
   const client = useQueryClient();
 
   const folder = folders.find((item) => item.id === folderId);
   const folderLabel = folder ? t(folder.name) : folderId === 'f-unified' ? t('Unified Inbox') : t('Inbox');
-  const account = accounts.find((item) => item.id === activeAccountId);
   const showTriageTabs = settings.triage && (folder?.kind === 'inbox' || folderId === 'f-unified');
   const isSearch = search.trim().length > 0;
 
@@ -123,9 +126,19 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
   }, [items, sort, settings.conversationView, t]);
 
   const getRowKey = useCallback((index: number) => rowKey(rows[index], index), [rows]);
+  // The date header pinned at the top is rendered in normal flow with
+  // `position: sticky`; every other row is absolutely positioned. A sticky
+  // element only works while it is in the DOM, so keep that header in the
+  // rendered window even after it has scrolled far above it.
+  const rangeExtractor = useCallback(
+    (range: Parameters<typeof defaultRangeExtractor>[0]) =>
+      withStickyIndex(defaultRangeExtractor(range), activeStickyIndex(rows, range.startIndex)),
+    [rows],
+  );
   const virtualizer = useVirtualizer({
     count: rows.length,
     getItemKey: getRowKey,
+    rangeExtractor,
     getScrollElement: () => parentRef.current,
     estimateSize: (index) => {
       const row = rows[index];
@@ -136,6 +149,8 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
     overscan: 10,
     initialRect: { width: 400, height: 800 },
   });
+
+  const pinnedIndex = activeStickyIndex(rows, virtualizer.range?.startIndex ?? 0);
 
   useEffect(() => {
     const focus = () => {
@@ -241,28 +256,33 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
     return current ? [current] : [];
   }, [listCursor.cursorId, openId, selectedIds]);
 
-  const replyToList = (kind: 'reply' | 'reply-all' | 'forward') => {
-    const currentId = listCursor.cursorId ?? openId;
+  const replyToList = async (kind: ResponseKind, currentId = listCursor.cursorId ?? openId) => {
     const item = items.find((candidate) => candidate.id === currentId);
-    if (!item) return;
-    const accountEmail = account?.email.toLowerCase() ?? '';
-    const others = item.participants.filter((person) => person.email.toLowerCase() !== accountEmail);
-    const to = kind === 'reply' ? others.slice(0, 1) : kind === 'reply-all' ? others : [];
-    const subject = kind === 'forward'
-      ? `${t('Forward')}: ${item.subject}`
-      : item.subject.startsWith('Re:') ? item.subject : `Re: ${item.subject}`;
-    const draft: ComposerDraft = {
-      accountId: item.accountId || activeAccountId,
-      to,
-      cc: [],
-      bcc: [],
-      subject,
-      body: '',
-      attachments: [],
-      replyTo: item.id,
-      kind,
-    };
-    openComposer({ inline: true, sourceMessageId: item.id, draft });
+    if (!item || responsePending.current) return false;
+    if (composer) {
+      toast(t('Close the current composer first.'), { tone: 'negative' });
+      return true;
+    }
+    const accountId = item.accountId || activeAccountId;
+    const accountEmail = accounts.find((account) => account.id === accountId)?.email ?? '';
+    responsePending.current = true;
+    try {
+      const { messages } = await mailCommand('get_conversation', { accountId, conversationId: item.id });
+      const message = responseSource(messages, accountId, item.folderId);
+      const draft = message && responseDraft(message, kind, accountEmail);
+      if (!draft || !message) {
+        const reason = kind === 'forward' && message?.attachments.length
+          ? "Forwarding messages with attachments isn't supported yet." : 'This message cannot be replied to or forwarded.';
+        toast(t(reason), { tone: 'negative' });
+      } else {
+        openComposer({ inline: true, sourceMessageId: message.id, draft, originalText: message.body.text ?? message.content.text });
+      }
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('The message is no longer available.'), { tone: 'negative' });
+    } finally {
+      responsePending.current = false;
+    }
+    return true;
   };
 
   const archiveSelection = async () => {
@@ -297,10 +317,29 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
     return true;
   };
 
+  const flagMessage = async (item: ConversationSummary) => {
+    if (!item.flagTargetId || flagPending.current) return false;
+    flagPending.current = true;
+    try {
+      const result = await actions.toggleFlag.mutateAsync({ accountId: item.accountId || activeAccountId, ids: [item.flagTargetId], value: !item.flagged });
+      if (result.needsReconcile) toast(t('Sync to refresh the message flag.'));
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('Something went wrong.'), { tone: 'negative' });
+    } finally {
+      flagPending.current = false;
+    }
+    return true;
+  };
+
   const toggleFlagSelection = async () => {
     const ids = actionTargetIds();
     if (ids.length === 0) return false;
-    await applyAction(t('Flag'), () => actions.toggleFlag.mutateAsync({ accountId: activeAccountId, ids }));
+    if (ids.length !== 1) {
+      toast(t('Select one row to flag a message.'));
+      return true;
+    }
+    const item = items.find((item) => item.id === ids[0]);
+    if (!item || !(await flagMessage(item))) return false;
     listCursor.focusList();
     return true;
   };
@@ -359,9 +398,9 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
     selectAll(allLoadedIds);
     return true;
   }, { when: ['list'] });
-  useAction('reply', () => { replyToList('reply'); return true; }, { when: ['list'] });
-  useAction('reply-all', () => { replyToList('reply-all'); return true; }, { when: ['list'] });
-  useAction('forward', () => { replyToList('forward'); return true; }, { when: ['list'] });
+  useAction('reply', () => replyToList('reply'), { when: ['list'] });
+  useAction('reply-all', () => replyToList('reply-all'), { when: ['list'] });
+  useAction('forward', () => replyToList('forward'), { when: ['list'] });
   useAction('archive', () => archiveSelection(), { when: ['list'] });
   useAction('delete', () => deleteSelection(), { when: ['list'] });
   useAction('mark-read', () => markSelection(true), { when: ['list'] });
@@ -379,7 +418,7 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
   const renderRow = (row: Row) => {
     if (row.type === 'group') {
       return (
-        <div className="sticky top-0 z-[1] flex h-7 items-center bg-surface-default-primary px-3 text-xs font-medium text-content-default-secondary">
+        <div className="flex h-7 items-center bg-surface-default-primary px-3 text-xs font-medium text-content-default-secondary">
           {row.label}
         </div>
       );
@@ -399,12 +438,12 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
         }}
         onReply={(kind) => {
           listCursor.setCursor(row.item.id);
-          replyToList(kind);
+          void replyToList(kind, row.item.id);
         }}
         onArchive={() => void applyAction(t('Archived'), () => actions.archive.mutateAsync({ accountId: activeAccountId, ids: [row.item.id] }))}
         onDelete={() => void applyAction(t('Deleted'), () => actions.remove.mutateAsync({ accountId: activeAccountId, ids: [row.item.id] }))}
         onToggleRead={() => void applyAction(row.item.unreadCount > 0 ? t('Mark read') : t('Mark unread'), () => actions.markRead.mutateAsync({ accountId: activeAccountId, ids: [row.item.id], read: row.item.unreadCount > 0 }))}
-        onFlag={() => void applyAction(t('Flag'), () => actions.toggleFlag.mutateAsync({ accountId: activeAccountId, ids: [row.item.id] }))}
+        onFlag={row.item.flagTargetId && !actions.toggleFlag.isPending ? () => void flagMessage(row.item) : undefined}
         onCategorize={() => void applyAction(t('Categorized'), () => actions.categorize.mutateAsync({ accountId: activeAccountId, ids: [row.item.id], add: ['blue'] }))}
         onAskAi={() => { setAgentOpen(true); }}
       />
@@ -414,7 +453,7 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
   return (
     <section
       aria-label={t('Messages')}
-      className={cn('flex h-full min-h-0 flex-col border-e border-border-default-secondary bg-surface-default-primary', width === 'fill' && 'w-full flex-1')}
+      className={cn('flex h-full min-h-0 min-w-0 flex-col border-e border-border-default-secondary bg-surface-default-primary', width === 'fill' ? 'w-full flex-1' : 'shrink-0')}
       style={width === 'fill' ? undefined : { width }}
     >
       <header className="shrink-0 border-b border-border-default-secondary px-3 pb-2 pt-2.5">
@@ -618,12 +657,18 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
             {virtualizer.getVirtualItems().map((virtualRow) => {
               const row = rows[virtualRow.index];
               if (!row) return null;
+              const pinned = row.type === 'group' && virtualRow.index === pinnedIndex;
               return (
                 <div
                   key={rowKey(row, virtualRow.index)}
                   ref={virtualizer.measureElement}
                   data-index={virtualRow.index}
-                  style={{ position: 'absolute', top: 0, insetInlineStart: 0, width: '100%', transform: `translateY(${virtualRow.start}px)` }}
+                  data-sticky-header={pinned ? '' : undefined}
+                  style={
+                    pinned
+                      ? { position: 'sticky', top: 0, zIndex: 2, width: '100%' }
+                      : { position: 'absolute', top: 0, insetInlineStart: 0, width: '100%', transform: `translateY(${virtualRow.start}px)` }
+                  }
                 >
                   {renderRow(row)}
                 </div>

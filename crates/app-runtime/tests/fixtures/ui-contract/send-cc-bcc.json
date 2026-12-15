@@ -1,0 +1,10 @@
+{
+  "accountId": "acc-1",
+  "to": [{ "name": "recipient.one@example.test", "email": "recipient.one@example.test" }],
+  "cc": [{ "name": "recipient.two@example.test", "email": "recipient.two@example.test" }],
+  "bcc": [{ "name": "recipient.three@example.test", "email": "recipient.three@example.test" }],
+  "subject": "Contract cc and bcc send",
+  "body": "سلام، body",
+  "attachments": [],
+  "kind": "new"
+}

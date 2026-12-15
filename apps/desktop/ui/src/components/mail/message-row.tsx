@@ -67,6 +67,9 @@ export function MessageRow({
   const { t, listTime, list, number, bdi } = useI18n();
   const sender = item.participants[0];
   const unread = item.unreadCount > 0;
+  const flagLabel = item.messageCount > 1
+    ? t(item.flagged ? 'Clear newest flagged message' : 'Flag latest message')
+    : t(item.flagged ? 'Clear flag' : 'Flag');
   const senderLabel = sender?.name ?? '';
   const categories = item.categories;
   const visibleCategories = categories.slice(0, 2);
@@ -90,7 +93,7 @@ export function MessageRow({
       {onArchive ? <Tooltip content={t('Archive')}><IconButton label={t('Archive')} size="xs" onClick={(event) => { event.stopPropagation(); onArchive(); }}><Archive /></IconButton></Tooltip> : null}
       {onDelete ? <Tooltip content={t('Delete')}><IconButton label={t('Delete')} size="xs" onClick={(event) => { event.stopPropagation(); onDelete(); }}><Trash2 /></IconButton></Tooltip> : null}
       {onToggleRead ? <Tooltip content={unread ? t('Mark read') : t('Mark unread')}><IconButton label={unread ? t('Mark read') : t('Mark unread')} size="xs" onClick={(event) => { event.stopPropagation(); onToggleRead(); }}>{unread ? <MailOpen /> : <Mail />}</IconButton></Tooltip> : null}
-      {onFlag ? <Tooltip content={t('Flag')}><IconButton label={t('Flag')} size="xs" onClick={(event) => { event.stopPropagation(); onFlag(); }}><Flag className={cn(item.flagged && 'fill-content-negative-primary text-content-negative-primary')} /></IconButton></Tooltip> : null}
+      {onFlag ? <Tooltip content={flagLabel}><IconButton label={flagLabel} size="xs" onClick={(event) => { event.stopPropagation(); onFlag(); }}><Flag className={cn(item.flagged && 'fill-content-negative-primary text-content-negative-primary')} /></IconButton></Tooltip> : null}
     </div>
   );
 
@@ -201,7 +204,7 @@ export function MessageRow({
         <ContextMenuItem onSelect={() => onReply?.('forward')}>{t('Forward')}</ContextMenuItem>
         <ContextMenuSeparator />
         <ContextMenuItem icon={unread ? <MailOpen /> : <Mail />} onSelect={onToggleRead}>{unread ? t('Mark as read') : t('Mark as unread')}</ContextMenuItem>
-        <ContextMenuItem icon={<Flag />} onSelect={onFlag}>{t('Flag')}</ContextMenuItem>
+        {onFlag ? <ContextMenuItem icon={<Flag />} onSelect={onFlag}>{flagLabel}</ContextMenuItem> : null}
         <ContextMenuSub>
           <ContextMenuSubTrigger>{t('Categorize')}</ContextMenuSubTrigger>
           <ContextMenuSubContent>

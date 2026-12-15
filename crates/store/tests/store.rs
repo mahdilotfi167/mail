@@ -49,6 +49,33 @@ fn folder(id: &str, name: &str, order: i64) -> FolderRecord {
     }
 }
 
+#[test]
+fn flag_updates_and_filter_are_folder_scoped_and_preserve_other_fields() {
+    let store = Store::open_in_memory(&key()).unwrap();
+    let mut older = item("old", "inbox", "Older message", 1);
+    older.conversation_id = Some("thread".into());
+    older.is_read = true;
+    older.categories = vec!["Blue".into()];
+    older.flagged = Some(true);
+    let newest = ItemRecord { id: "new".into(), received_at: Some(2), flagged: Some(false), ..older.clone() };
+    let other_folder = ItemRecord { id: "sent".into(), folder_id: "sent".into(), ..older.clone() };
+    store.upsert_items(&[older.clone(), newest, other_folder]).unwrap();
+    let mut incomplete = older.clone();
+    incomplete.flagged = None;
+    store.upsert_item(&incomplete).unwrap();
+    assert_eq!(store.get_item("old").unwrap(), Some(older.clone()));
+    let query = SearchQuery { flagged_only: true, group_by_conversation: true, folder_id: Some("inbox".into()), ..Default::default() };
+    let results = store.search(&query).unwrap();
+    assert_eq!(results.total, 1);
+    assert_eq!(results.hits[0].item.id, "new", "keep the newest message as the listing representative");
+    assert_eq!(store.latest_flagged_item_id("inbox", "thread").unwrap().as_deref(), Some("old"));
+    older.flagged = Some(false);
+    store.upsert_item(&older).unwrap();
+    assert_eq!(store.get_item("old").unwrap(), Some(older));
+    assert_eq!(store.search(&query).unwrap().total, 0, "a flag in Sent does not flag the Inbox row");
+    assert!(store.latest_flagged_item_id("inbox", "thread").unwrap().is_none());
+}
+
 fn attachment(id: &str, item_id: &str, name: &str) -> mail_agent_store::AttachmentRecord {
     mail_agent_store::AttachmentRecord {
         id: id.to_string(),
@@ -156,6 +183,102 @@ fn migrations_are_idempotent_and_data_survives_reopen() {
     assert_eq!(store.schema_version().unwrap(), version);
     assert_eq!(store.get_item("i1").unwrap().unwrap().subject, expected);
     assert_eq!(store.integrity_check().unwrap(), "ok");
+}
+
+#[test]
+fn composer_write_guard_survives_reopen_and_only_confirmed_send_can_be_acknowledged() {
+    let (dir, store) = temp_store();
+    let path = dir.path().join("mail.db");
+    let uncertain = store.reserve_composer_write("draft:pending").unwrap().unwrap();
+    let confirmed = store.reserve_composer_write("new:v1:confirmed").unwrap().unwrap();
+    store.confirm_composer_send(&confirmed).unwrap();
+    let rejected = store.reserve_composer_write("draft:rejected").unwrap().unwrap();
+    store.release_composer_write(&rejected).unwrap();
+    drop(store);
+
+    let store = Store::open(path, &key()).unwrap();
+    store.clear_all_sync_cursors().unwrap();
+    assert!(store.reserve_composer_write("draft:rejected").unwrap().is_some());
+    assert!(!store.acknowledge_composer_send(&uncertain).unwrap());
+    assert!(store.reserve_composer_write("draft:pending").unwrap().is_none());
+    assert!(store.reserve_composer_write("new:v1:confirmed").unwrap().is_none());
+    assert!(store.acknowledge_composer_send(&confirmed).unwrap());
+    assert!(store.reserve_composer_write("new:v1:confirmed").unwrap().is_some());
+}
+
+#[test]
+fn folder_counts_update_in_place_and_report_only_real_changes() {
+    let (_directory, store) = temp_store();
+    let mut inbox = folder("inbox", "Inbox", 1);
+    inbox.change_key = Some("ck".to_string());
+    store.upsert_folder(&inbox).expect("folder");
+
+    assert!(store.update_folder_counts("inbox", 2, 7).unwrap());
+    let row = store.get_folder("inbox").unwrap().unwrap();
+    assert_eq!((row.unread_count, row.total_count), (2, 7));
+    assert_eq!(row.display_name, "Inbox");
+    assert_eq!(row.change_key.as_deref(), Some("ck"));
+
+    assert!(!store.update_folder_counts("inbox", 2, 7).unwrap());
+    assert!(store.update_folder_counts("inbox", 1, 7).unwrap());
+    assert!(!store.update_folder_counts("missing", 1, 1).unwrap());
+    assert!(store.get_folder("missing").unwrap().is_none());
+}
+
+#[test]
+fn a_revision_change_makes_only_a_cached_meeting_body_stale() {
+    let (_directory, store) = temp_store();
+    let batch = |expected: Option<&str>, next: &str, changes: Vec<SyncChange>| SyncBatch {
+        scope: SyncScope::folder("inbox"),
+        expected_state: expected.map(str::to_string),
+        next_state: next.to_string(),
+        changes,
+        report_new_unread: false,
+    };
+    let upsert = |id: &str, key: &str| {
+        let mut row = item(id, "inbox", "Subject", 10);
+        row.change_key = Some(key.to_string());
+        SyncChange::ItemUpserted { item: Box::new(row) }
+    };
+    let body = |id: &str, parts: &str| MessageBody {
+        item_id: id.to_string(),
+        text: Some("kept for search".to_string()),
+        parts_json: Some(parts.to_string()),
+        version: mail_agent_store::CURRENT_BODY_VERSION,
+        fetched_at: 1,
+        ..MessageBody::default()
+    };
+
+    store
+        .apply_sync_batch(&batch(None, "s1", vec![upsert("meeting", "k1"), upsert("plain", "k1")]))
+        .unwrap();
+    store
+        .put_body(&body("meeting", r#"{"split":"none","quoted":[],"meeting":{"kind":"request"}}"#))
+        .unwrap();
+    store.put_body(&body("plain", r#"{"split":"none","quoted":[]}"#)).unwrap();
+
+    // The same revision again changes nothing about the cached bodies.
+    store
+        .apply_sync_batch(&batch(Some("s1"), "s2", vec![upsert("meeting", "k1"), upsert("plain", "k1")]))
+        .unwrap();
+    for id in ["meeting", "plain"] {
+        let cached = store.get_body(id).unwrap().unwrap();
+        assert_eq!(cached.version, mail_agent_store::CURRENT_BODY_VERSION, "{id}");
+    }
+
+    // A newer revision (the organizer sent an update) invalidates the meeting
+    // body only. The text stays so search keeps working until it is re-read.
+    store
+        .apply_sync_batch(&batch(Some("s2"), "s3", vec![upsert("meeting", "k2"), upsert("plain", "k2")]))
+        .unwrap();
+    let meeting = store.get_body("meeting").unwrap().unwrap();
+    assert!(meeting.version < mail_agent_store::CURRENT_BODY_VERSION);
+    assert_eq!(meeting.text.as_deref(), Some("kept for search"));
+    assert_eq!(
+        store.get_body("plain").unwrap().unwrap().version,
+        mail_agent_store::CURRENT_BODY_VERSION,
+        "an ordinary message keeps its cached body"
+    );
 }
 
 #[test]
@@ -1194,4 +1317,101 @@ fn listing_orders_by_sent_time_when_received_time_is_missing() {
         .map(|item| item.id)
         .collect();
     assert_eq!(folder, vec!["a", "c", "b"]);
+}
+
+fn meeting_row(
+    id: &str,
+    kind: &str,
+    key: Option<&str>,
+    sequence: Option<i64>,
+    stamp: Option<i64>,
+    received_at: i64,
+) -> ItemRecord {
+    let mut row = item(id, "inbox", "Weekly sync", received_at);
+    row.meeting = Some(mail_agent_store::MeetingIdentity {
+        kind: kind.to_string(),
+        key: key.map(str::to_string),
+        sequence,
+        stamp,
+    });
+    row
+}
+
+#[test]
+fn a_meeting_message_is_replaced_only_by_a_later_one_of_the_same_occurrence() {
+    let (_directory, store) = temp_store();
+    let rows = [
+        meeting_row("old", "request", Some("uid:a"), Some(0), Some(100), 10),
+        meeting_row("update", "request", Some("uid:a"), Some(1), Some(200), 20),
+        meeting_row("other-occ", "request", Some("uid:a|occ:2"), Some(0), Some(100), 10),
+        meeting_row("other-meeting", "request", Some("uid:b"), Some(9), Some(900), 90),
+        meeting_row("no-identity-1", "request", None, None, None, 10),
+        meeting_row("no-identity-2", "request", None, None, None, 99),
+        meeting_row("reply", "response", Some("uid:c"), Some(1), None, 50),
+        meeting_row("reply-target", "request", Some("uid:c"), Some(0), None, 40),
+    ];
+    store.upsert_items(&rows).unwrap();
+
+    assert_eq!(store.meeting_replacement("old").unwrap().as_deref(), Some("request"));
+    assert_eq!(store.meeting_replacement("update").unwrap(), None, "the newest stays current");
+    assert_eq!(store.meeting_replacement("other-occ").unwrap(), None, "another occurrence");
+    assert_eq!(store.meeting_replacement("other-meeting").unwrap(), None, "another meeting");
+    assert_eq!(store.meeting_replacement("no-identity-1").unwrap(), None, "never guessed by subject");
+    assert_eq!(store.meeting_replacement("no-identity-2").unwrap(), None);
+    assert_eq!(store.meeting_replacement("reply-target").unwrap(), None, "a reply is not a replacement");
+    assert_eq!(store.meeting_replacement("missing").unwrap(), None);
+}
+
+#[test]
+fn the_organizers_counters_decide_before_arrival_order_and_a_cancellation_replaces() {
+    let (_directory, store) = temp_store();
+    store
+        .upsert_items(&[
+            meeting_row("newer-first", "request", Some("uid:a"), Some(4), Some(400), 10),
+            meeting_row("older-later", "request", Some("uid:a"), Some(3), Some(300), 30),
+            meeting_row("req", "request", Some("uid:z"), Some(0), Some(1), 10),
+            meeting_row("cancel", "cancellation", Some("uid:z"), Some(1), Some(2), 20),
+            meeting_row("copy-1", "request", Some("uid:t"), Some(2), Some(5), 10),
+            meeting_row("copy-2", "request", Some("uid:t"), Some(2), Some(5), 11),
+        ])
+        .unwrap();
+    assert_eq!(store.meeting_replacement("older-later").unwrap().as_deref(), Some("request"));
+    assert_eq!(store.meeting_replacement("newer-first").unwrap(), None);
+    assert_eq!(store.meeting_replacement("req").unwrap().as_deref(), Some("cancellation"));
+    assert_eq!(store.meeting_replacement("cancel").unwrap(), None);
+    assert_eq!(store.meeting_replacement("copy-1").unwrap().as_deref(), Some("request"));
+    assert_eq!(store.meeting_replacement("copy-2").unwrap(), None, "exactly one copy stays current");
+}
+
+#[test]
+fn a_deleted_or_draft_message_does_not_replace_a_request() {
+    let (_directory, store) = temp_store();
+    let mut draft = meeting_row("draft", "request", Some("uid:a"), Some(5), Some(500), 50);
+    draft.is_draft = true;
+    store
+        .upsert_items(&[meeting_row("old", "request", Some("uid:a"), Some(0), Some(1), 10), draft])
+        .unwrap();
+    assert_eq!(store.meeting_replacement("old").unwrap(), None);
+    store.upsert_item(&meeting_row("update", "request", Some("uid:a"), Some(1), Some(2), 20)).unwrap();
+    assert!(store.meeting_replacement("old").unwrap().is_some());
+    store.delete_item("update").unwrap();
+    assert_eq!(store.meeting_replacement("old").unwrap(), None, "a deleted update no longer replaces it");
+}
+
+#[test]
+fn meeting_identity_survives_a_later_read_that_lacks_it() {
+    let (_directory, store) = temp_store();
+    store
+        .upsert_item(&meeting_row("m", "request", Some("uid:a"), Some(2), Some(7), 10))
+        .unwrap();
+    // A read from a server that omitted the identity must not erase it.
+    let mut bare = meeting_row("m", "request", None, None, None, 10);
+    bare.change_key = Some("k2".to_string());
+    store.upsert_item(&bare).unwrap();
+    let kept = store.get_item("m").unwrap().unwrap().meeting.unwrap();
+    assert_eq!(kept.key.as_deref(), Some("uid:a"));
+    assert_eq!((kept.sequence, kept.stamp), (Some(2), Some(7)));
+    assert!(store.get_item("plain-missing").unwrap().is_none());
+    store.upsert_item(&item("plain", "inbox", "Lunch", 5)).unwrap();
+    assert!(store.get_item("plain").unwrap().unwrap().meeting.is_none());
 }

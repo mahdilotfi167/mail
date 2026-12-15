@@ -40,6 +40,8 @@ import { Dialog, DialogContent, DialogHeader } from '@/components/ui/dialog';
 import { EmptyState } from '@/components/states/empty-state';
 import { MailBodyFrame } from './mail-body-frame';
 import { MessageCard } from './message-card';
+import { markSupersededInvitations } from '@/lib/meeting-identity';
+import { responseDraft, responseSource, type ResponseKind } from '@/lib/response-draft';
 
 const categoryNames: Record<string, string> = { red: 'Finance', blue: 'Project', teal: 'Travel', purple: 'HR', gray: 'Newsletter', green: 'Personal', orange: 'Travel', yellow: 'FYI', pink: 'Family', brown: 'Work' };
 
@@ -56,6 +58,7 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
     folders,
     categories,
     openComposer,
+    composer,
     setAgentOpen,
     toast,
   } = useApp();
@@ -72,13 +75,15 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
   const [scrolled, setScrolled] = useState(false);
   const [focusIndex, setFocusIndex] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const flagPending = useRef(false);
 
   const summary = query.data?.summary;
   const messages = useMemo(
-    () => [...(query.data?.messages ?? [])].sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt)),
+    () => markSupersededInvitations([...(query.data?.messages ?? [])].sort((a, b) => Date.parse(a.receivedAt) - Date.parse(b.receivedAt))),
     [query.data?.messages],
   );
   const latest = messages.at(-1);
+  const responseMessage = responseSource(messages, activeAccountId, folderId) ?? latest;
   const folder = folders.find((item) => item.id === folderId);
   const accountEmail = accounts.find((account) => account.id === activeAccountId)?.email ?? '';
   const theme = dark ? 'dark' : 'light';
@@ -164,33 +169,38 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
   const expandAll = () => setExpanded(new Set(messages.map((message) => message.id)));
   const collapseAll = () => setExpanded(new Set());
 
-  const replyDraft = (kind: 'reply' | 'reply-all' | 'forward', message: MailMessage) => {
-    const subject = kind === 'forward'
-      ? `${t('Forward')}: ${message.subject}`
-      : message.subject.startsWith('Re:') ? message.subject : `Re: ${message.subject}`;
-    const replyTargets = message.replyTo.length ? message.replyTo : [message.from];
-    const recipients = kind === 'forward' ? [] : replyTargets;
-    const cc = kind === 'reply-all'
-      ? [...message.to, ...message.cc]
-        .filter((person) => person.email !== accountEmail && person.email !== message.from.email)
-        .filter((person, index, list) => list.findIndex((other) => other.email === person.email) === index)
-      : [];
-    const quote = message.content.text ?? message.body.text ?? (message.body.html ? message.body.html.replace(/<[^>]+>/g, ' ').slice(0, 4000) : '');
+  const replyDraft = (kind: ResponseKind, message: MailMessage) => {
+    if (composer) {
+      toast(t('Close the current composer first.'), { tone: 'negative' });
+      return;
+    }
+    const draft = responseDraft(message, kind, accountEmail);
+    if (!draft) {
+      const reason = kind === 'forward' && message.attachments.length > 0
+        ? "Forwarding messages with attachments isn't supported yet." : 'This message cannot be replied to or forwarded.';
+      toast(t(reason), { tone: 'negative' });
+      return;
+    }
+    openComposer({ inline: true, sourceMessageId: message.id, draft, originalText: message.body.text ?? message.content.text });
+  };
+
+  const editDraft = (message: MailMessage) => {
+    if (composer) {
+      toast(t('Close the current composer first.'), { tone: 'negative' });
+      return;
+    }
     openComposer({
       inline: true,
-      sourceMessageId: message.id,
       draft: {
+        id: message.id,
         accountId: activeAccountId,
-        to: recipients,
-        cc,
-        bcc: [],
-        subject,
-        body: kind === 'forward'
-          ? `\n\n---------- Forwarded message ----------\n${quote}`
-          : `\n\n> ${quote.replace(/\n/g, '\n> ')}`,
-        attachments: kind === 'forward' ? message.attachments.filter((attachment) => !attachment.inline) : [],
-        replyTo: message.id,
-        kind,
+        to: message.to,
+        cc: message.cc,
+        bcc: message.bcc,
+        subject: message.subject,
+        body: message.body.text ?? message.content.text ?? '',
+        attachments: [],
+        kind: 'new',
       },
     });
   };
@@ -241,12 +251,21 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
     navigate(`/mail/${encodeURIComponent(folderId)}`);
   };
 
-  const flag = () => {
-    void actions.toggleFlag.mutateAsync({ accountId: activeAccountId, ids: [summary.id] }).then(
-      () => toast(t('Flag')),
-      (error) => toast(error instanceof Error ? error.message : t('Something went wrong.'), { tone: 'negative' }),
-    );
+  const flag = async (message = latest) => {
+    if (flagPending.current) return;
+    flagPending.current = true;
+    try {
+      const result = await actions.toggleFlag.mutateAsync({ accountId: activeAccountId, ids: [message.id], value: !message.flagged });
+      if (result.needsReconcile) toast(t('Sync to refresh the message flag.'));
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('Something went wrong.'), { tone: 'negative' });
+    } finally {
+      flagPending.current = false;
+    }
   };
+  const flagLabel = messages.length > 1
+    ? t(latest.flagged ? 'Clear latest message flag' : 'Flag latest message')
+    : t(latest.flagged ? 'Clear flag' : 'Flag');
 
   const moveTo = (target: string) => {
     void actions.move.mutateAsync({ accountId: activeAccountId, ids: [summary.id], folderId: target });
@@ -306,7 +325,7 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
 
   return (
     <article aria-label={t('Message')} data-mail-reader className="flex h-full min-w-0 flex-1 flex-col bg-surface-default-primary" dir="auto">
-      <div className="flex h-[var(--toolbar-h)] shrink-0 items-center gap-0.5 border-b border-border-default-secondary px-2">
+      <div className="flex min-h-[var(--toolbar-h)] shrink-0 flex-wrap content-center items-center gap-x-0.5 gap-y-1 border-b border-border-default-secondary px-2 py-1">
         <Tooltip content={t('Reply')}><IconButton label={t('Reply')} onClick={() => void runAction('reply', 'reader')}><Reply data-mirror-rtl /></IconButton></Tooltip>
         <Tooltip content={t('Reply all')}><IconButton label={t('Reply all')} onClick={() => void runAction('reply-all', 'reader')}><ReplyAll data-mirror-rtl /></IconButton></Tooltip>
         <Tooltip content={t('Forward')}><IconButton label={t('Forward')} onClick={() => void runAction('forward', 'reader')}><Forward data-mirror-rtl /></IconButton></Tooltip>
@@ -322,7 +341,7 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
-        <Tooltip content={t('Flag')}><IconButton label={t('Flag')} onClick={() => void runAction('flag', 'reader')} tone={latest.flagged ? 'negative' : 'default'}><Flag className={cn(latest.flagged && 'fill-content-negative-primary')} /></IconButton></Tooltip>
+        <Tooltip content={flagLabel}><IconButton label={flagLabel} disabled={actions.toggleFlag.isPending} onClick={() => void flag()} tone={latest.flagged ? 'negative' : 'default'}><Flag className={cn(latest.flagged && 'fill-content-negative-primary')} /></IconButton></Tooltip>
         <DropdownMenu>
           <DropdownMenuTrigger asChild><IconButton label={t('Categorize')}><Tag /></IconButton></DropdownMenuTrigger>
           <DropdownMenuContent>
@@ -351,7 +370,7 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
             <DropdownMenuItem onSelect={() => setZoom(1)}>Zoom 100%</DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
-        <div className="ms-auto flex items-center gap-1">
+        <div className="ms-auto flex shrink-0 items-center gap-1">
           <Button variant="soft" size="sm" onClick={() => void runAction('ask-ai', 'reader')}>
             <Sparkles className="size-4" /> {t('Ask AI')}
           </Button>
@@ -361,7 +380,7 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
       </div>
 
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto" onScroll={(event) => setScrolled(event.currentTarget.scrollTop > 48)}>
-        <header className={cn('sticky top-0 z-10 border-b border-border-default-secondary bg-surface-default-primary/95 px-6 backdrop-blur transition-[padding]', scrolled ? 'py-2' : 'pb-4 pt-5')}>
+        <header className={cn('sticky top-0 z-10 wrap-anywhere border-b border-border-default-secondary bg-surface-default-primary/95 px-6 backdrop-blur transition-[padding]', scrolled ? 'py-2' : 'pb-4 pt-5')}>
           <div className="flex flex-wrap items-start gap-2">
             <h1 className={cn('min-w-0 flex-1 font-medium leading-7', scrolled ? 'text-lg' : 'text-xl')} dir={detectDirection(summary.subject)}>{bdi(summary.subject)}</h1>
             <div className="flex shrink-0 items-center gap-1">
@@ -418,6 +437,9 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
                 onTrustSender={() => trustSender(message)}
                 onToggleOriginal={() => toggleOriginal(message)}
                 onReply={(kind) => replyDraft(kind, message)}
+                onFlag={messages.length > 1 ? () => void flag(message) : undefined}
+                flagPending={actions.toggleFlag.isPending}
+                onEditDraft={message.draft ? () => editDraft(message) : undefined}
                 onAskAi={() => openAgent(message)}
                 onViewOriginal={() => setOriginalMessage(message)}
                 onToast={toast}
@@ -496,9 +518,9 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
         markUnread={() => markRead(false)}
         flag={flag}
         move={() => { setMoveOpen(true); return true; }}
-        reply={() => replyDraft('reply', latest)}
-        replyAll={() => replyDraft('reply-all', latest)}
-        forward={() => replyDraft('forward', latest)}
+        reply={() => replyDraft('reply', responseMessage ?? latest)}
+        replyAll={() => replyDraft('reply-all', responseMessage ?? latest)}
+        forward={() => replyDraft('forward', responseMessage ?? latest)}
         askAi={askAi}
         zoomIn={() => zoomBy(0.1)}
         zoomOut={() => zoomBy(-0.1)}

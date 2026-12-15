@@ -1,0 +1,10 @@
+{
+  "accountId": "acc-1",
+  "to": [{ "name": "recipient.one@example.test", "email": "recipient.one@example.test" }],
+  "cc": [],
+  "bcc": [],
+  "subject": "Contract plain send",
+  "body": "Plain body with a link https://example.test/x",
+  "attachments": [],
+  "kind": "new"
+}

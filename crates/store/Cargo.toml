@@ -16,7 +16,12 @@ uuid = { version = "1", features = ["v4"] }
 zeroize = "1.9"
 
 [dev-dependencies]
+mail-agent-secrets = { path = "../secrets" }
 tempfile = "3"
+
+[[example]]
+name = "e2e-inspect-store"
+path = "../../tools/e2e/inspect-store.rs"
 
 [lints.rust]
 unsafe_code = "deny"

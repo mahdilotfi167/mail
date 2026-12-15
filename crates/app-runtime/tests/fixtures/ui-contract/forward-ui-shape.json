@@ -1,0 +1,22 @@
+{
+  "accountId": "acc-1",
+  "to": [],
+  "cc": [],
+  "bcc": [],
+  "subject": "FW: Contract",
+  "body": "Forward prefix",
+  "attachments": [
+    {
+      "id": "att-1",
+      "name": "a.pdf",
+      "size": 12,
+      "mime": "application/pdf",
+      "kind": "document",
+      "inline": false,
+      "contentId": "cid-1",
+      "dangerous": false
+    }
+  ],
+  "replyTo": "message-1",
+  "kind": "forward"
+}

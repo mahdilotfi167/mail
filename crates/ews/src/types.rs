@@ -177,6 +177,17 @@ impl ItemBody {
     }
 }
 
+/// Properties that identify a meeting and put its messages in order.
+const MEETING_IDENTITY_PROPERTIES: &[&str] = &[
+    "calendar:UID",
+    "calendar:RecurrenceId",
+    "calendar:OriginalStart",
+    "calendar:CalendarItemType",
+    "calendar:AppointmentSequenceNumber",
+    "calendar:DateTimeStamp",
+    "meeting:AssociatedCalendarItemId",
+];
+
 #[derive(Debug, Clone)]
 pub struct ItemShape {
     pub base_shape: BaseShape,
@@ -224,7 +235,61 @@ impl ItemShape {
     /// `AllProperties` returns them for every item type, and the extra
     /// properties `default()` adds (conversation id, received time) come with it.
     pub fn sync_feed() -> Self {
-        Self::all_properties()
+        let mut shape = Self::all_properties().with_flag();
+        shape.add_meeting_identity();
+        shape
+    }
+
+    pub(crate) fn with_flag(mut self) -> Self {
+        self.additional_properties.push("item:Flag".into());
+        self
+    }
+
+    pub(crate) fn without_flag(mut self) -> Self {
+        self.additional_properties
+            .retain(|property| property != "item:Flag");
+        self
+    }
+
+    pub(crate) fn asks_for_flag(&self) -> bool {
+        self.additional_properties
+            .iter()
+            .any(|property| property == "item:Flag")
+    }
+
+    pub(crate) fn flag_only() -> Self {
+        Self {
+            additional_properties: Vec::new(),
+            ..Self::id_only()
+        }
+        .with_flag()
+    }
+
+    /// Ask for what names a meeting and orders its revisions. Exchange leaves
+    /// a property out of a message it does not apply to, so a plain message
+    /// is unaffected.
+    /// The same shape without the meeting identity properties, for a server
+    /// that refuses them. Reads only; nothing is lost but the identity.
+    pub fn without_meeting_identity(&self) -> Self {
+        let mut shape = self.clone();
+        shape
+            .additional_properties
+            .retain(|property| !MEETING_IDENTITY_PROPERTIES.contains(&property.as_str()));
+        shape
+    }
+
+    pub fn asks_for_meeting_identity(&self) -> bool {
+        self.additional_properties
+            .iter()
+            .any(|property| MEETING_IDENTITY_PROPERTIES.contains(&property.as_str()))
+    }
+
+    fn add_meeting_identity(&mut self) {
+        for property in MEETING_IDENTITY_PROPERTIES {
+            if !self.additional_properties.iter().any(|known| known == property) {
+                self.additional_properties.push((*property).to_owned());
+            }
+        }
     }
 
     pub fn html_body(mut self) -> Self {
@@ -235,7 +300,8 @@ impl ItemShape {
     /// The shape the reader needs for one message: all header properties, the
     /// HTML body, and the fields that identify the unique part of a reply.
     pub fn message_detail() -> Self {
-        let mut shape = Self::all_properties().html_body();
+        let mut shape = Self::all_properties().html_body().with_flag();
+        shape.add_meeting_identity();
         shape
             .additional_properties
             .push("item:UniqueBody".to_owned());
@@ -388,12 +454,25 @@ impl Traversal {
 #[derive(Debug, Clone, Default)]
 pub struct Folder {
     pub id: FolderId,
+    pub change_key: Option<ChangeKey>,
     pub parent_id: Option<FolderId>,
     pub display_name: Option<String>,
     pub folder_class: Option<String>,
     pub total_count: Option<u32>,
     pub unread_count: Option<u32>,
     pub child_folder_count: Option<u32>,
+}
+
+/// Fresh server properties for validating a folder write. Unknown emptiness
+/// does not mean zero; these are intentionally separate from sync metadata.
+#[derive(Debug)]
+pub struct FolderWriteState {
+    pub folder: Folder,
+    pub is_special: bool,
+    pub associated_count: Option<u32>,
+    pub folder_flags: Option<u32>,
+    pub entry_id: Option<Vec<u8>>,
+    pub archive_entry_id: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,6 +527,48 @@ pub struct MeetingInfo {
     pub time_zone: Option<String>,
     pub required: Vec<Attendee>,
     pub optional: Vec<Attendee>,
+    /// `calendar:UID`: names the meeting across every request, update and
+    /// cancellation the organizer sends for it.
+    pub uid: Option<String>,
+    /// `calendar:RecurrenceId`: which occurrence of a recurring meeting this
+    /// message is about. Absent for a single meeting or a whole series.
+    pub recurrence_id: Option<String>,
+    /// `calendar:OriginalStart`: where an occurrence started before it moved.
+    pub original_start: Option<String>,
+    /// `Single`, `Occurrence`, `Exception` or `RecurringMaster`.
+    pub calendar_item_type: Option<String>,
+    /// `calendar:AppointmentSequenceNumber`: the organizer's revision counter.
+    pub sequence: Option<i64>,
+    /// `calendar:DateTimeStamp`: when the organizer produced this version.
+    pub date_time_stamp: Option<String>,
+    /// `meeting:AssociatedCalendarItemId`, the mailbox's own calendar item.
+    pub associated_calendar_item: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlagStatus {
+    NotFlagged,
+    Flagged,
+    Complete,
+}
+
+/// A fresh, identity-checked read for a flag-only write. The item's exact XML
+/// type matters for meeting messages, and the change key guards the update.
+pub struct MessageFlagSnapshot {
+    pub(crate) id: ItemId,
+    pub(crate) element: &'static str,
+    pub(crate) status: FlagStatus,
+}
+
+impl FlagStatus {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text {
+            "NotFlagged" => Some(Self::NotFlagged),
+            "Flagged" => Some(Self::Flagged),
+            "Complete" => Some(Self::Complete),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -474,6 +595,7 @@ pub struct Item {
     pub required_attendees: Vec<Mailbox>,
     pub optional_attendees: Vec<Mailbox>,
     pub is_read: Option<bool>,
+    pub flag_status: Option<FlagStatus>,
     pub has_attachments: Option<bool>,
     pub importance: Option<String>,
     pub item_class: Option<String>,
@@ -724,6 +846,47 @@ pub struct ForwardDraft {
     pub body: Option<ItemBody>,
     pub to: Vec<Mailbox>,
     pub cc: Vec<Mailbox>,
+}
+
+/// A native response to a specific Exchange message, not a new message with a subject prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageResponseKind {
+    Reply,
+    ReplyAll,
+    Forward,
+}
+
+/// A message loaded before a composer write. Missing draft state is not treated as false.
+#[derive(Debug, Clone)]
+pub struct ComposeMessage {
+    pub item: Item,
+    pub is_draft: Option<bool>,
+    pub is_submitted: Option<bool>,
+    pub conversation_index: Option<Vec<u8>>,
+    pub internet_message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+}
+
+impl ComposeMessage {
+    pub fn has_thread_reference(&self) -> bool {
+        self.conversation_index.as_deref().is_some_and(valid_conversation_index)
+            || self.internet_message_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+    }
+
+    /// Require a native link to the original. A matching subject or a
+    /// conversation id derived from the subject alone is not proof of a link.
+    pub fn responds_to(&self, original: &Self) -> bool {
+        let child_index = self.conversation_index.as_deref().zip(original.conversation_index.as_deref())
+            .is_some_and(|(child, parent)| valid_conversation_index(child) && valid_conversation_index(parent)
+                && child.len() > parent.len() && child.starts_with(parent));
+        let direct_reply = self.in_reply_to.as_deref().zip(original.internet_message_id.as_deref())
+            .is_some_and(|(reference, original_id)| reference == original_id && !original_id.trim().is_empty());
+        child_index || direct_reply
+    }
+}
+
+fn valid_conversation_index(index: &[u8]) -> bool {
+    index.first() == Some(&1) && index.len() >= 22 && (index.len() - 22).is_multiple_of(5)
 }
 
 #[derive(Debug, Clone)]

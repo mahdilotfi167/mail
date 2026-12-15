@@ -17,9 +17,9 @@ import {
 } from 'lucide-react';
 import { useApp } from '@/app/app-context';
 import { useI18n } from '@/i18n/i18n';
-import { navigate, useRoute } from '@/router';
+import { navigate, parseHash, useRoute } from '@/router';
 import { cn } from '@/lib/utils';
-import type { Folder as FolderType, FolderKind } from '@/api/types';
+import type { Folder as FolderType, FolderKind, FolderWriteResponse } from '@/api/types';
 import { Avatar } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { IconButton } from '@/components/ui/icon-button';
@@ -36,6 +36,7 @@ import {
 import { useMessageActions } from '@/data/hooks';
 import { useQueryClient } from '@tanstack/react-query';
 import { mailCommand } from '@/api/client';
+import { FolderDialog, type FolderEdit } from './folder-dialog';
 
 const folderIcons: Record<FolderKind, typeof Inbox> = {
   inbox: Inbox,
@@ -66,6 +67,7 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
   const [pinned, setPinned] = useState<Set<string>>(() => new Set(folders.filter((folder) => folder.pinned).map((folder) => folder.id)));
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['f-projects']));
   const [dropTarget, setDropTarget] = useState<string | null>(null);
+  const [folderEdit, setFolderEdit] = useState<FolderEdit | null>(null);
   const actions = useMessageActions();
   const client = useQueryClient();
 
@@ -82,14 +84,35 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
     () => folders.filter((folder) => folder.accountId === activeAccountId),
     [folders, activeAccountId],
   );
-  const byKind = (kind: FolderKind) => accountFolders.filter((folder) => folder.kind === kind);
-  const customRoots = accountFolders.filter((folder) => folder.kind === 'custom' && !folder.parentId);
+  const folderIds = new Set(accountFolders.map((folder) => folder.id));
+  const customRoots = accountFolders.filter((folder) => folder.kind === 'custom' && (!folder.parentId || !folderIds.has(folder.parentId)));
   const activeFolderId = route.name === 'mail' ? route.folderId : '';
 
   const openFolder = (folderId: string) => {
     clearSelection();
     navigate(`/mail/${encodeURIComponent(folderId)}`);
     onClose?.();
+  };
+
+  const reconcileFolder = (edit: FolderEdit, result: FolderWriteResponse) => {
+    if (result.outcome === 'confirmed') {
+      if (edit.kind === 'create') {
+        setExpanded((current) => new Set(current).add(result.parentFolderId));
+        toast(t('Folder created.'));
+      } else if (edit.kind === 'rename') {
+        toast(t('Folder renamed.'));
+      } else if (result.movedToDeletedItems) {
+        const current = parseHash(window.location.hash);
+        if (current.name === 'mail' && current.folderId === edit.folder.id) {
+          const inbox = accountFolders.find((folder) => folder.kind === 'inbox');
+          openFolder(inbox?.id ?? 'f-inbox');
+        }
+        toast(t('Folder moved to Deleted Items.'));
+      }
+    }
+    void client.invalidateQueries({ queryKey: ['bootstrap'] });
+    void client.invalidateQueries({ queryKey: ['conversations'] });
+    void client.invalidateQueries({ queryKey: ['search'] });
   };
 
   const moveMessages = async (folder: FolderType, messageIds: string[]) => {
@@ -126,11 +149,13 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
     toast(t('Marked all as read'));
   };
 
-  const renderFolder = (folder: FolderType, depth = 0) => {
+  const renderFolder = (folder: FolderType, depth = 0, writableBranch = true, showChildren = true) => {
     const Icon = folderIcons[folder.kind];
-    const children = accountFolders.filter((item) => item.parentId === folder.id);
+    const children = showChildren ? accountFolders.filter((item) => item.parentId === folder.id && item.kind === 'custom') : [];
     const isExpanded = expanded.has(folder.id);
     const active = activeFolderId === folder.id;
+    const editable = writableBranch && folder.kind === 'custom';
+    const canCreate = editable || folder.kind === 'inbox';
     const row = (
       <div
         key={folder.id}
@@ -190,7 +215,7 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
           <span className="size-4" aria-hidden="true" />
         )}
         <Icon className="size-4 shrink-0 text-content-default-secondary" aria-hidden="true" />
-        <span className="min-w-0 flex-1 truncate">{t(folder.name)}</span>
+        <span className="min-w-0 flex-1 truncate" dir="auto">{folder.kind === 'custom' ? folder.name : t(folder.name)}</span>
         {folder.kind === 'drafts' && folder.total > 0 ? (
           <span className="text-2xs font-medium text-content-default-secondary tabular">{number(folder.total)}</span>
         ) : folder.unread > 0 && folder.kind !== 'junk' ? (
@@ -204,8 +229,9 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
         <ContextMenu>
           <ContextMenuTrigger asChild>{row}</ContextMenuTrigger>
           <ContextMenuContent>
-            <ContextMenuItem icon={<Plus />} onSelect={() => toast(t('New subfolder'))}>{t('New subfolder')}</ContextMenuItem>
-            <ContextMenuItem icon={<FilePen />} onSelect={() => toast(t('Rename'))}>{t('Rename')}</ContextMenuItem>
+            {canCreate ? <ContextMenuItem icon={<Plus />} onSelect={() => setFolderEdit({ kind: 'create', accountId: folder.accountId, parent: folder })}>{t('New subfolder')}</ContextMenuItem> : null}
+            {editable ? <ContextMenuItem icon={<FilePen />} onSelect={() => setFolderEdit({ kind: 'rename', folder })}>{t('Rename')}</ContextMenuItem> : null}
+            {editable ? <ContextMenuItem icon={<Trash2 />} destructive onSelect={() => setFolderEdit({ kind: 'delete', folder })}>{t('Delete folder')}</ContextMenuItem> : null}
             <ContextMenuItem icon={<FolderInput />} onSelect={() => toast(t('Move to…'))}>{t('Move to…')}</ContextMenuItem>
             <ContextMenuItem icon={<MailOpen />} onSelect={() => void markAllRead()}>{t('Mark all as read')}</ContextMenuItem>
             <ContextMenuItem
@@ -230,7 +256,7 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
         {isExpanded && children.length > 0
           ? [...children]
               .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
-              .map((child) => renderFolder(child, depth + 1))
+              .map((child) => renderFolder(child, depth + 1, canCreate))
           : null}
       </div>
     );
@@ -294,11 +320,19 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
               <span className="flex-1 truncate">{t('Unified Inbox')}</span>
             </div>
           ) : null}
-          {favorites.map((folder) => renderFolder(folder))}
+          {favorites.map((folder) => renderFolder(folder, 0, true, false))}
         </div>
 
-        <SectionLabel className="mt-4">{t('Folders')}</SectionLabel>
-        <div role="tree" aria-label={t('Folders')}>{distinguished.map((folder) => renderFolder(folder))}</div>
+        <div className="mt-4 flex items-center justify-between">
+          <SectionLabel>{t('Folders')}</SectionLabel>
+          {account && account.id === activeAccountId ? (
+            <IconButton label={t('New folder')} onClick={() => setFolderEdit({ kind: 'create', accountId: account.id })}><Plus /></IconButton>
+          ) : null}
+        </div>
+        <div role="tree" aria-label={t('Folders')}>
+          {distinguished.map((folder) => renderFolder(folder))}
+          {customRoots.sort((a, b) => a.name.localeCompare(b.name)).map((folder) => renderFolder(folder))}
+        </div>
 
         <SectionLabel className="mt-4">{t('Categories')}</SectionLabel>
         <div className="flex flex-wrap gap-1.5 px-2 py-1">
@@ -339,6 +373,7 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
       </div>
 
       <SyncLine sync={sync} />
+      {folderEdit ? <FolderDialog edit={folderEdit} onClose={() => setFolderEdit(null)} onResult={(result) => reconcileFolder(folderEdit, result)} /> : null}
     </aside>
   );
 }

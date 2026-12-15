@@ -18,6 +18,8 @@ pub struct SearchQuery {
     pub folder_id: Option<String>,
     #[serde(default)]
     pub unread_only: bool,
+    #[serde(default)]
+    pub flagged_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_attachments: Option<bool>,
     /// Inclusive lower bound on `received_at`, UNIX milliseconds.
@@ -47,6 +49,7 @@ impl Default for SearchQuery {
             text: String::new(),
             folder_id: None,
             unread_only: false,
+            flagged_only: false,
             has_attachments: None,
             received_after: None,
             received_before: None,

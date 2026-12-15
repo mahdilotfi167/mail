@@ -38,6 +38,63 @@ pub struct FolderRecord {
     pub sort_order: i64,
 }
 
+/// What a meeting message says about which meeting it belongs to.
+///
+/// `key` is an opaque identity built by the sync layer from the meeting's UID
+/// (or its calendar item) and the occurrence the message is about. Two
+/// messages with the same key are about the same meeting occurrence. A message
+/// the server gave no reliable identity for has `key: None` and is never
+/// compared with another.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct MeetingIdentity {
+    /// `request`, `cancellation`, `response` or `outdated`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// The organizer's revision counter (`AppointmentSequenceNumber`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence: Option<i64>,
+    /// When the organizer produced this version (`DateTimeStamp`), UNIX ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<i64>,
+}
+
+impl MeetingIdentity {
+    /// Whether `self`, received at `received`, is a later version of the same
+    /// meeting than `other`, received at `other_received`.
+    ///
+    /// The organizer's own counters decide when both sides carry them and
+    /// differ. A pair they cannot separate (the same version sent twice, or no
+    /// counters) falls back to arrival order, so exactly one of two copies of a
+    /// version stays current. Messages of different meetings or occurrences are
+    /// never newer than each other.
+    pub fn is_newer_than(
+        &self,
+        received: Option<i64>,
+        other: &MeetingIdentity,
+        other_received: Option<i64>,
+    ) -> bool {
+        if self.key.is_none() || self.key != other.key {
+            return false;
+        }
+        if let (Some(mine), Some(theirs)) = (self.sequence, other.sequence)
+            && mine != theirs
+        {
+            return mine > theirs;
+        }
+        if let (Some(mine), Some(theirs)) = (self.stamp, other.stamp)
+            && mine != theirs
+        {
+            return mine > theirs;
+        }
+        match (received, other_received) {
+            (Some(mine), Some(theirs)) => mine > theirs,
+            _ => false,
+        }
+    }
+}
+
 /// An item header row.
 ///
 /// Bodies and attachment bytes are deliberately not part of this record. The
@@ -71,6 +128,9 @@ pub struct ItemRecord {
     pub sent_at: Option<i64>,
     #[serde(default)]
     pub is_read: bool,
+    /// Active follow-up flag; `None` means the server did not supply a status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flagged: Option<bool>,
     #[serde(default)]
     pub is_draft: bool,
     #[serde(default)]
@@ -86,6 +146,9 @@ pub struct ItemRecord {
     pub preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<i64>,
+    /// Set for meeting requests, replies and cancellations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting: Option<MeetingIdentity>,
 }
 
 /// Sanitized message content, fetched on demand.

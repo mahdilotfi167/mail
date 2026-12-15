@@ -134,6 +134,7 @@ export interface ConversationSummary {
   messageCount: number;
   hasAttachments: boolean;
   flagged: boolean;
+  flagTargetId?: Id;
   categories: CategoryColor[];
   importance: 'normal' | 'high' | 'low';
   draft?: boolean;
@@ -154,7 +155,8 @@ export interface Meeting {
   end: Iso;
   timeZone: string;
   location?: string;
-  organizer: Contact;
+  /** Omitted when a meeting response does not identify its organizer. */
+  organizer?: Contact;
   attendees: Contact[];
   myResponse: 'needs-action' | 'accepted' | 'tentative' | 'declined';
   conflicts?: string[];
@@ -167,6 +169,12 @@ export interface Meeting {
   recurring?: boolean;
   /** A newer version of the invitation exists, so this one cannot be answered. */
   outOfDate?: boolean;
+  /** Names the meeting occurrence (UID plus occurrence). Never derived from a subject. */
+  identityKey?: string;
+  /** The organizer's revision counter for this version of the meeting. */
+  sequence?: number;
+  /** When the organizer produced this version, UNIX milliseconds. */
+  stamp?: number;
   /** On a reply: who answered and what they said. */
   replier?: { contact: Contact; response: Meeting['myResponse'] };
   /** Everyone invited, with the answer recorded for each. */
@@ -498,10 +506,13 @@ export type MailRequest =
   | { op: 'get_message'; accountId: Id; messageId: Id }
   | { op: 'mark_read'; accountId: Id; ids: Id[] }
   | { op: 'mark_unread'; accountId: Id; ids: Id[] }
-  | { op: 'toggle_flag'; accountId: Id; ids: Id[]; value?: boolean }
+  | { op: 'toggle_flag'; accountId: Id; ids: [Id]; value: boolean }
   | { op: 'archive_messages'; accountId: Id; ids: Id[] }
   | { op: 'delete_messages'; accountId: Id; ids: Id[] }
   | { op: 'move_messages'; accountId: Id; ids: Id[]; folderId: Id }
+  | { op: 'create_folder'; accountId: Id; parentFolderId?: Id; name: string }
+  | { op: 'rename_folder'; accountId: Id; folderId: Id; expectedName: string; name: string }
+  | { op: 'delete_folder'; accountId: Id; folderId: Id; confirmedName: string; confirmedParentId: Id | null; confirmed: true }
   | {
       op: 'categorize_messages';
       accountId: Id;
@@ -541,6 +552,7 @@ export type MailRequest =
   | { op: 'update_settings'; patch: Partial<Settings> }
   | { op: 'save_draft'; draft: ComposerDraft }
   | { op: 'send_message'; draft: ComposerDraft }
+  | { op: 'acknowledge_composer_send'; accountId: Id; receipt: string }
   | { op: 'sync_action'; action: 'now' | 'pause' | 'resume' }
   | { op: 'discover_account'; email: string }
   | { op: 'connect_mock'; endpoint: string }
@@ -595,8 +607,12 @@ export interface GetMessageResponse {
 export interface WriteResponse {
   updated: number;
   undoToken?: string;
-  flagged?: boolean;
+  needsReconcile?: boolean;
 }
+export type FolderWriteResponse =
+  | { outcome: 'confirmed'; folderId: Id; parentFolderId: Id; movedToDeletedItems: boolean }
+  | { outcome: 'refresh-needed'; folderId: Id }
+  | { outcome: 'unconfirmed' };
 export interface SearchResponse {
   items: ConversationSummary[];
   total: number;
@@ -631,15 +647,22 @@ export interface AutomationsResponse {
 export interface SettingsResponse {
   settings: Settings;
 }
-export interface SaveDraftResponse {
+type ComposerWriteFailure = { status: 'rejected' | 'unknown' | 'blocked'; error: string };
+
+export type SaveDraftResponse = {
+  status: 'confirmed';
   draftId: Id;
   savedAt: Iso;
-}
-export interface SendMessageResponse {
-  messageId: Id;
-  undoToken: string;
+  needsReconcile?: boolean;
+} | ComposerWriteFailure;
+export type SendMessageResponse = {
+  status: 'confirmed';
+  messageId: Id | null;
+  undoToken?: string;
   undoSeconds: number;
-}
+  needsReconcile?: boolean;
+  receipt?: string;
+} | ComposerWriteFailure;
 export interface SyncResponse {
   sync: SyncState;
 }
@@ -688,6 +711,9 @@ export interface MailResponseMap {
   archive_messages: WriteResponse;
   delete_messages: WriteResponse;
   move_messages: WriteResponse;
+  create_folder: FolderWriteResponse;
+  rename_folder: FolderWriteResponse;
+  delete_folder: FolderWriteResponse;
   categorize_messages: WriteResponse;
   search: SearchResponse;
   resolve_recipients: PeopleResponse;
@@ -711,6 +737,7 @@ export interface MailResponseMap {
   update_settings: SettingsResponse;
   save_draft: SaveDraftResponse;
   send_message: SendMessageResponse;
+  acknowledge_composer_send: { acknowledged: boolean };
   sync_action: SyncResponse;
   discover_account: DiscoverAccountResponse;
   connect_mock: ConnectMockResponse;

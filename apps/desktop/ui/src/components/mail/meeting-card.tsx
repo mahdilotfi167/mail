@@ -125,7 +125,7 @@ export function MeetingCard({
             <span className="inline-flex items-center gap-1.5"><MapPin className="size-4" aria-hidden="true" />{meeting.location ? <bdi>{meeting.location}</bdi> : t('No location')}</span>
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-content-default-secondary">
-            <span className="inline-flex items-center gap-1.5"><Users className="size-3.5" aria-hidden="true" />{t('Organizer')}: {bdi(meeting.organizer.name)}</span>
+            {meeting.organizer ? <span className="inline-flex items-center gap-1.5"><Users className="size-3.5" aria-hidden="true" />{t('Organizer')}: {bdi(meeting.organizer.name)}</span> : null}
             {meeting.attendees.length > 0 ? <span>{t('attendees', { count: number(meeting.attendees.length) })}</span> : null}
             {meeting.onlineUrl && !cancelled ? (
               <button type="button" onClick={() => void openExternalUrl(meeting.onlineUrl!)} className="inline-flex items-center gap-1 text-content-brand-primary hover:underline">

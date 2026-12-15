@@ -10,7 +10,9 @@ use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
 use crate::migrations;
-use crate::model::{AttachmentRecord, FolderRecord, ItemRecord, MessageBody, Participant};
+use crate::model::{
+    AttachmentRecord, FolderRecord, ItemRecord, MeetingIdentity, MessageBody, Participant,
+};
 use crate::normalize::{fts_expression, normalize_for_search};
 use crate::outbox::{
     ConflictDraft, ConflictRecord, ConflictResolution, ConflictStatus, EnqueueOutcome, OutboxDraft,
@@ -26,9 +28,10 @@ const FOLDER_COLUMNS: &str = "id, parent_id, display_name, folder_class, change_
 const ITEM_COLUMNS: &str = "i.id, i.folder_id, i.conversation_id, i.subject, i.sender_name, \
     i.sender_address, i.to_json, i.cc_json, i.bcc_json, i.received_at, i.sent_at, i.is_read, \
     i.is_draft, i.has_attachments, i.importance, i.categories_json, i.change_key, i.preview, \
-    i.size_bytes, i.reply_to_json";
+    i.size_bytes, i.reply_to_json, i.meeting_kind, i.meeting_key, i.meeting_seq, i.meeting_stamp, \
+    i.flagged";
 
-const ITEM_COLUMN_COUNT: usize = 20;
+const ITEM_COLUMN_COUNT: usize = 25;
 
 const ATTACHMENT_COLUMNS: &str = "id, item_id, name, content_type, size_bytes, is_inline, \
     content_id, content_hash, cache_path";
@@ -135,6 +138,41 @@ impl Store {
         self.connection.lock().map_err(|_| StoreError::LockPoisoned)
     }
 
+    /// Reserve a composer target before sending any Exchange write. A prior
+    /// unresolved attempt (including a process exit mid-write) wins atomically.
+    pub fn reserve_composer_write(&self, target: &str) -> StoreResult<Option<String>> {
+        let receipt = Uuid::new_v4().to_string();
+        let inserted = self.lock()?.execute(
+            "INSERT INTO composer_write_guards (target, receipt) VALUES (?1, ?2) \
+             ON CONFLICT(target) DO NOTHING",
+            params![target, receipt],
+        )?;
+        Ok((inserted == 1).then_some(receipt))
+    }
+
+    /// Internal only: release after a known save or when no uncertain write
+    /// occurred. Never called in response to a UI acknowledgement of a warning.
+    pub fn release_composer_write(&self, receipt: &str) -> StoreResult<()> {
+        self.lock()?.execute("DELETE FROM composer_write_guards WHERE receipt = ?1", [receipt])?;
+        Ok(())
+    }
+
+    /// Keep a confirmed send guarded until the UI actually receives the result.
+    pub fn confirm_composer_send(&self, receipt: &str) -> StoreResult<()> {
+        self.lock()?.execute(
+            "UPDATE composer_write_guards SET confirmed = 1 WHERE receipt = ?1",
+            [receipt],
+        )?;
+        Ok(())
+    }
+
+    pub fn acknowledge_composer_send(&self, receipt: &str) -> StoreResult<bool> {
+        Ok(self.lock()?.execute(
+            "DELETE FROM composer_write_guards WHERE receipt = ?1 AND confirmed = 1",
+            [receipt],
+        )? == 1)
+    }
+
     // ---------------------------------------------------------------------
     // Folders
     // ---------------------------------------------------------------------
@@ -163,6 +201,18 @@ impl Store {
         Ok(connection
             .query_row(&sql, [id], |row| row_to_folder(row, 0))
             .optional()?)
+    }
+
+    /// Store the server's item counts for a cached folder. Returns true only
+    /// when the row exists and a count actually changed.
+    pub fn update_folder_counts(&self, id: &str, unread: i64, total: i64) -> StoreResult<bool> {
+        let connection = self.lock()?;
+        let changed = connection.execute(
+            "UPDATE folders SET unread_count = ?2, total_count = ?3 \
+             WHERE id = ?1 AND (unread_count != ?2 OR total_count != ?3)",
+            params![id, unread, total],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn list_folders(&self) -> StoreResult<Vec<FolderRecord>> {
@@ -220,6 +270,53 @@ impl Store {
             .optional()?)
     }
 
+    /// Whether a later request or cancellation for the same meeting occurrence
+    /// is already stored, so this message no longer describes the current
+    /// meeting.
+    ///
+    /// Only messages with a reliable identity are compared: the same meeting
+    /// UID (or calendar item) and the same occurrence. A message the server gave
+    /// no identity for, a reply, a draft and a message about another meeting or
+    /// another occurrence of the same series never count. Nothing is matched by
+    /// subject.
+    ///
+    /// Returns the kind of the later message (`request` or `cancellation`).
+    pub fn meeting_replacement(&self, id: &str) -> StoreResult<Option<String>> {
+        let connection = self.lock()?;
+        let sql = format!("SELECT {ITEM_COLUMNS} FROM items i WHERE i.id = ?1");
+        let Some(target) = connection
+            .query_row(&sql, [id], |row| row_to_item(row, 0))
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let Some(identity) = target.meeting.as_ref() else {
+            return Ok(None);
+        };
+        let Some(key) = identity.key.as_deref() else {
+            return Ok(None);
+        };
+        if identity.kind != "request" {
+            return Ok(None);
+        }
+        let sql = format!(
+            "SELECT {ITEM_COLUMNS} FROM items i WHERE i.meeting_key = ?1 AND i.id <> ?2 \
+             AND i.is_deleted = 0 AND i.is_draft = 0 \
+             AND i.meeting_kind IN ('request', 'cancellation')"
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let candidates = statement.query_map(params![key, id], |row| row_to_item(row, 0))?;
+        for candidate in candidates {
+            let candidate = candidate?;
+            if let Some(newer) = candidate.meeting.as_ref()
+                && newer.is_newer_than(candidate.received_at, identity, target.received_at)
+            {
+                return Ok(Some(newer.kind.clone()));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn get_item_change_key(&self, id: &str) -> StoreResult<Option<String>> {
         let connection = self.lock()?;
         Ok(connection
@@ -268,6 +365,24 @@ impl Store {
             items.push(row?);
         }
         Ok(items)
+    }
+
+    /// The latest active flag in this folder's conversation, including items
+    /// outside the reader's bounded conversation window.
+    pub fn latest_flagged_item_id(
+        &self,
+        folder_id: &str,
+        conversation_id: &str,
+    ) -> StoreResult<Option<String>> {
+        let connection = self.lock()?;
+        Ok(connection
+            .query_row(
+                "SELECT id FROM items WHERE folder_id = ?1 AND conversation_id = ?2 AND is_deleted = 0 AND flagged = 1 \
+                 ORDER BY COALESCE(received_at, sent_at) DESC, id ASC LIMIT 1",
+                params![folder_id, conversation_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// List up to [`MAX_CONVERSATION_ITEMS`] items for a true conversation id,
@@ -500,6 +615,19 @@ impl Store {
             clauses.push("i.is_read = 0".to_string());
         }
 
+        if query.flagged_only {
+            let flagged = if query.group_by_conversation && expression.is_none() {
+                // Keep the normal representative (the newest message), even
+                // if only an older message in this folder carries the flag.
+                "(i.flagged = 1 OR (TRIM(COALESCE(i.conversation_id, '')) <> '' AND EXISTS (\
+                 SELECT 1 FROM items f WHERE f.conversation_id = i.conversation_id \
+                 AND f.folder_id = i.folder_id AND f.is_deleted = 0 AND f.flagged = 1)))"
+            } else {
+                "i.flagged = 1"
+            };
+            clauses.push(flagged.to_owned());
+        }
+
         if let Some(has_attachments) = query.has_attachments {
             clauses.push(format!(
                 "i.has_attachments = {}",
@@ -728,14 +856,17 @@ impl Store {
         for change in &batch.changes {
             match change {
                 SyncChange::ItemUpserted { item } => {
-                    if report_new_unread {
-                        // The old row is read in this same transaction: no
-                        // second read can race with the decision or observe a
-                        // half batch.
-                        let existed = get_item_tx(&transaction, &item.id)?.is_some();
-                        if !existed && !item.is_read && !item.is_draft {
-                            outcome.new_unread.push(NewMailRef::from_item(item));
-                        }
+                    // The old row is read in this same transaction: no second
+                    // read can race with the decision or observe a half batch.
+                    let existing = get_item_tx(&transaction, &item.id)?;
+                    if report_new_unread && existing.is_none() && !item.is_read && !item.is_draft {
+                        outcome.new_unread.push(NewMailRef::from_item(item));
+                    }
+                    if existing
+                        .as_ref()
+                        .is_some_and(|row| row.change_key != item.change_key)
+                    {
+                        mark_meeting_body_stale_tx(&transaction, &item.id)?;
                     }
                     upsert_item_tx(&transaction, item)?;
                     outcome.upserted_items += 1;
@@ -1339,6 +1470,7 @@ fn merge_fetched_item(
         received_at: fetched.received_at.or(existing.received_at),
         sent_at: fetched.sent_at.or(existing.sent_at),
         is_read: fetched.is_read,
+        flagged: fetched.flagged.or(existing.flagged),
         is_draft: existing.is_draft || fetched.is_draft,
         has_attachments: has_attachments || existing.has_attachments,
         importance: fetched.importance.clone().or(existing.importance),
@@ -1350,6 +1482,25 @@ fn merge_fetched_item(
         change_key: fetched.change_key.clone().or(existing.change_key),
         preview: fetched.preview.clone().or(existing.preview),
         size_bytes: fetched.size_bytes.or(existing.size_bytes),
+        meeting: merge_meeting(fetched.meeting.as_ref(), existing.meeting),
+    }
+}
+
+/// A detail fetch may carry the meeting identity the sync feed lacked, or the
+/// other way round. Keep whichever side knows a part of it.
+fn merge_meeting(
+    fetched: Option<&MeetingIdentity>,
+    existing: Option<MeetingIdentity>,
+) -> Option<MeetingIdentity> {
+    match (fetched, existing) {
+        (Some(fetched), Some(existing)) => Some(MeetingIdentity {
+            kind: fetched.kind.clone(),
+            key: fetched.key.clone().or(existing.key),
+            sequence: fetched.sequence.or(existing.sequence),
+            stamp: fetched.stamp.or(existing.stamp),
+        }),
+        (Some(fetched), None) => Some(fetched.clone()),
+        (None, existing) => existing,
     }
 }
 
@@ -1363,9 +1514,9 @@ fn upsert_item_tx(transaction: &Transaction<'_>, item: &ItemRecord) -> StoreResu
          (id, folder_id, conversation_id, subject, sender_name, sender_address, to_json, \
           cc_json, bcc_json, received_at, sent_at, is_read, is_draft, has_attachments, \
           importance, categories_json, change_key, preview, size_bytes, reply_to_json, \
-          is_deleted) \
+          meeting_kind, meeting_key, meeting_seq, meeting_stamp, flagged, is_deleted) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-          ?17, ?18, ?19, ?20, 0) \
+          ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, 0) \
          ON CONFLICT(id) DO UPDATE SET folder_id = excluded.folder_id, \
           conversation_id = excluded.conversation_id, subject = excluded.subject, \
           sender_name = excluded.sender_name, sender_address = excluded.sender_address, \
@@ -1375,7 +1526,13 @@ fn upsert_item_tx(transaction: &Transaction<'_>, item: &ItemRecord) -> StoreResu
           has_attachments = excluded.has_attachments, importance = excluded.importance, \
           categories_json = excluded.categories_json, change_key = excluded.change_key, \
           preview = excluded.preview, size_bytes = excluded.size_bytes, \
-          reply_to_json = excluded.reply_to_json, is_deleted = 0",
+          reply_to_json = excluded.reply_to_json, \
+          meeting_kind = COALESCE(excluded.meeting_kind, items.meeting_kind), \
+          meeting_key = COALESCE(excluded.meeting_key, items.meeting_key), \
+          meeting_seq = COALESCE(excluded.meeting_seq, items.meeting_seq), \
+          meeting_stamp = COALESCE(excluded.meeting_stamp, items.meeting_stamp), \
+          flagged = COALESCE(excluded.flagged, items.flagged), \
+          is_deleted = 0",
         params![
             item.id,
             item.folder_id,
@@ -1397,6 +1554,11 @@ fn upsert_item_tx(transaction: &Transaction<'_>, item: &ItemRecord) -> StoreResu
             item.preview,
             item.size_bytes,
             serde_json::to_string(&item.reply_to)?,
+            item.meeting.as_ref().map(|meeting| meeting.kind.as_str()),
+            item.meeting.as_ref().and_then(|meeting| meeting.key.as_deref()),
+            item.meeting.as_ref().and_then(|meeting| meeting.sequence),
+            item.meeting.as_ref().and_then(|meeting| meeting.stamp),
+            item.flagged,
         ],
     )?;
     rebuild_fts_tx(transaction, &item.id)?;
@@ -1498,6 +1660,21 @@ fn append_participant(output: &mut String, name: Option<&str>, address: Option<&
         output.push_str(address);
         output.push(' ');
     }
+}
+
+/// A meeting message's cached body carries facts the server changes after the
+/// body was read, such as "a newer invitation exists" (`IsOutOfDate`). When the
+/// item's revision moves, make the cached copy count as stale so the next read
+/// fetches it again. The text stays in place for search until then. Bodies that
+/// say nothing about a meeting are left alone, so an ordinary read-flag change
+/// never costs a re-fetch.
+fn mark_meeting_body_stale_tx(transaction: &Transaction<'_>, item_id: &str) -> StoreResult<()> {
+    transaction.execute(
+        "UPDATE bodies SET version = 0 WHERE item_id = ?1 AND version > 0 \
+         AND parts_json LIKE '%\"meeting\":%'",
+        [item_id],
+    )?;
+    Ok(())
 }
 
 fn put_body_tx(transaction: &Transaction<'_>, body: &MessageBody) -> StoreResult<()> {
@@ -1625,7 +1802,22 @@ fn row_to_item(row: &Row<'_>, base: usize) -> rusqlite::Result<ItemRecord> {
         preview: row.get(base + 17)?,
         size_bytes: row.get(base + 18)?,
         reply_to: json_column(row, base + 19)?,
+        meeting: row_meeting(row, base + 20)?,
+        flagged: row.get(base + 24)?,
     })
+}
+
+fn row_meeting(row: &Row<'_>, base: usize) -> rusqlite::Result<Option<MeetingIdentity>> {
+    let kind: Option<String> = row.get(base)?;
+    let Some(kind) = kind else {
+        return Ok(None);
+    };
+    Ok(Some(MeetingIdentity {
+        kind,
+        key: row.get(base + 1)?,
+        sequence: row.get(base + 2)?,
+        stamp: row.get(base + 3)?,
+    }))
 }
 
 fn row_to_body(row: &Row<'_>) -> rusqlite::Result<MessageBody> {

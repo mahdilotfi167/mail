@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useApp } from '@/app/app-context';
 import { useRunAction } from '@/app/actions';
 import { useSettings } from '@/app/settings-context';
-import { useRoute } from '@/router';
+import { navigate, useRoute } from '@/router';
 import { useI18n } from '@/i18n/i18n';
 import { Rail } from '@/components/shell/rail';
 import { Sidebar } from '@/components/shell/sidebar';
@@ -26,7 +26,7 @@ import { SettingsView } from '@/components/settings/settings-view';
 import { OnboardingView } from '@/components/onboarding/onboarding-view';
 import { GalleryView } from '@/components/dev/gallery';
 import { cn } from '@/lib/utils';
-import { AGENT_MIN_WIDTH, agentPanelMax, clampAgentWidth, useViewportWidth } from '@/lib/panel-limits';
+import { AGENT_MIN_WIDTH, LIST_DEFAULT_WIDTH, LIST_MIN_WIDTH, agentPanelMax, clampAgentWidth, messageListMax, useViewportWidth } from '@/lib/panel-limits';
 import { openMessageWindow } from '@/api/windows';
 import { isTauri } from '@/api/native';
 import { mailCommand } from '@/api/client';
@@ -230,29 +230,44 @@ function MailWorkspace({ narrow, medium }: { narrow: boolean; medium: boolean })
     setListWidth,
     composer,
     closeComposer,
+    activeAccountId,
+    clearSelection,
   } = useApp();
 
-  const conversationId = route.name === 'mail' ? route.conversationId : undefined;
   const bootstrap = useBootstrap();
   const routeFolderId = route.name === 'mail' ? route.folderId : 'f-inbox';
+  const inbox = bootstrap.data?.folders.find((folder) => folder.accountId === activeAccountId && folder.kind === 'inbox');
+  const folderMissing = Boolean(inbox && routeFolderId !== 'f-inbox' && routeFolderId !== 'f-unified'
+    && !bootstrap.data?.folders.some((folder) => folder.id === routeFolderId));
+  const conversationId = route.name === 'mail' && !folderMissing ? route.conversationId : undefined;
   // The router's `f-inbox` alias is a mock id. In native mode, resolve it to the
   // real Exchange inbox (the folder whose kind is 'inbox') from the backend list.
   const folderId =
-    routeFolderId === 'f-inbox' && isTauri()
-      ? (bootstrap.data?.folders.find((folder) => folder.kind === 'inbox')?.id ?? routeFolderId)
+    folderMissing || (routeFolderId === 'f-inbox' && isTauri())
+      ? (inbox?.id ?? routeFolderId)
       : routeFolderId;
   const readingOff = settings.readingPane === 'off' && Boolean(conversationId);
   const sidebarFlyout = narrow && !sidebarCollapsed;
   const viewport = useViewportWidth();
+  const dockedSidebar = !narrow && !sidebarCollapsed ? sidebarWidth : 0;
+  const listMax = messageListMax(viewport, dockedSidebar, agentOpen && !medium);
+  const listShown = Math.min(listWidth, listMax);
   // Only what sits beside the reader counts against the assistant's room.
   const agentMax = agentPanelMax({
     viewport,
-    sidebar: !narrow && !sidebarCollapsed ? sidebarWidth : 0,
-    list: settings.readingPane === 'right' && !readingOff ? listWidth : 0,
+    sidebar: dockedSidebar,
+    list: settings.readingPane !== 'bottom' && !readingOff ? listShown : 0,
     overlay: medium,
   });
   // The saved width is kept as chosen; only what is drawn is limited.
   const agentShown = clampAgentWidth(agentWidth, agentMax);
+
+  useEffect(() => {
+    if (folderMissing) {
+      clearSelection();
+      navigate(`/mail/${encodeURIComponent(folderId)}`);
+    }
+  }, [clearSelection, folderId, folderMissing]);
 
   useEffect(() => {
     if (narrow && !sidebarCollapsed) setSidebarCollapsed(true);
@@ -285,15 +300,22 @@ function MailWorkspace({ narrow, medium }: { narrow: boolean; medium: boolean })
             </div>
             <div className="flex min-h-0 flex-1 flex-col border-t border-border-default-secondary">
               <Reader conversationId={conversationId} folderId={folderId} />
-              {composer?.inline ? <Composer initial={composer.draft} inline onClose={closeComposer} /> : null}
+              {composer?.inline ? <Composer initial={composer.draft} originalText={composer.originalText} inline onClose={closeComposer} /> : null}
             </div>
           </div>
         ) : (
           <>
             {!readingOff ? (
               <>
-                <MessageList folderId={folderId} width={listWidth} />
-                <Splitter value={listWidth} onChange={setListWidth} min={300} max={560} defaultValue={380} label="Message list" />
+                <MessageList folderId={folderId} width={listShown} />
+                <Splitter
+                  value={listShown}
+                  onChange={(width) => { if (width !== listShown) setListWidth(width); }}
+                  min={LIST_MIN_WIDTH}
+                  max={listMax}
+                  defaultValue={Math.min(LIST_DEFAULT_WIDTH, listMax)}
+                  label="Message list"
+                />
               </>
             ) : null}
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -303,7 +325,7 @@ function MailWorkspace({ narrow, medium }: { narrow: boolean; medium: boolean })
                 </div>
               ) : null}
               <Reader conversationId={conversationId} folderId={folderId} />
-              {composer?.inline ? <Composer initial={composer.draft} inline onClose={closeComposer} /> : null}
+              {composer?.inline ? <Composer initial={composer.draft} originalText={composer.originalText} inline onClose={closeComposer} /> : null}
             </div>
           </>
         )}

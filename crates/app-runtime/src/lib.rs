@@ -31,6 +31,7 @@ pub mod agent_service;
 mod attachments;
 pub mod calendar;
 pub mod composer;
+mod folders;
 pub mod mailbox_settings;
 #[allow(dead_code)]
 mod presentation;
@@ -119,6 +120,10 @@ enum Request {
     SendMessage {
         draft: composer::ComposerDraft,
     },
+    AcknowledgeComposerSend {
+        account_id: String,
+        receipt: String,
+    },
     ResolveRecipients {
         query: String,
     },
@@ -147,8 +152,7 @@ enum Request {
     ToggleFlag {
         account_id: String,
         ids: Vec<String>,
-        #[serde(default)]
-        value: Option<bool>,
+        value: bool,
     },
     ArchiveMessages {
         account_id: String,
@@ -162,6 +166,25 @@ enum Request {
         account_id: String,
         ids: Vec<String>,
         folder_id: String,
+    },
+    CreateFolder {
+        account_id: String,
+        parent_folder_id: Option<String>,
+        name: String,
+    },
+    RenameFolder {
+        account_id: String,
+        folder_id: String,
+        expected_name: String,
+        name: String,
+    },
+    DeleteFolder {
+        account_id: String,
+        folder_id: String,
+        /// Exact folder name shown in the confirmation; never a lookup key.
+        confirmed_name: String,
+        confirmed_parent_id: Option<String>,
+        confirmed: bool,
     },
     GetMessage {
         account_id: String,
@@ -390,6 +413,31 @@ impl Mailbox {
         {
             return Ok(Some(body));
         }
+        self.refetch_body(item_id).await
+    }
+
+    /// Mark an invitation as replaced when a later request or cancellation for
+    /// the same meeting occurrence is already stored. The server flag
+    /// (`IsOutOfDate`) is not always set on the older message, so this reads the
+    /// mailbox itself. A message with no reliable meeting identity is left as
+    /// it is; nothing is matched by subject.
+    fn flag_superseded_meeting(&self, message: &mut presentation::MailMessage) {
+        let Some(card) = message.meeting.as_mut() else {
+            return;
+        };
+        if card.kind != Some(presentation::MeetingKind::Request) || card.out_of_date == Some(true) {
+            return;
+        }
+        if let Ok(Some(_)) = self.store.meeting_replacement(&message.id) {
+            card.out_of_date = Some(true);
+        }
+    }
+
+    /// Read the message from Exchange now, whatever is cached, and store it.
+    ///
+    /// Used where the cached copy can be stale in a way that matters, such as
+    /// before answering a meeting invitation.
+    async fn refetch_body(&self, item_id: &str) -> Result<Option<MessageBody>, sync::SyncError> {
         // A delta sync may change the message while the body is sanitized. The
         // conditional commit rejects that write; one retry picks up the new
         // revision without ever exposing stale content as current.
@@ -608,6 +656,19 @@ fn local_model_config(
 
 fn json_response<T: Serialize>(value: T) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|_| "Could not serialize the assistant response".to_owned())
+}
+
+fn reserve_composer_write(
+    store: &mail_agent_store::Store,
+    draft: &composer::ComposerDraft,
+) -> Result<String, composer::SendOutcome> {
+    match store.reserve_composer_write(&draft.write_target()) {
+        Ok(Some(receipt)) => Ok(receipt),
+        Ok(None) => Err(composer::SendOutcome::Blocked { error: composer::UNRESOLVED_WRITE.into() }),
+        Err(_) => Err(composer::SendOutcome::Blocked {
+            error: "The app could not check for a previous write. No new request was sent to Exchange.".into(),
+        }),
+    }
 }
 
 enum Mutation {
@@ -1269,33 +1330,90 @@ impl Runtime {
                 json_response(view)
             }
             Request::SaveDraft { draft } => {
-                let state = self.mailbox_for(&draft.account_id).await?;
+                if let Err(error) = draft.validate_for_save() {
+                    return json_response(composer::SendOutcome::rejected(error));
+                }
+                let state = match self.mailbox_for(&draft.account_id).await {
+                    Ok(state) => state,
+                    Err(error) => return json_response(composer::SendOutcome::rejected(error)),
+                };
                 let saved = {
                     let mut client = state.client.lock().await;
-                    draft
-                        .save(&mut client)
-                        .await
-                        .map_err(|error| error.to_string())?
+                    let receipt = match reserve_composer_write(&state.store, &draft) {
+                        Ok(receipt) => receipt,
+                        Err(outcome) => return json_response(outcome),
+                    };
+                    let saved = draft.save(&mut client).await;
+                    if !saved.as_ref().is_err_and(|error| error.may_have_succeeded()) {
+                        let _ = state.store.release_composer_write(&receipt);
+                    }
+                    match saved {
+                        Ok(saved) => saved,
+                        Err(error) => return json_response(composer::SendOutcome::from_draft_error(error)),
+                    }
                 };
                 let synced = self.request_sync(SyncRequest::All).await.is_ok();
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default();
                 Ok(
-                    json!({"draftId":saved.draft_id,"savedAt":presentation::iso8601_from_unix_millis(now.as_millis() as i64),"needsReconcile":!synced}),
+                    json!({"status":"confirmed","draftId":saved.draft_id,"savedAt":presentation::iso8601_from_unix_millis(now.as_millis() as i64),"needsReconcile":!synced}),
                 )
             }
             Request::SendMessage { draft } => {
-                let state = self.mailbox_for(&draft.account_id).await?;
-                let sent = {
+                if let Err(error) = draft.validate_for_send() {
+                    return json_response(composer::SendOutcome::rejected(error));
+                }
+                let state = match self.mailbox_for(&draft.account_id).await {
+                    Ok(state) => state,
+                    Err(error) => return json_response(composer::SendOutcome::rejected(error)),
+                };
+                if let Err(error) = draft.validate_sender(&state.email) {
+                    return json_response(composer::SendOutcome::rejected(error));
+                }
+                let (sent, receipt) = {
                     let mut client = state.client.lock().await;
-                    draft
-                        .send(&mut client)
-                        .await
-                        .map_err(|error| error.to_string())?
+                    let receipt = if draft.reply_to.is_none() {
+                        match reserve_composer_write(&state.store, &draft) {
+                            Ok(receipt) => Some(receipt),
+                            Err(outcome) => return json_response(outcome),
+                        }
+                    } else {
+                        // Keep W1's original staging and recovery policy.
+                        None
+                    };
+                    match draft.send(&mut client).await {
+                        Ok(sent) => {
+                            if let Some(receipt) = &receipt {
+                                let _ = state.store.confirm_composer_send(receipt);
+                            }
+                            (sent, receipt)
+                        }
+                        Err(error) => {
+                            let outcome = composer::SendOutcome::from_draft_error(error);
+                            if let (composer::SendOutcome::Rejected { .. }, Some(receipt)) = (&outcome, &receipt) {
+                                let _ = state.store.release_composer_write(receipt);
+                            }
+                            return json_response(outcome);
+                        }
+                    }
                 };
                 let synced = self.request_sync(SyncRequest::All).await.is_ok();
-                Ok(json!({"messageId":sent.message_id,"undoSeconds":0,"needsReconcile":!synced}))
+                // Exchange confirms a send without an item id, so the id is
+                // optional. A confirmed send never becomes a failure just
+                // because the following read-only sync cannot reconcile it.
+                json_response(composer::SendOutcome::Confirmed {
+                    message_id: sent.message_id,
+                    undo_seconds: 0,
+                    needs_reconcile: !synced,
+                    receipt,
+                })
+            }
+            Request::AcknowledgeComposerSend { account_id, receipt } => {
+                let state = self.mailbox_for(&account_id).await?;
+                let acknowledged = state.store.acknowledge_composer_send(&receipt)
+                    .map_err(|_| "Could not record send confirmation")?;
+                Ok(json!({"acknowledged":acknowledged}))
             }
             Request::ResolveRecipients { query } => {
                 Ok(json!({"contacts": self.resolve_people(&query).await?}))
@@ -1328,16 +1446,18 @@ impl Runtime {
                         .store
                         .list_attachments(&item.id)
                         .map_err(|_| "Could not read attachments")?;
-                    messages.push(presentation::message_from_store(
+                    let mut message = presentation::message_from_store(
                         &item,
                         body.as_ref(),
                         &attachments,
                         state.account_id(),
                         Some(state.email.as_str()),
-                    ));
+                    );
+                    state.flag_superseded_meeting(&mut message);
+                    messages.push(message);
                 }
                 // Read the rows again so the summary sees the recipients,
-                // attachment flags and unique previews the fetch just wrote.
+                // attachment flags, follow-up flags and unique previews the fetch just wrote.
                 let updated = mail_items_only(
                     &state.store,
                     state
@@ -1350,6 +1470,15 @@ impl Runtime {
                     state.account_id(),
                 )
                 .ok_or("Conversation not found")?;
+                let flags: std::collections::HashMap<_, _> = updated
+                    .iter()
+                    .map(|item| (item.id.as_str(), item.flagged == Some(true)))
+                    .collect();
+                for message in &mut messages {
+                    if let Some(&flagged) = flags.get(message.id.as_str()) {
+                        message.flagged = flagged;
+                    }
+                }
                 // Hide quoted history that already has its own card.
                 presentation::dedupe_quoted(&mut messages);
                 Ok(json!({"summary": summary, "messages": messages}))
@@ -1386,13 +1515,7 @@ impl Runtime {
                 account_id,
                 ids,
                 value,
-            } => {
-                // The EWS client does not model item:Flag yet. Consume the
-                // parsed fields so the intentionally unsupported branch keeps
-                // the same IPC error without dead-code noise.
-                let _ = (account_id, ids, value);
-                Err("Flagging messages is not supported yet".into())
-            }
+            } => self.set_message_flag(&account_id, &ids, value).await,
             Request::ArchiveMessages { account_id, ids } => {
                 self.mutate(account_id, ids, Mutation::Archive).await
             }
@@ -1406,6 +1529,38 @@ impl Runtime {
             } => {
                 self.mutate(account_id, ids, Mutation::Move(folder_id))
                     .await
+            }
+            Request::CreateFolder {
+                account_id,
+                parent_folder_id,
+                name,
+            } => {
+                self.write_folder(&account_id, folders::FolderWrite::Create { parent_folder_id, name })
+                    .await
+            }
+            Request::RenameFolder {
+                account_id,
+                folder_id,
+                expected_name,
+                name,
+            } => {
+                self.write_folder(&account_id, folders::FolderWrite::Rename { folder_id, expected_name, name })
+                    .await
+            }
+            Request::DeleteFolder {
+                account_id,
+                folder_id,
+                confirmed_name,
+                confirmed_parent_id,
+                confirmed,
+            } => {
+                if !confirmed {
+                    return Err(folders::CONFIRMATION_REQUIRED.into());
+                }
+                self.write_folder(
+                    &account_id,
+                    folders::FolderWrite::Delete { folder_id, confirmed_name, confirmed_parent_id },
+                ).await
             }
             Request::RespondToMeeting {
                 account_id,
@@ -1423,18 +1578,37 @@ impl Runtime {
                     }
                 };
                 let state = self.mailbox_for(&account_id).await?;
+                if state
+                    .store
+                    .get_item(&message_id)
+                    .map_err(|_| "Could not read the local message")?
+                    .is_none()
+                {
+                    return Err("Message not found".into());
+                }
+                // Only a current invitation can be answered. The organizer's
+                // update may be in the mailbox but not yet in the store, so
+                // pull the Inbox first; a failure here is not fatal because the
+                // checks below still decide.
+                let _ = self.request_sync(SyncRequest::Inbox).await;
+                // The stored copy can predate an update from the organizer, so
+                // ask the server for the invitation as it is now before
+                // anything is sent. A failed read sends nothing.
+                let mut refreshed = state.refetch_body(&message_id).await;
+                if matches!(refreshed, Err(sync::SyncError::StaleDetails)) {
+                    // The server's copy is newer than the stored row: the
+                    // invitation changed since the last sync. Sync once so the
+                    // row catches up, then read it again.
+                    let _ = self.request_sync(SyncRequest::All).await;
+                    refreshed = state.refetch_body(&message_id).await;
+                }
+                let body = refreshed
+                    .map_err(|_| "Could not confirm the invitation is still current")?;
                 let item = state
                     .store
                     .get_item(&message_id)
                     .map_err(|_| "Could not read the local message")?
                     .ok_or("Message not found")?;
-                // Only a current invitation can be answered. Looking at what
-                // was stored keeps a reply or a cancellation from being sent
-                // as an answer to something it is not.
-                let body = state
-                    .ensure_body(&message_id)
-                    .await
-                    .map_err(|_| "Could not load the message body")?;
                 let from = item
                     .sender
                     .as_ref()
@@ -1446,6 +1620,18 @@ impl Runtime {
                     return Err("Only a meeting invitation can be answered".into());
                 }
                 if meeting.out_of_date == Some(true) {
+                    return Err("This invitation was replaced by a newer one".into());
+                }
+                // The server may not mark the older request out of date. A
+                // later request or cancellation for the same meeting occurrence
+                // in this mailbox means this one must not be answered. If that
+                // cannot be read, nothing is sent.
+                if state
+                    .store
+                    .meeting_replacement(&message_id)
+                    .map_err(|_| "Could not confirm the invitation is still current")?
+                    .is_some()
+                {
                     return Err("This invitation was replaced by a newer one".into());
                 }
                 let change_key = state
@@ -1518,9 +1704,20 @@ impl Runtime {
                     .store
                     .list_attachments(&message_id)
                     .map_err(|_| "Could not read attachments")?;
-                Ok(
-                    json!({"message": presentation::message_from_store(&item, body.as_ref(), &attachments, state.account_id(), Some(state.email.as_str()))}),
-                )
+                let refreshed = state.store.get_item(&message_id).ok().flatten();
+                let mut item = item;
+                if let Some(refreshed) = refreshed {
+                    item.flagged = refreshed.flagged;
+                }
+                let mut message = presentation::message_from_store(
+                    &item,
+                    body.as_ref(),
+                    &attachments,
+                    state.account_id(),
+                    Some(state.email.as_str()),
+                );
+                state.flag_superseded_meeting(&mut message);
+                Ok(json!({"message": message}))
             }
             Request::SyncAction { action } => match action.as_str() {
                 "now" => {
@@ -1597,6 +1794,8 @@ impl Runtime {
                         offset,
                         limit: limit.unwrap_or(50).clamp(1, 100),
                         unread_only: filter.as_ref().and_then(Value::as_str) == Some("unread"),
+                        flagged_only: filter.as_ref().and_then(|filter| filter.get("flagged"))
+                            .and_then(Value::as_bool) == Some(true),
                         ..SearchQuery::default()
                     },
                 )?;
@@ -1972,6 +2171,47 @@ impl Runtime {
             .collect())
     }
 
+    async fn set_message_flag(
+        &self,
+        account_id: &str,
+        ids: &[String],
+        value: bool,
+    ) -> Result<Value, String> {
+        let [id] = ids else {
+            return Err("Select exactly one message to change its flag".into());
+        };
+        let state = self.mailbox_for(account_id).await?;
+        // Never translate a conversation ID, even if it has exactly one member.
+        let item = flag_target(&state.store, id)?;
+        let result = {
+            let mut client = state.client.lock().await;
+            writes::UserMailbox::new(&mut client)
+                .set_message_flag(&mail_agent_ews::ItemId::new(id), value)
+                .await
+        };
+        // Read-only reconciliation, including after ambiguity; it never
+        // upgrades an unconfirmed response to a successful write.
+        let mut synced = false;
+        if result.is_ok() || result.as_ref().is_err_and(|failure| failure.may_have_succeeded) {
+            synced = self.request_sync(SyncRequest::Folder(item.folder_id))
+                .await
+                .is_ok_and(|report| report.failure.is_none())
+                && state.store.get_item(id).ok().flatten().is_some_and(|item| {
+                    // A matching old cache bit isn't evidence the new revision
+                    // has reached the local store.
+                    let revision = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|id| id.as_ref())
+                        .and_then(|id| id.change_key.as_ref());
+                    item.flagged == Some(value)
+                        && revision.is_none_or(|key| item.change_key.as_deref() == Some(key.as_str()))
+                });
+        }
+        let updated = result.map_err(|failure| failure.message)?;
+        Ok(json!({"updated": usize::from(updated.is_some()), "needsReconcile": !synced}))
+    }
+
     async fn mutate(
         &self,
         account_id: String,
@@ -2242,6 +2482,19 @@ pub(crate) fn mail_items_only(store: &Store, items: Vec<mail_agent_store::ItemRe
         .collect()
 }
 
+fn flag_target(store: &Store, id: &str) -> Result<mail_agent_store::ItemRecord, String> {
+    let item = store.get_item(id)
+        .map_err(|_| "Could not read the local message")?
+        .ok_or("Message not found; open the individual message to flag it")?;
+    let folder = store.get_folder(&item.folder_id)
+        .map_err(|_| "Could not read the message folder")?
+        .ok_or("Message folder not found; sync and try again")?;
+    if !sync::is_mail_folder(folder.folder_class.as_deref()) {
+        return Err("Only mail messages can be flagged".into());
+    }
+    Ok(item)
+}
+
 fn list_items_from_store(
     store: &Store,
     account_id: &str,
@@ -2276,7 +2529,16 @@ fn list_items_from_store(
                     .into_iter()
                     .filter(|item| item.folder_id == hit.item.folder_id)
                     .collect();
-                presentation::conversation_summary_from_store_items(&thread, account_id)
+                let mut summary = presentation::conversation_summary_from_store_items(&thread, account_id)
+                    .unwrap_or_else(|| {
+                        presentation::conversation_summary_from_store_item(&hit.item, account_id)
+                    });
+                let flagged_id = store
+                    .latest_flagged_item_id(&hit.item.folder_id, conversation)
+                    .map_err(|_| "Could not read conversation flags")?;
+                summary.flagged = flagged_id.is_some();
+                summary.flag_target_id = Some(flagged_id.unwrap_or_else(|| hit.item.id.clone()));
+                Some(summary)
             }
             None => None,
         }
@@ -2593,19 +2855,23 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn flagging_reports_that_it_is_unsupported_instead_of_an_invalid_command() {
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = Runtime::open_with_secrets(
-            dir.path().into(),
-            Arc::new(mail_agent_secrets::MemoryStore::default()),
-        )
-        .unwrap();
-        let error = runtime
-            .dispatch(json!({"op":"toggle_flag","accountId":"a","ids":["i"]}))
-            .await
-            .unwrap_err();
-        assert_eq!(error, "Flagging messages is not supported yet");
+    #[test]
+    fn flag_command_needs_an_explicit_value_and_resolves_only_exact_mail_ids() {
+        use mail_agent_store::{FolderRecord, ItemRecord, StoreKey};
+        for value in [true, false] {
+            assert!(matches!(serde_json::from_value::<Request>(json!({"op":"toggle_flag","accountId":"a","ids":["i"],"value":value})).unwrap(), Request::ToggleFlag { value: parsed, .. } if parsed == value));
+        }
+        assert!(serde_json::from_value::<Request>(json!({"op":"toggle_flag","accountId":"a","ids":["i"]})).is_err());
+        let store = Store::open_in_memory(&StoreKey::from_passphrase("synthetic-flag-contract")).unwrap();
+        for (folder, class) in [("inbox", "IPF.Note"), ("calendar", "IPF.Appointment")] {
+            store.upsert_folder(&FolderRecord { id: folder.into(), folder_class: Some(class.into()), ..Default::default() }).unwrap();
+        }
+        for (id, folder) in [("m1", "inbox"), ("m2", "calendar")] {
+            store.upsert_item(&ItemRecord { id: id.into(), folder_id: folder.into(), conversation_id: Some("thread".into()), ..Default::default() }).unwrap();
+        }
+        assert_eq!(flag_target(&store, "m1").unwrap().id, "m1");
+        assert!(flag_target(&store, "thread").is_err());
+        assert!(flag_target(&store, "m2").is_err());
     }
 
     #[tokio::test]
@@ -2963,6 +3229,253 @@ mod tests {
         assert!(server.exchange().meeting_answers().is_empty(), "nothing was sent for any of them");
     }
 
+    /// M4: an invitation that was already opened (so its card is cached) must
+    /// show "Updated invitation exists" once the organizer's update has synced.
+    #[tokio::test]
+    async fn an_opened_invitation_is_refreshed_when_a_newer_one_replaces_it() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let id = server.exchange().deliver_meeting_request("inbox", "Sprint review", "2026-12-09T10:00:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let before = open_message(&runtime, &account_id, &id).await["meeting"].clone();
+        assert_eq!(before["kind"], "request");
+        assert!(before["outOfDate"].is_null(), "current at first: {before}");
+
+        server.exchange().supersede_meeting(&id);
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+
+        let after = open_message(&runtime, &account_id, &id).await["meeting"].clone();
+        assert_eq!(after["outOfDate"], true, "the card must not stay on the cached copy");
+        let conversation = runtime
+            .dispatch(json!({"op":"get_message","accountId":account_id,"messageId":id}))
+            .await
+            .unwrap();
+        assert_eq!(conversation["message"]["meeting"]["outOfDate"], true);
+    }
+
+    /// M6: the app has not synced the update yet, so its stored copy still
+    /// looks current. Answering must check the server first and send nothing.
+    #[tokio::test]
+    async fn a_stale_invitation_is_refused_even_before_the_update_has_synced() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let id = server.exchange().deliver_meeting_request("inbox", "Sprint review", "2026-12-09T10:00:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        assert!(open_message(&runtime, &account_id, &id).await["meeting"]["outOfDate"].is_null());
+
+        server.exchange().supersede_meeting(&id);
+        let writes = server.exchange().write_attempts();
+        let error = runtime
+            .dispatch(json!({"op":"respond_to_meeting","accountId":account_id,"messageId":id,"response":"accepted"}))
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("replaced by a newer one"), "{error}");
+        assert!(server.exchange().meeting_answers().is_empty(), "nothing was sent");
+        assert_eq!(server.exchange().write_attempts(), writes, "no write of any kind");
+        let card = open_message(&runtime, &account_id, &id).await["meeting"].clone();
+        assert_eq!(card["outOfDate"], true, "and the card now says so");
+    }
+
+    /// Deliver a request for the meeting `uid`, optionally for one occurrence,
+    /// at the organizer's revision `sequence`. The server never marks the older
+    /// request out of date, as in the live runs.
+    fn deliver_versioned_request(
+        server: &mock_exchange::MockServer,
+        subject: &str,
+        received: &str,
+        uid: &str,
+        occurrence: Option<&str>,
+        sequence: i64,
+        start: &str,
+        end: &str,
+    ) -> String {
+        let id = server.exchange().deliver_meeting_request("inbox", subject, received);
+        server.exchange().set_meeting_identity(&id, uid, occurrence, sequence, received);
+        server.exchange().set_meeting_time(&id, start, end);
+        id
+    }
+
+    async fn answer(runtime: &Runtime, account_id: &str, id: &str) -> Result<Value, String> {
+        runtime
+            .dispatch(json!({"op":"respond_to_meeting","accountId":account_id,"messageId":id,"response":"accepted"}))
+            .await
+    }
+
+    /// M4/M6 as seen live: an accepted request, then a time-only update that is
+    /// a new message, and the server does not flag the old one out of date.
+    #[tokio::test]
+    async fn a_time_update_replaces_the_older_request_even_when_the_server_does_not_flag_it() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let old = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:00:00Z", "uid-1", None, 0, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        assert!(open_message(&runtime, &account_id, &old).await["meeting"]["outOfDate"].is_null(), "alone, it is current");
+
+        let update = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:05:00Z", "uid-1", None, 1, "2026-12-17T04:00:00Z", "2026-12-17T04:30:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        // A second full sync and a fresh read change nothing.
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+
+        let old_card = open_message(&runtime, &account_id, &old).await["meeting"].clone();
+        assert_eq!(old_card["outOfDate"], true, "the older request hides its controls: {old_card}");
+        assert_eq!(old_card["start"], "2026-12-17T03:00:00Z", "and still shows its own time");
+        let new_card = open_message(&runtime, &account_id, &update).await["meeting"].clone();
+        assert!(new_card["outOfDate"].is_null(), "the newest request stays answerable: {new_card}");
+        assert_eq!(new_card["start"], "2026-12-17T04:00:00Z");
+        assert_eq!(new_card["identityKey"], old_card["identityKey"], "same meeting");
+
+        let writes = server.exchange().write_attempts();
+        let error = answer(&runtime, &account_id, &old).await.unwrap_err();
+        assert!(error.contains("replaced by a newer one"), "{error}");
+        assert!(server.exchange().meeting_answers().is_empty(), "nothing was sent for the old one");
+        assert_eq!(server.exchange().write_attempts(), writes, "no write of any kind");
+
+        answer(&runtime, &account_id, &update).await.expect("the update can be answered");
+        // Retrying the old one after the new one was answered still sends nothing.
+        assert!(answer(&runtime, &account_id, &old).await.is_err());
+        let sent = server.exchange().meeting_answers();
+        assert_eq!(sent.len(), 1, "exactly one response reaches the organizer");
+        assert_eq!(sent[0].request_id, update);
+    }
+
+    /// The update is in the mailbox but the app has not synced it yet: the
+    /// answer path pulls the Inbox before it decides.
+    #[tokio::test]
+    async fn an_answer_to_the_old_request_is_refused_before_the_update_has_synced() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let old = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:00:00Z", "uid-1", None, 0, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        open_message(&runtime, &account_id, &old).await;
+        deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:05:00Z", "uid-1", None, 1, "2026-12-17T04:00:00Z", "2026-12-17T04:30:00Z");
+
+        let writes = server.exchange().write_attempts();
+        let error = answer(&runtime, &account_id, &old).await.unwrap_err();
+        assert!(error.contains("replaced by a newer one"), "{error}");
+        assert_eq!(server.exchange().write_attempts(), writes);
+        assert!(server.exchange().meeting_answers().is_empty());
+    }
+
+    /// An earlier version arriving after the later one must not replace it.
+    #[tokio::test]
+    async fn the_organizers_revision_order_wins_over_arrival_order() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let newer = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:00:00Z", "uid-1", None, 3, "2026-12-17T04:00:00Z", "2026-12-17T04:30:00Z");
+        let late_older = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:10:00Z", "uid-1", None, 2, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+
+        assert!(open_message(&runtime, &account_id, &newer).await["meeting"]["outOfDate"].is_null());
+        assert_eq!(open_message(&runtime, &account_id, &late_older).await["meeting"]["outOfDate"], true);
+    }
+
+    /// Occurrences of one series are different meetings for this purpose: an
+    /// update to Monday's occurrence says nothing about Tuesday's.
+    #[tokio::test]
+    async fn an_update_to_one_occurrence_leaves_the_other_occurrences_answerable() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let monday = deliver_versioned_request(&server, "Standup", "2026-12-09T10:00:00Z", "series-1", Some("2026-12-14T09:00:00Z"), 0, "2026-12-14T09:00:00Z", "2026-12-14T09:15:00Z");
+        let tuesday = deliver_versioned_request(&server, "Standup", "2026-12-09T10:01:00Z", "series-1", Some("2026-12-15T09:00:00Z"), 0, "2026-12-15T09:00:00Z", "2026-12-15T09:15:00Z");
+        let monday_update = deliver_versioned_request(&server, "Standup", "2026-12-09T10:20:00Z", "series-1", Some("2026-12-14T09:00:00Z"), 1, "2026-12-14T10:00:00Z", "2026-12-14T10:15:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+
+        assert_eq!(open_message(&runtime, &account_id, &monday).await["meeting"]["outOfDate"], true, "only the updated occurrence's old request is replaced");
+        assert!(open_message(&runtime, &account_id, &tuesday).await["meeting"]["outOfDate"].is_null(), "another occurrence is unaffected");
+        assert!(open_message(&runtime, &account_id, &monday_update).await["meeting"]["outOfDate"].is_null());
+
+        answer(&runtime, &account_id, &tuesday).await.expect("Tuesday is still answerable");
+        assert!(answer(&runtime, &account_id, &monday).await.is_err());
+        let sent = server.exchange().meeting_answers();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].request_id, tuesday);
+    }
+
+    /// Different meetings never replace each other, even with the same subject
+    /// and organizer, and a message the server gave no identity for is never
+    /// guessed at from its subject.
+    #[tokio::test]
+    async fn unrelated_meetings_and_messages_without_identity_are_never_matched() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let first = deliver_versioned_request(&server, "Budget", "2026-12-09T10:00:00Z", "uid-a", None, 0, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
+        let second = deliver_versioned_request(&server, "Budget", "2026-12-09T10:30:00Z", "uid-b", None, 5, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
+        // No identity at all: same subject, same organizer, later arrival.
+        let anon_old = server.exchange().deliver_meeting_request("inbox", "Offsite", "2026-12-09T11:00:00Z");
+        let anon_new = server.exchange().deliver_meeting_request("inbox", "Offsite", "2026-12-09T11:30:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+
+        for id in [&first, &second, &anon_old, &anon_new] {
+            let card = open_message(&runtime, &account_id, id).await["meeting"].clone();
+            assert!(card["outOfDate"].is_null(), "{id}: {card}");
+        }
+        assert!(open_message(&runtime, &account_id, &anon_old).await["meeting"]["identityKey"].is_null());
+        answer(&runtime, &account_id, &first).await.expect("the first meeting is answerable");
+        answer(&runtime, &account_id, &anon_old).await.expect("a message without identity is not guessed at");
+        assert_eq!(server.exchange().meeting_answers().len(), 2);
+    }
+
+    /// A cancellation of the same meeting also makes the older request
+    /// unanswerable, and the cancellation itself offers nothing.
+    #[tokio::test]
+    async fn a_later_cancellation_of_the_same_meeting_replaces_the_older_request() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let request = deliver_versioned_request(&server, "Sprint review", "2026-12-09T10:00:00Z", "uid-1", None, 0, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
+        let cancel = server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Canceled", "Canceled: Sprint review", "2026-12-09T12:00:00Z");
+        server.exchange().set_meeting_identity(&cancel, "uid-1", None, 1, "2026-12-09T12:00:00Z");
+        let other = deliver_versioned_request(&server, "Sprint review", "2026-12-09T13:00:00Z", "uid-2", None, 0, "2026-12-18T03:00:00Z", "2026-12-18T03:30:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+
+        assert_eq!(open_message(&runtime, &account_id, &request).await["meeting"]["outOfDate"], true);
+        let card = open_message(&runtime, &account_id, &cancel).await["meeting"].clone();
+        assert_eq!(card["kind"], "cancellation");
+        assert!(card["outOfDate"].is_null(), "a cancellation is not a replaced invitation");
+        assert!(open_message(&runtime, &account_id, &other).await["meeting"]["outOfDate"].is_null(), "another meeting keeps its controls");
+        assert!(answer(&runtime, &account_id, &request).await.is_err());
+        assert!(server.exchange().meeting_answers().is_empty());
+    }
+
+    /// A server that refuses the identity properties still syncs and shows mail.
+    /// Nothing is guessed: the old request keeps whatever the server said, and
+    /// the answer path still checks the server's own flag.
+    #[tokio::test]
+    async fn a_server_that_refuses_the_identity_properties_still_syncs_without_guessing() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        server.exchange().refuse_meeting_identity(true);
+        let old = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:00:00Z", "uid-1", None, 0, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
+        let update = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:05:00Z", "uid-1", None, 1, "2026-12-17T04:00:00Z", "2026-12-17T04:30:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.expect("sync still works");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+
+        let old_card = open_message(&runtime, &account_id, &old).await["meeting"].clone();
+        assert_eq!(old_card["kind"], "request");
+        assert!(old_card["identityKey"].is_null(), "no identity was offered, so none is invented");
+        assert!(old_card["outOfDate"].is_null(), "and the old request is not guessed to be replaced");
+        assert!(open_message(&runtime, &account_id, &update).await["meeting"]["outOfDate"].is_null());
+        assert!(server.exchange().identity_refusals() >= 1);
+        let refusals = server.exchange().identity_refusals();
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        assert_eq!(server.exchange().identity_refusals(), refusals, "the client stops asking once refused");
+
+        // The server's own flag still protects the answer.
+        server.exchange().supersede_meeting(&old);
+        let error = answer(&runtime, &account_id, &old).await.unwrap_err();
+        assert!(error.contains("replaced by a newer one"), "{error}");
+        assert!(server.exchange().meeting_answers().is_empty());
+    }
+
+    /// Two copies of one version (the same sequence and stamp) leave exactly one
+    /// answerable invitation, so one response can ever be sent for the pair.
+    #[tokio::test]
+    async fn two_copies_of_one_version_leave_exactly_one_answerable() {
+        let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
+        let first = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:00:00Z", "uid-1", None, 1, "2026-12-17T04:00:00Z", "2026-12-17T04:30:00Z");
+        let second = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:00:05Z", "uid-1", None, 1, "2026-12-17T04:00:00Z", "2026-12-17T04:30:00Z");
+        server.exchange().set_meeting_identity(&second, "uid-1", None, 1, "2026-12-09T10:00:00Z");
+        server.exchange().set_meeting_identity(&first, "uid-1", None, 1, "2026-12-09T10:00:00Z");
+        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+
+        assert_eq!(open_message(&runtime, &account_id, &first).await["meeting"]["outOfDate"], true);
+        assert!(open_message(&runtime, &account_id, &second).await["meeting"]["outOfDate"].is_null());
+        assert!(answer(&runtime, &account_id, &first).await.is_err());
+        answer(&runtime, &account_id, &second).await.unwrap();
+        assert_eq!(server.exchange().meeting_answers().len(), 1);
+    }
+
     #[tokio::test]
     async fn needs_action_is_not_an_answer() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
@@ -3134,12 +3647,243 @@ mod tests {
                 "cc":[],"bcc":[],"subject":"Do not retry","body":"Synthetic test","attachments":[]
             }}))
             .await;
-        assert!(failed_send.is_err());
+        assert_eq!(failed_send.unwrap()["status"], "unknown");
         assert_eq!(
             server.exchange().write_attempts(),
             writes_before_failure + 1
         );
         assert!(runtime.dispatch(json!({"op":"get_conversation","accountId":"other","conversationId":conversation_id})).await.is_err());
+    }
+
+    fn ui_contract_draft(name: &str, account_id: &str) -> Value {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ui-contract")
+            .join(name);
+        let mut draft: Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        draft["accountId"] = json!(account_id);
+        draft
+    }
+
+    #[tokio::test]
+    async fn ui_send_requests_reach_the_runtime_with_precise_outcomes() {
+        let (server, _dir, runtime, account_id, _inbox_id) = connected_mock().await;
+
+        for name in ["send-plain.json", "send-cc-bcc.json"] {
+            let draft = ui_contract_draft(name, &account_id);
+            let subject = draft["subject"].as_str().unwrap().to_owned();
+            let before = server.exchange().write_attempts();
+            let sent = runtime
+                .dispatch(json!({"op":"send_message","draft":draft.clone()}))
+                .await
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(sent["messageId"].as_str().is_some_and(|id| !id.is_empty()));
+            assert_eq!(server.exchange().write_attempts(), before + 1, "{name}");
+            // The autosave path takes the same draft shape.
+            runtime
+                .dispatch(json!({"op":"save_draft","draft":draft}))
+                .await
+                .unwrap_or_else(|error| panic!("{name} save: {error}"));
+            let bootstrap = runtime.dispatch(json!({"op":"bootstrap"})).await.unwrap();
+            let sent_folder = bootstrap["folders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|folder| folder["kind"] == "sent")
+                .expect("sent folder")["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let page = runtime
+                .dispatch(json!({"op":"list_conversations","accountId":account_id,"folderId":sent_folder,"query":subject}))
+                .await
+                .unwrap();
+            assert_eq!(page["total"], 1, "{name} must appear once in Sent Items");
+        }
+
+        // Shapes the server cannot send yet reach the composer validation and
+        // fail with their own message, never the generic command error, and
+        // without a write.
+        let before = server.exchange().write_attempts();
+        let error = runtime
+            .dispatch(json!({"op":"send_message","draft":ui_contract_draft("send-with-attachment.json", &account_id)}))
+            .await.unwrap();
+        assert_eq!(error["status"], "rejected");
+        assert!(error["error"].as_str().unwrap().contains("Attachments aren't supported"));
+        let invalid_target = runtime
+            .dispatch(json!({"op":"send_message","draft":ui_contract_draft("reply-ui-shape.json", &account_id)}))
+            .await.unwrap();
+        assert!(invalid_target["error"].as_str().unwrap().contains("This item could not be verified"));
+        assert_eq!(invalid_target["status"], "rejected");
+        assert_eq!(server.exchange().write_attempts(), before);
+    }
+
+    /// W7: Exchange answers a send with success and no item id. The runtime must
+    /// report a delivered message (never "The server couldn't complete this
+    /// change."), send it exactly once, and show it in Sent Items after sync.
+    #[tokio::test]
+    async fn a_send_confirmed_without_an_item_id_is_reported_as_delivered_once() {
+        let (server, _dir, runtime, account_id, _inbox_id) = connected_mock().await;
+        server.exchange().send_omits_item_id(true);
+        let draft = ui_contract_draft("send-plain.json", &account_id);
+        let subject = draft["subject"].as_str().unwrap().to_owned();
+        let before = server.exchange().write_attempts();
+        let sent_before = server.exchange().item_count("sentitems");
+
+        let sent = runtime
+            .dispatch(json!({"op":"send_message","draft":draft}))
+            .await
+            .expect("a confirmed send must not surface as an error");
+
+        assert_eq!(sent["needsReconcile"], false);
+        assert_eq!(sent["status"], "confirmed");
+        assert!(sent["messageId"].is_null());
+        assert_eq!(sent["undoSeconds"], 0);
+        assert_eq!(server.exchange().write_attempts(), before + 1, "one write");
+        assert_eq!(
+            server.exchange().item_count("sentitems"),
+            sent_before + 1,
+            "delivered once"
+        );
+        let bootstrap = runtime.dispatch(json!({"op":"bootstrap"})).await.unwrap();
+        let sent_folder = bootstrap["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|folder| folder["kind"] == "sent")
+            .expect("sent folder")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let page = runtime
+            .dispatch(json!({"op":"list_conversations","accountId":account_id,"folderId":sent_folder,"query":subject}))
+            .await
+            .unwrap();
+        assert_eq!(page["total"], 1, "the sent copy syncs in once");
+    }
+
+    /// W5: the composer autosaves, then sends with the saved draft's id. The
+    /// message leaves Drafts and appears once in Sent Items; a send that fails
+    /// is not repeated and leaves the draft where it was.
+    #[tokio::test]
+    async fn sending_an_autosaved_draft_moves_it_to_sent_once() {
+        let (server, _dir, runtime, account_id, _inbox_id) = connected_mock().await;
+        let mut draft = ui_contract_draft("send-plain.json", &account_id);
+        let drafts_before = server.exchange().item_count("drafts");
+        let sent_before = server.exchange().item_count("sentitems");
+
+        let saved = runtime
+            .dispatch(json!({"op":"save_draft","draft":draft.clone()}))
+            .await
+            .unwrap();
+        let draft_id = saved["draftId"].as_str().unwrap().to_owned();
+        assert_eq!(server.exchange().item_count("drafts"), drafts_before + 1);
+
+        // A later autosave of the same composer updates that draft in place.
+        draft["id"] = json!(draft_id.clone());
+        draft["body"] = json!("edited before sending");
+        runtime
+            .dispatch(json!({"op":"save_draft","draft":draft.clone()}))
+            .await
+            .unwrap();
+        assert_eq!(server.exchange().item_count("drafts"), drafts_before + 1, "no second draft");
+
+        // An ambiguous failure on the send step is reported and not retried.
+        let writes = server.exchange().write_attempts();
+        server.exchange().fail_next_writes(2);
+        let failed = runtime
+            .dispatch(json!({"op":"send_message","draft":draft.clone()}))
+            .await;
+        assert_eq!(failed.unwrap()["status"], "unknown");
+        assert!(
+            server.exchange().write_attempts() <= writes + 1,
+            "the failed write was attempted once and not repeated"
+        );
+        assert_eq!(server.exchange().item_count("sentitems"), sent_before, "nothing was sent");
+        assert_eq!(server.exchange().item_count("drafts"), drafts_before + 1, "the draft is kept");
+
+        server.exchange().fail_next_writes(0);
+        let after_failure = server.exchange().write_attempts();
+        let blocked = runtime
+            .dispatch(json!({"op":"send_message","draft":draft.clone()}))
+            .await.unwrap();
+        assert_eq!(blocked["status"], "blocked");
+        assert_eq!(server.exchange().write_attempts(), after_failure);
+
+        // A separate synthetic draft remains sendable without clearing the guard.
+        draft.as_object_mut().unwrap().remove("id");
+        draft["subject"] = json!("A separate message to save then send");
+        let saved = runtime.dispatch(json!({"op":"save_draft","draft":draft.clone()})).await.unwrap();
+        draft["id"] = saved["draftId"].clone();
+        let sent = runtime
+            .dispatch(json!({"op":"send_message","draft":draft}))
+            .await
+            .expect("the separate message can be sent");
+        assert_eq!(sent["status"], "confirmed");
+        assert_eq!(sent["needsReconcile"], false);
+        assert_eq!(server.exchange().item_count("sentitems"), sent_before + 1);
+        assert_eq!(server.exchange().item_count("drafts"), drafts_before + 1, "only the unresolved draft stays");
+    }
+
+    /// W2/W3: the item-change request must carry only values the EWS schema
+    /// allows. The mock refuses an invalid `ConflictResolution` with a 500
+    /// fault, which the app reports as "Exchange may have applied the change".
+    #[tokio::test]
+    async fn read_state_and_categories_changes_are_accepted_by_a_schema_checking_server() {
+        let (server, _dir, runtime, account_id, inbox_id) = connected_mock().await;
+        let page = list_inbox(&runtime, &account_id, &inbox_id).await;
+        let item = page["items"][0].clone();
+        let conversation_id = item["id"].as_str().unwrap().to_owned();
+        let was_unread = item["unreadCount"].as_u64().unwrap_or(0) > 0;
+
+        let op = if was_unread { "mark_read" } else { "mark_unread" };
+        let writes = server.exchange().write_attempts();
+        let result = runtime
+            .dispatch(json!({"op":op,"accountId":account_id,"ids":[conversation_id]}))
+            .await
+            .unwrap_or_else(|error| panic!("{op}: {error}"));
+        assert!(result["updated"].as_u64().unwrap() >= 1);
+        assert!(server.exchange().write_attempts() > writes);
+        let page = list_inbox(&runtime, &account_id, &inbox_id).await;
+        let now_unread = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["id"] == conversation_id.as_str())
+            .map(|candidate| candidate["unreadCount"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(now_unread, Some(!was_unread), "the change reaches the server and syncs back");
+
+        runtime
+            .dispatch(json!({"op":"categorize_messages","accountId":account_id,"ids":[conversation_id],"add":["red"],"remove":[]}))
+            .await
+            .expect("add a category");
+        let conversation = runtime
+            .dispatch(json!({"op":"get_conversation","accountId":account_id,"conversationId":conversation_id}))
+            .await
+            .unwrap();
+        assert!(
+            conversation["summary"]["categories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|color| color == "red"),
+            "the category is stored and shown: {conversation}"
+        );
+        runtime
+            .dispatch(json!({"op":"categorize_messages","accountId":account_id,"ids":[conversation_id],"add":[],"remove":["red"]}))
+            .await
+            .expect("remove a category");
+        let conversation = runtime
+            .dispatch(json!({"op":"get_conversation","accountId":account_id,"conversationId":conversation_id}))
+            .await
+            .unwrap();
+        assert!(
+            !conversation["summary"]["categories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|color| color == "red")
+        );
     }
 
     async fn connected_mock() -> (

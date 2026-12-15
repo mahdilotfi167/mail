@@ -43,13 +43,13 @@ function meeting(overrides: Partial<Meeting> = {}): Meeting {
 
 const message = { id: 'msg-1', conversationId: 'c1', from: person('Ashkan', 'a@example.test') } as MailMessage;
 
-function mount(value: Meeting) {
+function mount(value: Meeting, mail = message) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
       <SettingsProvider>
         <I18nProvider>
-          <MeetingCard meeting={value} message={message} />
+          <MeetingCard meeting={value} message={mail} />
         </I18nProvider>
       </SettingsProvider>
     </QueryClientProvider>,
@@ -174,15 +174,28 @@ describe('meeting cancellation', () => {
 });
 
 describe('meeting response', () => {
+  const responder = person('Invited Attendee', 'attendee@example.test');
+  const responseMail = { ...message, from: responder };
+
   it.each([
     ['accepted', 'Accept'],
     ['tentative', 'Tentative'],
     ['declined', 'Decline'],
   ] as const)('shows that someone %s, not the reader', (answer, label) => {
-    mount(meeting({ kind: 'response', replier: { contact: person('Sara Reshadi', 's@example.test'), response: answer } }));
+    mount(meeting({ kind: 'response', replier: { contact: responder, response: answer } }), responseMail);
     const card = screen.getByRole('region', { name: 'Meeting response' });
-    expect(text(card.textContent)).toContain(`Sara Reshadi responded: ${label}`);
+    expect(text(card.textContent)).toContain(`Invited Attendee responded: ${label}`);
+    expect(text(card.textContent)).toContain('Organizer: Ashkan Sedighi');
+    expect(text(card.textContent)).not.toContain('Organizer: Invited Attendee');
     expect(within(card).queryByRole('button', { name: 'Accept' })).toBeNull();
     expect(within(card).queryByText('Waiting for your response')).toBeNull();
+  });
+
+  it('still shows the answer when the organizer was not supplied', () => {
+    mount(meeting({ kind: 'response', organizer: undefined, replier: { contact: responder, response: 'accepted' } }), responseMail);
+    const card = screen.getByRole('region', { name: 'Meeting response' });
+    expect(text(card.textContent)).toContain('Invited Attendee responded: Accept');
+    expect(text(card.textContent)).not.toContain('Organizer:');
+    expect(within(card).queryByRole('button')).toBeNull();
   });
 });

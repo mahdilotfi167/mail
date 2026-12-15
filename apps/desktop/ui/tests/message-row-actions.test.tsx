@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { render } from '@testing-library/react';
+import { fireEvent, render, within } from '@testing-library/react';
 import { compile } from '@tailwindcss/node';
 import { I18nProvider } from '@/i18n/i18n';
 import { SettingsProvider } from '@/app/settings-context';
@@ -26,14 +26,14 @@ const item = {
   importance: 'normal',
 } as unknown as ConversationSummary;
 
-function renderRow(props: { selected?: boolean; compact?: boolean } = {}) {
+function renderRow(props: { selected?: boolean; compact?: boolean; flagged?: boolean; onFlag?: () => void } = {}) {
   const noop = () => {};
   return render(
     <SettingsProvider>
       <I18nProvider>
         <TooltipProvider>
           <MessageRow
-            item={item}
+            item={{ ...item, flagged: props.flagged ?? item.flagged }}
             selected={props.selected ?? false}
             compact={props.compact ?? false}
             onOpen={noop}
@@ -41,7 +41,7 @@ function renderRow(props: { selected?: boolean; compact?: boolean } = {}) {
             onArchive={noop}
             onDelete={noop}
             onToggleRead={noop}
-            onFlag={noop}
+            onFlag={props.onFlag ?? noop}
           />
         </TooltipProvider>
       </I18nProvider>
@@ -133,7 +133,15 @@ describe('message row hover actions: comfortable layout', () => {
     const { container } = renderRow();
     const names = [...stripOf(container).querySelectorAll('button')].map((button) => button.getAttribute('aria-label'));
 
-    expect(names).toEqual(['Archive', 'Delete', 'Mark unread', 'Flag']);
+    expect(names).toEqual(['Archive', 'Delete', 'Mark unread', 'Flag latest message']);
+  });
+
+  it('explicitly clears only the newest flagged message on a multi-message row', () => {
+    let clicked = 0;
+    const { container } = renderRow({ flagged: true, onFlag: () => { clicked += 1; } });
+    fireEvent.click(within(stripOf(container)).getByRole('button', { name: 'Clear newest flagged message' }));
+    expect(clicked).toBe(1);
+    expect(within(rowOf(container)).getByLabelText('Flagged')).toBeInTheDocument();
   });
 
   it('keeps the row height so hovering does not move the list', () => {

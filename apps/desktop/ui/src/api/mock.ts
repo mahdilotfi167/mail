@@ -100,6 +100,7 @@ function parseSearch(query: string) {
 
 class MockRuntime {
   private index = createConversationIndex();
+  private folders = folders.map((folder) => ({ ...folder }));
   private settings: Settings = this.readSettings();
   private sync: SyncState = { ...initialSync };
   private banners: Banner[] = [...initialBanners];
@@ -332,6 +333,13 @@ class MockRuntime {
     }
   }
 
+  private flagSummary(summary: ConversationSummary): ConversationSummary {
+    const messages = (this.index.get(summary.id)?.messages ?? []).filter((message) => message.folderId === summary.folderId)
+      .sort((a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt));
+    const flagged = messages.find((message) => message.flagged);
+    return { ...summary, flagged: Boolean(flagged), flagTargetId: (flagged ?? messages[0])?.id };
+  }
+
   private syncFolderCounts() {
     for (const folder of folders) {
       const records = [...this.index.values()].filter((record) => record.summary.folderId === folder.id);
@@ -351,6 +359,10 @@ class MockRuntime {
         const generated = generatedConversation(10_000 + folderId.length + offset);
         generated.summary.folderId = folderId;
         generated.summary.accountId = folderId.endsWith('-2') ? 'acc-2' : 'acc-1';
+        for (const message of generated.messages) {
+          message.folderId = generated.summary.folderId;
+          message.accountId = generated.summary.accountId;
+        }
         if (!seen.has(generated.summary.id)) {
           this.index.set(generated.summary.id, generated);
           records.push(generated.summary);
@@ -389,7 +401,7 @@ class MockRuntime {
         const pendingApprovals = this.pending();
         const response: BootstrapResponse = {
           accounts: accounts.map((item) => ({ ...item, unread: item.id === account.id ? Math.max(item.unread, 14) : item.unread })),
-          folders: folders.map((folder) => ({ ...folder })),
+          folders: this.folders.map((folder) => ({ ...folder })),
           categories,
           calendars,
           settings: this.settings,
@@ -408,7 +420,7 @@ class MockRuntime {
 
       case 'list_conversations': {
         const filter = request.filter ?? {};
-        let items = this.conversationsFor(request.folderId);
+        let items = this.conversationsFor(request.folderId).map((summary) => this.flagSummary(summary));
         if (request.accountId) items = items.filter((item) => item.accountId === request.accountId);
         if (request.focused === 'focused') items = items.filter((item) => item.aiTriage === 'needs-reply' || item.aiTriage === 'vip');
         if (request.focused === 'other') items = items.filter((item) => item.aiTriage !== 'needs-reply' && item.aiTriage !== 'vip');
@@ -442,7 +454,7 @@ class MockRuntime {
       case 'get_conversation': {
         const record = this.find(request.conversationId);
         if (!record) throw new Error('The conversation is no longer available.');
-        return { summary: record.summary, messages: record.messages.map((item) => ({ ...item })) };
+        return { summary: { ...record.summary, flagged: record.messages.some((item) => item.flagged) }, messages: record.messages.map((item) => ({ ...item })) };
       }
 
       case 'get_message': {
@@ -463,13 +475,15 @@ class MockRuntime {
       }
 
       case 'toggle_flag': {
-        const ids = request.ids;
-        let flagged = false;
-        this.updateSummaries(ids, (summary) => {
-          summary.flagged = request.value ?? !summary.flagged;
-          flagged = summary.flagged;
-        });
-        return { updated: ids.length, flagged };
+        if (request.ids.length !== 1 || typeof request.value !== 'boolean') throw new Error('Select exactly one message to change its flag.');
+        for (const record of this.index.values()) {
+          const message = record.messages.find((item) => item.id === request.ids[0] && item.accountId === request.accountId);
+          if (!message) continue;
+          const changed = message.flagged !== request.value;
+          message.flagged = request.value;
+          return { updated: Number(changed) };
+        }
+        throw new Error('The message is no longer available.');
       }
 
       case 'archive_messages':
@@ -501,10 +515,65 @@ class MockRuntime {
         return { updated: request.ids.length };
       }
 
+      case 'create_folder':
+      case 'rename_folder':
+      case 'delete_folder': {
+        const accountId = request.accountId;
+        const root = `root-${accountId}`;
+        const trash = this.folders.find((folder) => folder.accountId === accountId && folder.kind === 'deleted');
+        const find = (id: string) => this.folders.find((folder) => folder.id === id && folder.accountId === accountId);
+        const requireFolder = (id: string) => {
+          const folder = find(id);
+          if (!folder) throw new Error('Could not verify the folder in Exchange. No change was sent.');
+          return folder;
+        };
+        const requireWritable = (id: string, allowInbox = false) => {
+          const folder = requireFolder(id);
+          if (folder.kind === 'custom' && folder.parentId) requireWritable(folder.parentId, true);
+          if (folder.kind !== 'custom' && !(allowInbox && folder.kind === 'inbox')) {
+            throw new Error("System folders and folders in Deleted Items can't be changed here.");
+          }
+          return folder;
+        };
+        if (!accounts.some((account) => account.id === accountId)) throw new Error('Mailbox is not connected');
+        const outcome = 'confirmed';
+        if (request.op === 'delete_folder') {
+          if (!request.confirmed) throw new Error('Confirm the folder move to Deleted Items first.');
+          const folder = requireWritable(request.folderId);
+          if (folder.name !== request.confirmedName || folder.parentId !== request.confirmedParentId) {
+            throw new Error('This folder changed. Sync and check the folder before trying again.');
+          }
+          if (folder.total || this.conversationsFor(folder.id).length || this.folders.some((child) => child.parentId === folder.id)) {
+            throw new Error('Only empty folders without subfolders can be moved to Deleted Items.');
+          }
+          if (!trash) throw new Error('Exchange rejected the folder change.');
+          folder.parentId = trash.id;
+          return { outcome, folderId: folder.id, parentFolderId: trash.id, movedToDeletedItems: true };
+        }
+        const name = request.name.trim();
+        if (!name || [...name].length > 255 || /[\u0000-\u001f\u007f-\u009f\ufffe\uffff]/u.test(name)) {
+          throw new Error('Enter a valid folder name (1–255 characters).');
+        }
+        const target = request.op === 'rename_folder' ? requireWritable(request.folderId) : undefined;
+        if (request.op === 'rename_folder' && target?.name !== request.expectedName) {
+          throw new Error('This folder changed. Sync and check the folder before trying again.');
+        }
+        const parentId = request.op === 'create_folder'
+          ? (request.parentFolderId ? requireWritable(request.parentFolderId, true).id : null)
+          : target?.parentId ?? null;
+        if (this.folders.some((folder) => folder.id !== target?.id && folder.accountId === accountId && folder.parentId === parentId && folder.name.toLowerCase() === name.toLowerCase())) {
+          throw new Error('A folder with that name already exists in the destination.');
+        }
+        const folderId = target?.id ?? `custom-${this.nextId++}`;
+        if (target) target.name = name;
+        else this.folders.push({ id: folderId, accountId, parentId, name, kind: 'custom', unread: 0, total: 0 });
+        return { outcome, folderId, parentFolderId: parentId ?? root, movedToDeletedItems: false };
+      }
+
       case 'search': {
         const { filters, text } = parseSearch(request.query);
         const query = normalize(text);
-        const all = [...this.index.values()].map((record) => record.summary);
+        const all = [...this.index.values()].map((record) => this.flagSummary(record.summary));
         const items = all
           .filter((item) => {
             if (filters.unread && item.unreadCount === 0) return false;
@@ -734,6 +803,7 @@ class MockRuntime {
       }
 
       case 'save_draft': {
+        if (request.draft.replyTo) throw new Error('Replies and forwards are not saved before Send.');
         const draftId = request.draft.id ?? `draft-${this.nextId++}`;
         const record: ConversationRecord = {
           summary: {
@@ -781,15 +851,19 @@ class MockRuntime {
           ],
         };
         this.index.set(record.summary.id, record);
-        return { draftId, savedAt: iso(Date.now()) };
+        return { status: 'confirmed', draftId, savedAt: iso(Date.now()) };
       }
 
       case 'send_message': {
+        if (request.draft.replyTo) return { status: 'rejected', error: 'Native replies and forwards require a connected Exchange mailbox.' };
         const messageId = `sent-${this.nextId++}`;
         const token = `undo-${this.nextId++}`;
         this.undo.set(token, () => {});
-        return { messageId, undoToken: token, undoSeconds: this.settings.undoSeconds };
+        return { status: 'confirmed', messageId, undoToken: token, undoSeconds: this.settings.undoSeconds };
       }
+
+      case 'acknowledge_composer_send':
+        return { acknowledged: false };
 
       case 'sync_action': {
         if (request.action === 'now') {
@@ -956,7 +1030,6 @@ export async function mockDispatch<K extends MailRequest['op']>(
 
 export function updateMessageFromSummary(message: MailMessage, summary: ConversationSummary) {
   message.unread = summary.unreadCount > 0 && message.unread;
-  message.flagged = summary.flagged;
   message.categories = summary.categories;
   message.folderId = summary.folderId;
 }

@@ -3,10 +3,12 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Flag,
   Forward,
   Mail,
   MoreHorizontal,
   Paperclip,
+  Pencil,
   Reply,
   ReplyAll,
   Sun,
@@ -45,6 +47,10 @@ export interface MessageCardProps {
   onTrustSender: () => void;
   onToggleOriginal: () => void;
   onReply: (kind: 'reply' | 'reply-all' | 'forward') => void;
+  onFlag?: () => void;
+  flagPending?: boolean;
+  /** Reopen this message in the composer. Only given for a saved draft. */
+  onEditDraft?: () => void;
   onAskAi: (attachment?: Attachment) => void;
   onViewOriginal: () => void;
   onToast: (message: string) => void;
@@ -70,6 +76,9 @@ export function MessageCard({
   onTrustSender,
   onToggleOriginal,
   onReply,
+  onFlag,
+  flagPending,
+  onEditDraft,
   onAskAi,
   onViewOriginal,
   onToast,
@@ -88,11 +97,16 @@ export function MessageCard({
 
   const preview = message.content.text?.trim() || message.preview;
   const summary = <RecipientLine to={message.to} cc={message.cc} me={accountEmail} />;
+  const flagAction = onFlag ? (
+    <IconButton label={t(message.flagged ? 'Clear flag' : 'Flag')} size="sm" disabled={flagPending} onClick={onFlag} tone={message.flagged ? 'negative' : 'default'}>
+      <Flag className={cn('size-4', message.flagged && 'fill-content-negative-primary')} />
+    </IconButton>
+  ) : null;
 
   return (
     <section
       className={cn(
-        'min-w-0',
+        'min-w-0 wrap-anywhere',
         !flat && 'overflow-hidden rounded-xl border border-border-default-secondary',
         flat && 'border-0',
       )}
@@ -127,6 +141,7 @@ export function MessageCard({
               </span>
             </span>
           </button>
+          {flagAction}
           <IconButton label={t('Expand')} size="sm" onClick={onToggle} className="shrink-0">
             <ChevronDown className="size-4" />
           </IconButton>
@@ -160,9 +175,11 @@ export function MessageCard({
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-0.5">
-              <IconButton label={t('Reply')} size="sm" onClick={() => onReply('reply')}><Reply data-mirror-rtl className="size-4" /></IconButton>
-              <IconButton label={t('Reply all')} size="sm" onClick={() => onReply('reply-all')}><ReplyAll data-mirror-rtl className="size-4" /></IconButton>
-              <IconButton label={t('Forward')} size="sm" onClick={() => onReply('forward')}><Forward data-mirror-rtl className="size-4" /></IconButton>
+              {flagAction}
+              {message.draft && onEditDraft ? <Button variant="soft" size="sm" onClick={onEditDraft}><Pencil className="size-3.5" /> {t('Edit draft')}</Button> : null}
+              {message.draft ? null : <IconButton label={t('Reply')} size="sm" onClick={() => onReply('reply')}><Reply data-mirror-rtl className="size-4" /></IconButton>}
+              {message.draft ? null : <IconButton label={t('Reply all')} size="sm" onClick={() => onReply('reply-all')}><ReplyAll data-mirror-rtl className="size-4" /></IconButton>}
+              {message.draft ? null : <IconButton label={t('Forward')} size="sm" onClick={() => onReply('forward')}><Forward data-mirror-rtl className="size-4" /></IconButton>}
               <DropdownMenu>
                 <DropdownMenuTrigger asChild><IconButton label={t('More')} size="sm"><MoreHorizontal className="size-4" /></IconButton></DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-52">
@@ -230,9 +247,9 @@ export function MessageCard({
               tone="warning"
               icon={<AlertTriangle />}
               action={
-                <span className="flex gap-1">
+                <span className="flex min-w-0 flex-wrap gap-1">
                   <Button variant="ghost" size="sm" className="h-7 text-current" onClick={onShowRemote}>{t('Show pictures')}</Button>
-                  <Button variant="ghost" size="sm" className="h-7 text-current" onClick={onTrustSender}>
+                  <Button variant="ghost" size="sm" className="h-auto min-h-7 max-w-full whitespace-normal text-start text-current" onClick={onTrustSender}>
                     {t('Always show from {sender}', { sender: message.from.name })}
                   </Button>
                 </span>

@@ -3,7 +3,23 @@ use rusqlite::{Connection, params};
 use crate::{StoreResult, now_millis};
 
 /// Ordered migrations. Never edit a released migration; add a new entry.
-const MIGRATIONS: &[(i64, &str)] = &[(1, V1), (2, V2), (3, V3), (4, V4)];
+const MIGRATIONS: &[(i64, &str)] = &[(1, V1), (2, V2), (3, V3), (4, V4), (5, V5), (6, V6), (7, V7)];
+
+/// Local composer write interlock, not an outbox. Sync never consumes it.
+const V7: &str = r#"
+CREATE TABLE composer_write_guards (
+    target    TEXT PRIMARY KEY,
+    receipt   TEXT NOT NULL UNIQUE,
+    confirmed INTEGER NOT NULL DEFAULT 0 CHECK (confirmed IN (0, 1))
+);
+"#;
+
+/// Backfill existing flags on the next item sync. Keep the hierarchy cursor,
+/// markers, headers and bodies. NULL is an unobserved follow-up flag.
+const V6: &str = r#"
+ALTER TABLE items ADD COLUMN flagged INTEGER CHECK (flagged IN (0, 1));
+DELETE FROM sync_state WHERE kind = 'folder';
+"#;
 
 /// Items synced before conversation ids were requested have no
 /// `conversation_id`. Clearing the sync cursors makes the next sync re-read
@@ -26,6 +42,20 @@ ALTER TABLE bodies ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
 DELETE FROM bodies;
 -- Stale body text must not keep matching in search until the re-fetch.
 UPDATE item_fts SET body_text = '';
+"#;
+
+/// Meeting messages now carry the identity of their meeting (UID, occurrence,
+/// sequence) so a request replaced by a later one can be recognised. Existing
+/// rows have none: re-read every folder once to fill it in, and refetch cached
+/// meeting bodies so their details are read with the identity properties.
+const V5: &str = r#"
+ALTER TABLE items ADD COLUMN meeting_kind TEXT;
+ALTER TABLE items ADD COLUMN meeting_key TEXT;
+ALTER TABLE items ADD COLUMN meeting_seq INTEGER;
+ALTER TABLE items ADD COLUMN meeting_stamp INTEGER;
+CREATE INDEX items_meeting_key ON items(meeting_key) WHERE meeting_key IS NOT NULL;
+DELETE FROM sync_state;
+UPDATE bodies SET version = 0 WHERE parts_json LIKE '%"meeting":%';
 "#;
 
 const V1: &str = r#"
@@ -186,6 +216,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn composer_guard_migration_preserves_existing_cursors_and_items() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);").unwrap();
+        for (version, sql) in &MIGRATIONS[..6] {
+            connection.execute_batch(sql).unwrap();
+            connection.execute("INSERT INTO schema_migrations VALUES (?1, 0)", [version]).unwrap();
+        }
+        connection.execute_batch(
+            "INSERT INTO sync_state VALUES ('folder', 'drafts', 'prev', 0);
+             INSERT INTO items (id, folder_id, subject, is_draft) VALUES ('d1', 'drafts', 'Keep', 1);",
+        ).unwrap();
+        migrate(&mut connection).unwrap();
+        let count = |sql: &str| connection.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM sync_state WHERE state = 'prev'"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM items WHERE id = 'd1' AND subject = 'Keep' AND is_draft = 1"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM composer_write_guards"), 0);
+    }
+
+    #[test]
+    fn flag_backfill_only_resets_item_cursors_once() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);").unwrap();
+        for (version, sql) in &MIGRATIONS[..5] {
+            connection.execute_batch(sql).unwrap();
+            connection.execute("INSERT INTO schema_migrations VALUES (?1, 0)", [version]).unwrap();
+        }
+        connection.execute_batch(
+            "INSERT INTO sync_state VALUES ('folder', 'inbox', 'old', 0), ('hierarchy', '', 'hierarchy', 0), ('marker', 'rescan', 'done', 0);
+             INSERT INTO items (id, folder_id, subject, is_read) VALUES ('m1', 'inbox', 'Keep', 1);
+             INSERT INTO bodies (item_id, text, fetched_at, version) VALUES ('m1', 'body', 0, 5);",
+        ).unwrap();
+        migrate(&mut connection).unwrap();
+        let count = |sql: &str| connection.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM sync_state WHERE kind = 'folder'"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM sync_state WHERE kind IN ('hierarchy', 'marker')"), 2);
+        assert_eq!(count("SELECT COUNT(*) FROM items WHERE flagged IS NULL AND subject = 'Keep' AND is_read = 1"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM bodies WHERE version = 5 AND text = 'body'"), 1);
+        connection.execute("INSERT INTO sync_state VALUES ('folder', 'inbox', 'new', 0)", []).unwrap();
+        migrate(&mut connection).unwrap();
+        assert_eq!(connection.query_row("SELECT COUNT(*) FROM sync_state WHERE state = 'new'", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
     fn v4_clears_bodies_and_keeps_items() {
         let mut connection = Connection::open_in_memory().expect("memory db");
         connection.execute_batch(V1).expect("v1 schema");
@@ -210,7 +283,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(cursors, 0, "one full resync must be forced");
-        assert_eq!(version, 4);
+        assert_eq!(version, 7);
 
         // Bodies are cleared so the next read repopulates the new columns.
         let bodies: i64 = connection
@@ -250,5 +323,56 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sync_state", [], |row| row.get(0))
             .unwrap();
         assert_eq!(cursors, 1, "a migrated store must keep its cursors");
+    }
+
+    #[test]
+    fn the_meeting_identity_migration_keeps_headers_and_forces_a_re_read() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        for (version, sql) in &MIGRATIONS[..4] {
+            connection.execute_batch(sql).unwrap();
+            connection
+                .execute(
+                    "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute("INSERT INTO schema_migrations VALUES (?1, 0)", [version])
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO sync_state VALUES ('folder', 'inbox', 'state-1', 0);
+                 INSERT INTO items (id, folder_id, subject) VALUES ('m', 'inbox', 'Keep me'), ('p', 'inbox', 'Plain');
+                 INSERT INTO bodies (item_id, text, fetched_at, parts_json, version) VALUES
+                   ('m', 'x', 0, '{\"meeting\":{\"kind\":\"request\"}}', 5),
+                   ('p', 'y', 0, '{\"split\":\"none\"}', 5);",
+            )
+            .unwrap();
+
+        migrate(&mut connection).expect("migrate");
+
+        let count = |sql: &str| -> i64 { connection.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(count("SELECT MAX(version) FROM schema_migrations"), 7);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM sync_state"),
+            0,
+            "one full re-read"
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM items"), 2, "headers are kept");
+        assert_eq!(
+            count("SELECT version FROM bodies WHERE item_id = 'm'"),
+            0,
+            "a cached meeting body is refetched"
+        );
+        assert_eq!(
+            count("SELECT version FROM bodies WHERE item_id = 'p'"),
+            5,
+            "plain mail keeps its cache"
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM pragma_table_info('items') WHERE name LIKE 'meeting_%'"),
+            4
+        );
     }
 }

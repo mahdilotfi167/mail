@@ -15,9 +15,8 @@
 //! EWS support is intentionally not faked:
 //!
 //! - Categories are supported through `UpdateItem`.
-//! - Item flags (`item:Flag`) are not modelled by the low-level client, so this
-//!   module exposes [`ITEM_FLAG_SUPPORTED`] as `false` rather than changing an
-//!   unrelated property.
+//! - Follow-up flags are handled separately with a fresh item revision, never
+//!   via a conversation-wide mutation.
 //! - Creating drafts, sending, attachments, creating/deleting calendar events
 //!   and meeting responses use the client's dedicated operations.
 //! - Existing drafts can be refreshed and their subject, body and complete
@@ -31,12 +30,6 @@ use mail_agent_ews::{
     ItemKind, ItemShape, MailError, Mailbox, MeetingResponse, NewAttachment, NewCalendarEvent,
     NewMessage, SaveMode,
 };
-
-/// Whether the low-level client can perform EWS item-flag writes.
-///
-/// It cannot: `mail-agent-ews` does not model `item:Flag`. Use categories for
-/// user-visible organization until the EWS crate grows a typed flag operation.
-pub const ITEM_FLAG_SUPPORTED: bool = false;
 
 /// An item the user selected in the UI.
 ///
@@ -233,6 +226,26 @@ pub struct UserMailbox<'a> {
 impl<'a> UserMailbox<'a> {
     pub fn new(client: &'a mut EwsClient) -> Self {
         Self { client }
+    }
+
+    /// Apply an explicit flag state to one exact message, with no retry. A
+    /// failed preflight read can't possibly have changed the message.
+    pub async fn set_message_flag(
+        &mut self,
+        id: &ItemId,
+        flagged: bool,
+    ) -> Result<Option<ItemId>, WriteFailure> {
+        let fresh = self.client.get_message_flag(id).await.map_err(|error| {
+            WriteFailure {
+                message: "Could not read the message flag; nothing was changed".into(),
+                ews_code: error.ews_code().map(str::to_owned),
+                may_have_succeeded: false,
+            }
+        })?;
+        self.client
+            .set_message_flag(fresh, flagged)
+            .await
+            .map_err(flag_write_failure)
     }
 
     // ---------------------------------------------------------------------
@@ -484,12 +497,16 @@ impl<'a> UserMailbox<'a> {
 
     /// Create and immediately send a message, keeping a copy in Sent Items.
     ///
-    /// An ambiguous error may mean the message was sent: never resend without
-    /// reconciling through the Sent Items sync first.
-    pub async fn send_new(&mut self, message: NewMessage) -> Result<CreatedItem, MailError> {
-        self.client
-            .create_message(message, SaveMode::SendAndSaveCopy)
-            .await
+    /// `Ok` means Exchange confirmed the send. The item id is `None` because
+    /// Exchange returns none for a sent message; the copy arrives in Sent Items
+    /// with the next sync. An error may still mean the message was sent (a
+    /// transport failure): never resend without reconciling through the Sent
+    /// Items sync first.
+    pub async fn send_new(
+        &mut self,
+        message: NewMessage,
+    ) -> Result<Option<CreatedItem>, MailError> {
+        self.client.send_message(message).await
     }
 
     // ---------------------------------------------------------------------
@@ -522,6 +539,25 @@ impl<'a> UserMailbox<'a> {
     ) -> Result<(), MailError> {
         self.client.respond_to_meeting(event, response).await
     }
+}
+
+fn flag_write_failure(error: MailError) -> WriteFailure {
+    let mut failure = WriteFailure::from(&error);
+    // A malformed or unrelated response is not a rejection (the write may
+    // already have committed). Do not change classification for other writes.
+    failure.may_have_succeeded |= matches!(
+        error,
+        MailError::NotUtf8
+            | MailError::Xml(_)
+            | MailError::Missing(_)
+            | MailError::InvalidResponse(_)
+            | MailError::SoapFault { .. }
+            | MailError::HttpStatus { status: 408 | 429, .. }
+    ) || matches!(&error, MailError::Ews { response_class, .. } if response_class != "Error");
+    if failure.may_have_succeeded {
+        failure.message = "Exchange did not confirm the flag change. Check the message in Outlook before trying again.".into();
+    }
+    failure
 }
 
 struct ConfirmedChange {
@@ -614,6 +650,24 @@ fn apply_category_changes(current: &[String], add: &[String], remove: &[String])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flag_write_does_not_confirm_unclear_responses() {
+        for error in [
+            MailError::Transport("reset".into()),
+            MailError::Missing("one item result"),
+            MailError::Xml("truncated".into()),
+            MailError::HttpStatus { status: 408, message: "timeout".into() },
+            MailError::InvalidResponse("wrong item returned".into()),
+        ] {
+            let failure = flag_write_failure(error);
+            assert!(failure.may_have_succeeded);
+            assert!(failure.message.contains("before trying again"));
+        }
+        let conflict = flag_write_failure(MailError::Ews { response_class: "Error".into(), code: "ErrorIrresolvableConflict".into(), message: "changed".into(), backoff_ms: None });
+        assert!(!conflict.may_have_succeeded);
+        assert!(conflict.message.contains("changed on the server"));
+    }
 
     #[test]
     fn category_changes_are_case_insensitive_and_keep_order() {

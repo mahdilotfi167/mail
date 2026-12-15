@@ -204,6 +204,7 @@ function useInvalidate() {
 
 export function useMessageActions() {
   const invalidate = useInvalidate();
+  const client = useQueryClient();
   return {
     markRead: useMutation({
       mutationFn: (input: { accountId: string; ids: string[]; read: boolean }) =>
@@ -211,9 +212,12 @@ export function useMessageActions() {
       onSuccess: () => invalidate([['conversations'], ['conversation'], ['bootstrap']]),
     }),
     toggleFlag: useMutation({
-      mutationFn: (input: { accountId: string; ids: string[]; value?: boolean }) =>
+      mutationFn: (input: { accountId: string; ids: [string]; value: boolean }) =>
         mailCommand('toggle_flag', input),
-      onSuccess: () => invalidate([['conversations'], ['conversation']]),
+      retry: false,
+      onSettled: async () => {
+        await Promise.all(['conversations', 'conversation', 'search'].map((key) => client.invalidateQueries({ queryKey: [key] })));
+      },
     }),
     archive: useMutation({
       mutationFn: (input: { accountId: string; ids: string[] }) => mailCommand('archive_messages', input),
@@ -240,12 +244,15 @@ export function useComposerActions() {
   return {
     saveDraft: useMutation({
       mutationFn: (draft: ComposerDraft) => mailCommand('save_draft', { draft }),
-      onSuccess: () => invalidate([['conversations'], ['bootstrap']]),
+      retry: false,
+      onSuccess: (result) => { if (result?.status === 'confirmed') invalidate([['conversations'], ['bootstrap']]); },
     }),
     send: useMutation({
       mutationFn: (draft: ComposerDraft) => mailCommand('send_message', { draft }),
-      onSuccess: () => invalidate([['conversations'], ['bootstrap']]),
+      retry: false,
+      onSuccess: (result) => { if (result?.status === 'confirmed') invalidate([['conversations'], ['bootstrap']]); },
     }),
+    acknowledgeSend: (accountId: string, receipt: string) => mailCommand('acknowledge_composer_send', { accountId, receipt }),
   };
 }
 

@@ -1,0 +1,20 @@
+{
+  "accountId": "acc-1",
+  "to": [{ "name": "recipient.one@example.test", "email": "recipient.one@example.test" }],
+  "cc": [],
+  "bcc": [],
+  "subject": "Contract attachment send",
+  "body": "Body",
+  "attachments": [
+    {
+      "id": "att-new-ID",
+      "name": "note.txt",
+      "size": 5,
+      "mime": "text/plain",
+      "kind": "file",
+      "inline": false,
+      "dangerous": false
+    }
+  ],
+  "kind": "new"
+}

@@ -58,8 +58,8 @@ function describeExit(exit) {
 }
 
 export class TauriDriver {
-  constructor({ driver = 'tauri-driver', nativeDriver, port, nativePort, cwd, verbose = false } = {}) {
-    this.options = { driver, nativeDriver, port, nativePort, cwd, verbose };
+  constructor({ driver = 'tauri-driver', nativeDriver, port, nativePort, cwd, verbose = false, onStderr } = {}) {
+    this.options = { driver, nativeDriver, port, nativePort, cwd, verbose, onStderr };
     this.child = null;
     this.exited = null;
     this.output = [];
@@ -90,7 +90,10 @@ export class TauriDriver {
       windowsHide: true,
     });
     this.child.stdout.on('data', (chunk) => this.addOutput(chunk));
-    this.child.stderr.on('data', (chunk) => this.addOutput(chunk));
+    this.child.stderr.on('data', (chunk) => {
+      this.addOutput(chunk);
+      this.options.onStderr?.(String(chunk));
+    });
     this.child.once('exit', (code, signal) => {
       this.exited = { code, signal };
     });

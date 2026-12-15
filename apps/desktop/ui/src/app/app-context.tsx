@@ -24,7 +24,7 @@ import type {
   Task,
 } from '@/api/types';
 import { useBootstrap } from '@/data/hooks';
-import { AGENT_MIN_WIDTH, AGENT_STORED_MAX_WIDTH } from '@/lib/panel-limits';
+import { AGENT_MIN_WIDTH, AGENT_STORED_MAX_WIDTH, LIST_DEFAULT_WIDTH, LIST_MAX_WIDTH, LIST_MIN_WIDTH } from '@/lib/panel-limits';
 import { useSettings } from './settings-context';
 
 export interface Toast {
@@ -39,6 +39,7 @@ export interface ComposerState {
   draft: ComposerDraft;
   inline?: boolean;
   sourceMessageId?: string;
+  originalText?: string;
   popout?: boolean;
 }
 
@@ -152,7 +153,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [agentWidth, setAgentWidth] = usePersistentNumber('mailagent:agent-width:v1', 400, AGENT_MIN_WIDTH, AGENT_STORED_MAX_WIDTH);
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistentBool('mailagent:sidebar-collapsed:v1', false);
   const [sidebarWidth, setSidebarWidth] = usePersistentNumber('mailagent:sidebar-width:v1', 240, 200, 360);
-  const [listWidth, setListWidth] = usePersistentNumber('mailagent:message-list-width:v1', 380, 300, 560);
+  const [listWidth, setListWidth] = usePersistentNumber('mailagent:message-list-width:v1', LIST_DEFAULT_WIDTH, LIST_MIN_WIDTH, LIST_MAX_WIDTH);
   const [optimisticSync, setOptimisticSync] = useState<SyncState | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [composer, setComposer] = useState<ComposerState | null>(null);
@@ -244,7 +245,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [lastSelectedIndex],
   );
 
-  const openComposer = useCallback((state: ComposerState) => setComposer(state), []);
+  const openComposer = useCallback((state: ComposerState) => setComposer((current) => state.sourceMessageId ? current ?? state : state), []);
   const closeComposer = useCallback(() => setComposer(null), []);
 
   const reviewApproval = useCallback(async () => {

@@ -20,7 +20,7 @@ use crate::auth::{Auth, Handshake};
 use crate::envelope::Envelope;
 use crate::error::MailError;
 use crate::operation::Operation;
-use crate::xml::{MAX_RESPONSE_BYTES, ParsedResponse, ensure_success, parse_response};
+use crate::xml::{MAX_RESPONSE_BYTES, ParsedResponse, ensure_success, exact_item_response, parse_response};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProxyMode {
@@ -95,6 +95,9 @@ pub(crate) struct Transport {
     stats: Arc<TransportStats>,
 }
 
+#[derive(Clone, Copy)]
+enum ResponseCheck { Normal, PerFolder, ExactItem }
+
 impl Transport {
     pub fn new(config: HttpConfig) -> Result<Self, MailError> {
         let host = config
@@ -112,6 +115,7 @@ impl Transport {
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .user_agent(concat!("mail-agent-ews/", env!("CARGO_PKG_VERSION")));
 
         match &config.proxy {
@@ -163,13 +167,28 @@ impl Transport {
         inner: &str,
     ) -> Result<ParsedResponse, MailError> {
         let body = self.envelope.wrap_with(operation, attrs, inner);
-        self.execute_body(operation, &body).await
+        self.execute_body(operation, &body, ResponseCheck::Normal).await
+    }
+
+    pub(crate) async fn execute_exact_item(&mut self, operation: Operation, attrs: &str, inner: &str) -> Result<ParsedResponse, MailError> {
+        let body = self.envelope.wrap_with(operation, attrs, inner);
+        self.execute_body(operation, &body, ResponseCheck::ExactItem).await
+    }
+
+    /// GetFolder reports each requested ID independently. Let the caller
+    /// validate the individual outcomes rather than discarding a whole batch
+    /// when an optional distinguished folder does not exist.
+    pub(crate) async fn lookup_distinguished_ids(&mut self, inner: &str) -> Result<ParsedResponse, MailError> {
+        let operation = Operation::GetFolder;
+        let body = self.envelope.wrap_with(operation, "", inner);
+        self.execute_body(operation, &body, ResponseCheck::PerFolder).await
     }
 
     async fn execute_body(
         &mut self,
         operation: Operation,
         body: &str,
+        check: ResponseCheck,
     ) -> Result<ParsedResponse, MailError> {
         self.stats.requests.fetch_add(1, Ordering::SeqCst);
 
@@ -217,6 +236,9 @@ impl Transport {
             });
         }
         if !raw.status.is_success() {
+            if let Some(error) = definite_fault(&raw.body) {
+                return Err(error);
+            }
             return Err(MailError::HttpStatus {
                 status: raw.status.as_u16(),
                 message: String::from_utf8_lossy(&raw.body)
@@ -227,7 +249,12 @@ impl Transport {
         }
 
         let parsed = parse_response(&raw.body, self.max_response_bytes)?;
-        ensure_success(&parsed)?;
+        if matches!(check, ResponseCheck::ExactItem) && parsed.fault.is_none() {
+            exact_item_response(&parsed.root, operation.action())?;
+        }
+        if !matches!(check, ResponseCheck::PerFolder) || parsed.fault.is_some() {
+            ensure_success(&parsed)?;
+        }
         Ok(parsed)
     }
 
@@ -345,6 +372,29 @@ async fn read_bounded(
     Ok(body)
 }
 
+/// EWS answers a request it refuses to run with HTTP 500 and a SOAP fault that
+/// names the reason in `ResponseCode`. For a request rejected before it ran
+/// (the XML failed schema validation, or the request is malformed) nothing was
+/// applied, so it must not read as a possibly applied write. Any other 5xx
+/// stays ambiguous.
+fn definite_fault(body: &[u8]) -> Option<MailError> {
+    const REJECTED_BEFORE_RUNNING: [&str; 3] = [
+        "ErrorSchemaValidation",
+        "ErrorInvalidRequest",
+        "ErrorInvalidServerVersion",
+    ];
+    let parsed = parse_response(body, MAX_RESPONSE_BYTES).ok()?;
+    let code = parsed.root.child("Body")?.child("Fault")?.child("detail")?.child_text("ResponseCode")?;
+    REJECTED_BEFORE_RUNNING
+        .contains(&code.as_str())
+        .then(|| MailError::Ews {
+            response_class: "Error".to_owned(),
+            code,
+            message: String::new(),
+            backoff_ms: None,
+        })
+}
+
 pub(crate) fn ntlm_challenge(headers: &HeaderMap) -> Result<Vec<u8>, MailError> {
     for value in headers.get_all(WWW_AUTHENTICATE) {
         let Ok(value) = value.to_str() else {
@@ -372,6 +422,35 @@ pub(crate) fn ntlm_challenge(headers: &HeaderMap) -> Result<Vec<u8>, MailError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fault(code: &str) -> String {
+        format!(
+            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>a:{code}</faultcode><faultstring>text</faultstring><detail><e:ResponseCode xmlns:e="http://schemas.microsoft.com/exchange/services/2006/errors">{code}</e:ResponseCode></detail></s:Fault></s:Body></s:Envelope>"#
+        )
+    }
+
+    #[test]
+    fn a_schema_rejection_is_definite_not_possibly_applied() {
+        let error = definite_fault(fault("ErrorSchemaValidation").as_bytes()).expect("definite");
+        assert_eq!(error.ews_code(), Some("ErrorSchemaValidation"));
+        assert!(!error.may_have_succeeded());
+        assert!(definite_fault(fault("ErrorInvalidRequest").as_bytes()).is_some());
+    }
+
+    #[test]
+    fn other_server_errors_stay_ambiguous() {
+        for code in [
+            "ErrorInternalServerError",
+            "ErrorServerBusy",
+            "ErrorTimeoutExpired",
+        ] {
+            assert!(definite_fault(fault(code).as_bytes()).is_none(), "{code}");
+        }
+        assert!(definite_fault(b"injected write failure").is_none());
+        assert!(definite_fault(b"").is_none());
+        let unrelated = r#"<Envelope><Body><OtherResponse><ResponseCode>ErrorInvalidRequest</ResponseCode></OtherResponse></Body></Envelope>"#;
+        assert!(definite_fault(unrelated.as_bytes()).is_none());
+    }
 
     #[test]
     fn combined_ntlm_challenge_is_decoded() {

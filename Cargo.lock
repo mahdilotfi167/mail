@@ -1693,6 +1693,7 @@ dependencies = [
 name = "mail-agent-store"
 version = "0.1.0"
 dependencies = [
+ "mail-agent-secrets",
  "rusqlite",
  "serde",
  "serde_json",

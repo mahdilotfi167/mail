@@ -207,6 +207,10 @@ fn render_item(
         ));
     }
     xml.push_str(&format!("<t:IsRead>{}</t:IsRead>", item.is_read));
+    if include_body {
+        let is_draft = item.folder == "drafts";
+        xml.push_str(&format!("<t:IsSubmitted>false</t:IsSubmitted><t:IsDraft>{is_draft}</t:IsDraft>"));
+    }
     xml.push_str(&format!(
         "<t:HasAttachments>{}</t:HasAttachments>",
         item.has_attachments
@@ -265,6 +269,23 @@ fn render_item(
         }
         if let Some(zone) = &item.meeting_time_zone {
             xml.push_str(&format!("<t:TimeZone>{}</t:TimeZone>", escape(zone)));
+        }
+        if let Some(kind) = &item.meeting_calendar_item_type {
+            xml.push_str(&format!("<t:CalendarItemType>{}</t:CalendarItemType>", escape(kind)));
+        }
+        if let Some(sequence) = item.meeting_sequence {
+            xml.push_str(&format!(
+                "<t:AppointmentSequenceNumber>{sequence}</t:AppointmentSequenceNumber>"
+            ));
+        }
+        if let Some(uid) = &item.meeting_uid {
+            xml.push_str(&format!("<t:UID>{}</t:UID>", escape(uid)));
+        }
+        if let Some(recurrence_id) = &item.meeting_recurrence_id {
+            xml.push_str(&format!("<t:RecurrenceId>{}</t:RecurrenceId>", escape(recurrence_id)));
+        }
+        if let Some(stamp) = &item.meeting_stamp {
+            xml.push_str(&format!("<t:DateTimeStamp>{}</t:DateTimeStamp>", escape(stamp)));
         }
     }
     if let Some(minutes) = item.reminder_minutes {
