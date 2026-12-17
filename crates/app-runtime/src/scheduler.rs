@@ -24,6 +24,10 @@ use mail_agent_store::now_millis;
 
 use crate::sync::{SyncAllSummary, SyncEngine, SyncError, SyncSummary};
 
+/// Returning to the window syncs every folder when the last full sync is older
+/// than this, so Sent Items, Deleted Items and custom folders catch up too.
+const FOCUS_ALL_STALE: Duration = Duration::from_secs(20);
+
 /// Marker in `changed_folders` for a folder-hierarchy change. It is not a real
 /// Exchange folder id; consumers use it to refresh folder counts.
 pub const FOLDER_CHANGES_MARKER: &str = "folders";
@@ -766,7 +770,7 @@ async fn poll_loop(context: PollContext, mut events: broadcast::Receiver<SyncEve
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .as_ref()
-                        .is_some_and(|at| at.elapsed() > Duration::from_secs(120));
+                        .is_some_and(|at| at.elapsed() > FOCUS_ALL_STALE);
                     if all_is_stale {
                         all_due = all_due.min(focus_due);
                     } else {

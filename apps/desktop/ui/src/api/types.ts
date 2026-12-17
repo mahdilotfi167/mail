@@ -553,7 +553,7 @@ export type MailRequest =
   | { op: 'save_draft'; draft: ComposerDraft }
   | { op: 'send_message'; draft: ComposerDraft }
   | { op: 'acknowledge_composer_send'; accountId: Id; receipt: string }
-  | { op: 'sync_action'; action: 'now' | 'pause' | 'resume' }
+  | { op: 'sync_action'; action: 'now' | 'pause' | 'resume' | 'folder'; folderId?: Id }
   | { op: 'discover_account'; email: string }
   | { op: 'connect_mock'; endpoint: string }
   | {

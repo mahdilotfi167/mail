@@ -24,6 +24,7 @@ import { useSettings } from '@/app/settings-context';
 import { useI18n } from '@/i18n/i18n';
 import { navigate, useRoute } from '@/router';
 import { mailCommand } from '@/api/client';
+import { isTauri } from '@/api/native';
 import type { ConversationFilter, ConversationSort, ConversationSummary } from '@/api/types';
 import { useInfiniteConversations, useMessageActions, useSearch } from '@/data/hooks';
 import { cn } from '@/lib/utils';
@@ -104,6 +105,25 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
   const total = isSearch ? searchQuery.data?.total ?? 0 : listQuery.data?.pages[0]?.total ?? 0;
   const loading = isSearch ? searchQuery.isLoading : listQuery.isLoading;
   const delayedLoading = useDelayed(loading, 150);
+
+  // Opening a folder pulls its changes, so Sent Items and other folders do not
+  // wait for the periodic full sync. The runtime merges repeated requests.
+  useEffect(() => {
+    if (!isTauri() || !folderId || folderId === 'f-unified' || folderId === 'f-inbox') return;
+    let cancelled = false;
+    void mailCommand('sync_action', { action: 'folder', folderId })
+      .then(() => {
+        if (cancelled) return;
+        void client.invalidateQueries({ queryKey: ['conversations'] });
+        void client.invalidateQueries({ queryKey: ['bootstrap'] });
+      })
+      .catch(() => {
+        // The periodic sync still runs; a failed refresh must not interrupt reading.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [folderId, client]);
 
   const refreshMailbox = async () => {
     try {

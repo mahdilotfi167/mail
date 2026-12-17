@@ -47,8 +47,8 @@ describe('narrow mail workspace (component contract, not geometry)', () => {
         const max = /max-width: (\d+)px/.exec(query)?.[1];
         return max !== undefined && window.innerWidth <= Number(max);
       },
-      addEventListener: (_type, listener) => window.addEventListener('resize', listener as EventListener),
-      removeEventListener: (_type, listener) => window.removeEventListener('resize', listener as EventListener),
+      addEventListener: (_type: string, listener: unknown) => window.addEventListener('resize', listener as EventListener),
+      removeEventListener: (_type: string, listener: unknown) => window.removeEventListener('resize', listener as EventListener),
     }));
     resetMockRuntime();
     localStorage.setItem(wideListKey, '560');

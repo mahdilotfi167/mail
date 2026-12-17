@@ -196,6 +196,9 @@ enum Request {
     },
     SyncAction {
         action: String,
+        /// Only used by `folder`: the folder the user just opened.
+        #[serde(default)]
+        folder_id: Option<String>,
     },
     ConnectMock {
         endpoint: String,
@@ -1719,7 +1722,35 @@ impl Runtime {
                 state.flag_superseded_meeting(&mut message);
                 Ok(json!({"message": message}))
             }
-            Request::SyncAction { action } => match action.as_str() {
+            Request::SyncAction { action, folder_id } => match action.as_str() {
+                "folder" => {
+                    // Opening a folder, or coming back to the window, pulls
+                    // that folder's changes. The coordinator merges duplicates,
+                    // so a burst of calls costs one sync.
+                    let folder_id = folder_id.ok_or("Choose a folder to refresh")?;
+                    let sync = self
+                        .sync_coordinator()
+                        .await
+                        .ok_or("Mailbox is not connected")?;
+                    let request = {
+                        let state = self.mailbox.lock().await.clone();
+                        match state {
+                            Some(state) if folder_id == state.inbox_id => SyncRequest::Inbox,
+                            Some(state)
+                                if state.store.get_folder(&folder_id).ok().flatten().is_some() =>
+                            {
+                                SyncRequest::Folder(folder_id)
+                            }
+                            _ => return Err("Folder not found".into()),
+                        }
+                    };
+                    sync.request(request)
+                        .await
+                        .map_err(|failure| failure.message)?;
+                    Ok(
+                        json!({"sync":{"status":sync.status().as_str(),"message":"Folder synchronized"}}),
+                    )
+                }
                 "now" => {
                     let sync = self
                         .sync_coordinator()
@@ -3106,6 +3137,60 @@ mod tests {
             .await
             .unwrap()["message"]
             .clone()
+    }
+
+    #[tokio::test]
+    async fn opening_a_folder_pulls_its_changes_without_a_full_sync() {
+        let (server, _dir, runtime, account_id, inbox) = connected_meeting_mailbox().await;
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
+        let bootstrap = runtime.dispatch(json!({"op":"bootstrap"})).await.unwrap();
+        let sent_id = bootstrap["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|folder| folder["kind"] == "sent")
+            .expect("sent folder")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        async fn count(runtime: &Runtime, account_id: &str, folder: &str) -> u64 {
+            runtime
+                .dispatch(json!({"op":"list_conversations","accountId":account_id,"folderId":folder,"query":"Accepted: Sprint review"}))
+                .await
+                .unwrap()["total"]
+                .as_u64()
+                .unwrap()
+        }
+
+        // The server files the copy of an answer in Sent Items after the last sync.
+        server
+            .exchange()
+            .deliver_message("sentitems", "Accepted: Sprint review", "2026-12-09T11:00:00Z");
+        assert_eq!(count(&runtime, &account_id, &sent_id).await, 0, "not synced yet");
+
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"folder","folderId":sent_id}))
+            .await
+            .unwrap();
+        assert_eq!(count(&runtime, &account_id, &sent_id).await, 1, "opening Sent pulls it");
+
+        // The Inbox alias goes through the cheaper Inbox sync.
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"folder","folderId":inbox}))
+            .await
+            .unwrap();
+
+        let unknown = runtime
+            .dispatch(json!({"op":"sync_action","action":"folder","folderId":"no-such-folder"}))
+            .await;
+        assert!(unknown.is_err(), "an unknown folder is refused");
+        let missing = runtime
+            .dispatch(json!({"op":"sync_action","action":"folder"}))
+            .await;
+        assert!(missing.is_err(), "a folder action needs a folder");
     }
 
     #[tokio::test]
