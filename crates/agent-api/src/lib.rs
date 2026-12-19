@@ -27,7 +27,10 @@ pub use event::{AgentEvent, AgentEventKind, FinishReason, Usage};
 pub use ids::{
     AccountId, ApprovalId, MessageId, PermitId, RunId, ThreadId, TimestampMs, ToolCallId,
 };
-pub use message::{ChatMessage, Message, Part, ProviderBlob, Role};
+pub use message::{
+    ChatMessage, ContextItem, ContextKind, ContextOrigin, ContextPart, Message, Part, ProviderBlob,
+    Role,
+};
 pub use model::{
     ChatModel, ChatRequest, LlmError, LlmErrorKind, ModelEvent, ModelInfo, ToolChoice,
 };
@@ -39,7 +42,45 @@ pub use traits::{
 };
 pub use validate::validate_arguments;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+/// Host-assigned citation refs (`m3`, `p1`, `e2`, `d1`). A new run continues
+/// from the largest ref already present in the chat.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefTable {
+    #[serde(default)]
+    counters: std::collections::BTreeMap<String, u64>,
+}
+
+impl RefTable {
+    pub fn from_refs<'a>(refs: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut table = Self::default();
+        for item in refs {
+            let mut chars = item.chars();
+            let Some(prefix) = chars.next() else { continue };
+            if !matches!(prefix, 'm' | 'p' | 'e' | 'd') {
+                continue;
+            }
+            let Ok(number) = chars.as_str().parse::<u64>() else {
+                continue;
+            };
+            let entry = table.counters.entry(prefix.to_string()).or_insert(0);
+            *entry = (*entry).max(number);
+        }
+        table
+    }
+
+    pub fn next(&mut self, prefix: char) -> String {
+        let entry = self.counters.entry(prefix.to_string()).or_insert(0);
+        *entry += 1;
+        format!("{prefix}{entry}")
+    }
+
+    pub fn max(&self, prefix: char) -> u64 {
+        self.counters.get(&prefix.to_string()).copied().unwrap_or(0)
+    }
+}
 
 /// A stable, key-order-independent JSON projection.
 ///

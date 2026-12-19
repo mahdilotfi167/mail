@@ -150,6 +150,49 @@ impl SqliteConversationStore {
             .map_err(map_db)
     }
 
+    /// List chat thread ids with their creation time (durable history index).
+    pub fn list_thread_records(&self) -> Result<Vec<(String, i64)>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT thread, created_at_ms FROM agent_threads ORDER BY created_at_ms DESC")
+            .map_err(map_db)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(map_db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(map_db)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_thread_record(&self, thread: &str) -> Result<Option<i64>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT created_at_ms FROM agent_threads WHERE thread = ?1",
+                [thread],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_db)
+    }
+
+    pub fn register_thread_record(
+        &self,
+        thread: &str,
+        created_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let connection = self.lock()?;
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO agent_threads(thread, created_at_ms) VALUES (?1, ?2)",
+                params![thread, created_at_ms],
+            )
+            .map_err(map_db)?;
+        Ok(())
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
         self.connection
             .lock()

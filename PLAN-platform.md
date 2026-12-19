@@ -181,7 +181,7 @@ Try SOAP Autodiscover, then POX Autodiscover, then the `autodiscover.<domain>` a
 | D1 read | `GetFolder`, `FindFolder`, `FindItem` (paged, restrictions), `GetItem` (batched), `GetAttachment`, `ResolveNames`, `FindPeople`, `ConvertId` |
 | D2 sync | `SyncFolderHierarchy`, `SyncFolderItems`, `Subscribe` (streaming) + `GetStreamingEvents`, pull subscription fallback, `GetUserAvailability` |
 | D4 write | `CreateItem` (message SaveOnly / SendAndSaveCopy, calendar, contact, task), `ReplyToItem` / `ReplyAllToItem` / `ForwardItem`, `UpdateItem`, `SendItem`, `MoveItem`, `CopyItem`, `DeleteItem` (`MoveToDeletedItems` only in v1), `CreateAttachment`, `AcceptItem` / `TentativelyAcceptItem` / `DeclineItem`, `CreateFolder` / `UpdateFolder` / `MoveFolder` |
-| D4 settings | `GetUserOofSettings` / `SetUserOofSettings`, `GetInboxRules` / `UpdateInboxRules`, `GetUserConfiguration` (categories list), `GetRooms` / `GetRoomLists` |
+| D4 settings | `GetUserOofSettings` / `SetUserOofSettings`, `GetInboxRules` / `UpdateInboxRules`, `GetUserConfiguration` (categories list), `UpdateUserConfiguration`, `GetRooms` / `GetRoomLists` |
 | Later | Delegates, shared and public folders, `ExportItems` / `UploadItems` for backup |
 
 ### 6.5 Local store
@@ -348,9 +348,9 @@ pub trait ChatModel: Send + Sync {
 |---|---|---|
 | Agent panel | Chat with mailbox tools, approvals, history, model picker, context and cost meter, reasoning view | Approved |
 | Ask your mailbox | Hybrid retrieval (FTS5 + vectors) over mail and attachments, with citations that open the message | No |
-| Thread summaries | Shown at the top of long threads; cached per conversation and change key | No |
+| Thread summaries | Implemented by [PLAN-triage-categories.md](PLAN-triage-categories.md) (ADR 0009): the triage card on long threads, conditioned on `needsSummary`, cached with the triage result; short threads get no summary | No |
 | Smart compose | Suggestions, tone and length controls, fa↔en translation, proofreading, inline completion (works with local models) | Draft only |
-| Triage | Labels new mail (needs reply, FYI, newsletter, notification, VIP) with a reason; learns from corrections | Categories/flags under policy |
+| Triage | Implemented by [PLAN-triage-categories.md](PLAN-triage-categories.md) (ADR 0009): conversation-level, seven labels, separate consented model, typed actions, categories and rules | Categories/flags under policy |
 | Action extraction | Turns mail into tasks and events, finds deadlines, nudges about unanswered mail | Approved |
 | Meeting assistant | Prep notes from related threads and attachments; scheduling replies using free/busy | Approved |
 | Attachment Q&A | Summaries and questions over PDF, DOCX and XLSX; table export to CSV | No |

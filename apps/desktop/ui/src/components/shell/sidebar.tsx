@@ -11,6 +11,7 @@ import {
   Pin,
   Plus,
   Send,
+  Settings2,
   ShieldAlert,
   Trash2,
   Upload,
@@ -19,7 +20,7 @@ import { useApp } from '@/app/app-context';
 import { useI18n } from '@/i18n/i18n';
 import { navigate, parseHash, useRoute } from '@/router';
 import { cn } from '@/lib/utils';
-import type { Folder as FolderType, FolderKind, FolderWriteResponse } from '@/api/types';
+import type { Folder as FolderType, FolderKind, FolderWriteResponse, TriageLabel } from '@/api/types';
 import { Avatar } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { IconButton } from '@/components/ui/icon-button';
@@ -37,6 +38,9 @@ import { useMessageActions } from '@/data/hooks';
 import { useQueryClient } from '@tanstack/react-query';
 import { mailCommand } from '@/api/client';
 import { FolderDialog, type FolderEdit } from './folder-dialog';
+import { CategoryPicker } from '@/components/mail/category-picker';
+import { smartViewMeta } from '@/components/mail/smart-view-pill';
+import { categoryClasses } from '@/lib/category-colors';
 
 const folderIcons: Record<FolderKind, typeof Inbox> = {
   inbox: Inbox,
@@ -63,7 +67,19 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
     sync,
     toast,
     clearSelection,
+    categories: rawCategories,
+    triageStatus,
+    smartViewCounts: rawSmartViewCounts,
   } = useApp();
+  const categories = rawCategories ?? [];
+  const smartViewCounts = rawSmartViewCounts ?? {};
+  const [showMoreViews, setShowMoreViews] = useState(false);
+  const [categoryCreateOpen, setCategoryCreateOpen] = useState(false);
+  const activeSmartView: TriageLabel | undefined = route.name === 'mail' ? route.smartView : undefined;
+  const activeCategory: string | undefined = route.name === 'mail' ? route.category : undefined;
+  const storedResults = Object.values(smartViewCounts).some((count) => (count ?? 0) > 0);
+  const primaryViews: TriageLabel[] = ['needs-reply', 'waiting-reply', 'needs-action', 'fyi'];
+  const moreViews: TriageLabel[] = ['newsletter', 'notification'];
   const [pinned, setPinned] = useState<Set<string>>(() => new Set(folders.filter((folder) => folder.pinned).map((folder) => folder.id)));
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['f-projects']));
   const [dropTarget, setDropTarget] = useState<string | null>(null);
@@ -334,42 +350,160 @@ export function Sidebar({ onClose }: { onClose?: () => void }) {
           {customRoots.sort((a, b) => a.name.localeCompare(b.name)).map((folder) => renderFolder(folder))}
         </div>
 
-        <SectionLabel className="mt-4">{t('Categories')}</SectionLabel>
-        <div className="flex flex-wrap gap-1.5 px-2 py-1">
-          {[
-            { name: 'Finance', color: 'red' },
-            { name: 'Project', color: 'blue' },
-            { name: 'Travel', color: 'teal' },
-            { name: 'HR', color: 'purple' },
-          ].map((category) => (
-            <button
-              key={category.name}
-              type="button"
-              onClick={() => toast(t('Categorize'))}
-              className="inline-flex h-5 items-center gap-1.5 rounded-full px-2 text-2xs font-medium"
-              style={{
-                background: `var(--cat-${category.color}-tint)`,
-                color: `var(--cat-${category.color}-text)`,
-              }}
-            >
-              <span className="size-1.5 rounded-full" style={{ background: `var(--cat-${category.color}-solid)` }} aria-hidden="true" />
-              {t(category.name)}
-            </button>
-          ))}
+        <div className="mt-4 flex items-center justify-between">
+          <SectionLabel>{t('Categories')}</SectionLabel>
+          <div className="flex items-center">
+            <CategoryPicker
+              accountId={activeAccountId}
+              ids={[]}
+              open={categoryCreateOpen}
+              onOpenChange={setCategoryCreateOpen}
+              initialCreate
+              trigger={
+                <IconButton label={t('New category')} onClick={() => setCategoryCreateOpen(true)}>
+                  <Plus />
+                </IconButton>
+              }
+            />
+            <IconButton label={t('Manage categories')} onClick={() => navigate('/settings/categories')}>
+              <Settings2 />
+            </IconButton>
+          </div>
         </div>
+        {categories.length === 0 ? (
+          <button
+            type="button"
+            onClick={() => setCategoryCreateOpen(true)}
+            className="block w-full rounded-md px-3 py-1 text-start text-xs text-content-default-secondary hover:bg-surface-sidebar-hover"
+          >
+            {t('No categories yet · Create one')}
+          </button>
+        ) : (
+          <div className="flex flex-wrap gap-1.5 px-2 py-1">
+            {categories.map((category) => {
+              const active = activeCategory === category.name;
+              return (
+                <button
+                  key={category.name}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    onClose?.();
+                    if (active) navigate('/mail/f-inbox');
+                    else navigate(`/mail/category/${encodeURIComponent(category.name)}`);
+                  }}
+                  className={cn(
+                    'inline-flex h-5 items-center gap-1.5 rounded-full px-2 text-2xs font-medium',
+                    categoryClasses[category.color].tint,
+                    categoryClasses[category.color].text,
+                    active && 'ring-2 ring-border-brand-primary',
+                  )}
+                >
+                  <span className={cn('size-1.5 rounded-full', categoryClasses[category.color].solid)} aria-hidden="true" />
+                  <bdi className="truncate">{category.name}</bdi>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
-        <SectionLabel className="mt-4">{t('Smart views')}</SectionLabel>
-        <button
-          type="button"
-          onClick={() => navigate('/mail/f-inbox')}
-          className="flex h-[var(--folder-row-h)] w-full items-center gap-2 rounded-md px-2 text-sm hover:bg-surface-sidebar-hover"
-        >
-          <span className="flex size-4 items-center justify-center rounded-full bg-surface-ai-secondary text-content-ai-primary">
-            <span className="size-1.5 rounded-full bg-current" />
-          </span>
-          <span className="flex-1 truncate">{t('Needs reply')}</span>
-          <Badge tone="ai">{t('AI')}</Badge>
-        </button>
+        {triageStatus?.state === 'off' && !storedResults ? (
+          <>
+            <SectionLabel className="mt-4">{t('Smart views')}</SectionLabel>
+            <button
+              type="button"
+              onClick={() => navigate('/settings/agent')}
+              className="block w-full rounded-md px-3 py-1.5 text-start text-xs text-content-default-secondary hover:bg-surface-sidebar-hover"
+            >
+              {t('Set up AI triage')}
+            </button>
+          </>
+        ) : (
+          <>
+            <div className="mt-4 flex items-center justify-between">
+              <SectionLabel>{t('Smart views')}</SectionLabel>
+              {triageStatus?.state === 'on' && (triageStatus.queued > 0 || triageStatus.running) && !triageStatus.paused ? (
+                <span className="px-2 text-2xs text-content-default-secondary">
+                  {t('Triaging… {count} left', { count: triageStatus.queued })}
+                </span>
+              ) : null}
+            </div>
+            {triageStatus?.state === 'off' && storedResults ? (
+              <button
+                type="button"
+                onClick={() => navigate('/settings/agent')}
+                className="mx-2 mb-1 block rounded-md px-1 py-0.5 text-start text-2xs text-content-default-secondary hover:bg-surface-sidebar-hover"
+              >
+                {t('Triage is off · Choose a model')}
+              </button>
+            ) : null}
+            {triageStatus?.state === 'unavailable' ? (
+              <button
+                type="button"
+                onClick={() => navigate('/settings/agent')}
+                className="mx-2 mb-1 block rounded-md px-1 py-0.5 text-start text-2xs text-content-negative-primary hover:bg-surface-sidebar-hover"
+              >
+                {t('Triage model unavailable')}
+              </button>
+            ) : null}
+            {triageStatus?.paused && triageStatus.capReachedUntil ? (
+              <div className="mx-2 mb-1 px-1 text-2xs text-content-warning-primary">{t('Paused: daily limit reached')}</div>
+            ) : triageStatus?.paused ? (
+              <div className="mx-2 mb-1 px-1 text-2xs text-content-default-secondary">{t('Triage is paused')}</div>
+            ) : null}
+            <div role="tree" aria-label={t('Smart views')}>
+              {[...primaryViews, ...(showMoreViews ? moreViews : [])].map((view) => {
+                const meta = smartViewMeta[view];
+                const Icon = meta.icon;
+                const active = activeSmartView === view;
+                const count = smartViewCounts[view] ?? 0;
+                const showCount = view === 'needs-reply' || view === 'needs-action' || view === 'waiting-reply';
+                return (
+                  <button
+                    key={view}
+                    type="button"
+                    onClick={() => {
+                      onClose?.();
+                      navigate(`/mail/smart/${view}`);
+                    }}
+                    className={cn(
+                      'relative flex w-full items-center gap-2 rounded-md px-2 text-sm text-content-default-primary',
+                      active ? 'bg-surface-selected font-medium text-content-brand-on-secondary' : 'hover:bg-surface-sidebar-hover',
+                      'h-[var(--folder-row-h)]',
+                    )}
+                  >
+                    {active ? <span className="absolute inset-y-1 start-0 w-[3px] rounded-full bg-border-brand-primary" aria-hidden="true" /> : null}
+                    <span className="flex size-4 shrink-0 items-center justify-center rounded-full bg-surface-ai-secondary text-content-ai-primary">
+                      <Icon className="size-3" aria-hidden="true" />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">{t(meta.label)}</span>
+                    {showCount ? (
+                      <span
+                        className={cn(
+                          'text-2xs tabular',
+                          view === 'waiting-reply'
+                            ? 'text-content-default-secondary'
+                            : 'font-bold text-content-brand-primary',
+                        )}
+                      >
+                        {number(count)}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowMoreViews((value) => !value)}
+              className="mt-0.5 flex h-7 w-full items-center gap-2 rounded-md px-2 text-xs text-content-default-secondary hover:bg-surface-sidebar-hover"
+              aria-expanded={showMoreViews}
+            >
+              <ChevronDown className={cn('size-3.5 transition-transform', !showMoreViews && '-rotate-90 rtl:rotate-90')} aria-hidden="true" />
+              {showMoreViews ? t('Show fewer') : t('More')}
+            </button>
+          </>
+        )}
       </div>
 
       <SyncLine sync={sync} />

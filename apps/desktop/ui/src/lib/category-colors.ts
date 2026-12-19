@@ -40,37 +40,59 @@ export function colorForAddress(address: string): CategoryColor {
  * Exchange stores 25 presets (`preset0`–`preset24`). Their RGB values map onto
  * the 10 design colors; `None` maps to gray. Unknown values fall back to gray.
  */
-const presetMap: Record<string, CategoryColor> = {
-  preset0: 'red',
-  preset1: 'orange',
-  preset2: 'yellow',
-  preset3: 'green',
-  preset4: 'teal',
-  preset5: 'blue',
-  preset6: 'purple',
-  preset7: 'pink',
-  preset8: 'brown',
-  preset9: 'gray',
-  preset10: 'red',
-  preset11: 'orange',
-  preset12: 'yellow',
-  preset13: 'green',
-  preset14: 'teal',
-  preset15: 'blue',
-  preset16: 'purple',
-  preset17: 'pink',
-  preset18: 'brown',
-  preset19: 'gray',
-  preset20: 'red',
-  preset21: 'orange',
-  preset22: 'green',
-  preset23: 'blue',
-  preset24: 'purple',
-  none: 'gray',
+const presetList: CategoryColor[] = [
+  'red',     // 0 Red
+  'orange',  // 1 Orange
+  'brown',   // 2 Brown
+  'yellow',  // 3 Yellow
+  'green',   // 4 Green
+  'teal',    // 5 Teal
+  'green',   // 6 Olive (10-color palette has no olive)
+  'blue',    // 7 Blue
+  'purple',  // 8 Purple
+  'pink',    // 9 Cranberry
+  'gray',    // 10 Steel
+  'gray',    // 11 DarkSteel
+  'gray',    // 12 Gray
+  'gray',    // 13 DarkGray
+  'gray',    // 14 Black
+  'red',     // 15 DarkRed
+  'orange',  // 16 DarkOrange
+  'brown',   // 17 DarkBrown
+  'yellow',  // 18 DarkYellow
+  'green',   // 19 DarkGreen
+  'teal',    // 20 DarkTeal
+  'green',   // 21 DarkOlive
+  'blue',    // 22 DarkBlue
+  'purple',  // 23 DarkPurple
+  'pink',    // 24 DarkCranberry
+];
+
+/** Microsoft's Preset0..Preset24 table mapped onto the 10 design colors. */
+export function fromExchangePreset(preset: string): CategoryColor {
+  const value = preset.trim().toLowerCase().replace(/^preset/, '');
+  if (value === '' || value === 'none') return 'gray';
+  const index = Number(value);
+  if (!Number.isInteger(index) || index < 0 || index >= presetList.length) return 'gray';
+  return presetList[index] ?? 'gray';
+}
+
+const canonicalPreset: Record<CategoryColor, number> = {
+  red: 0,
+  orange: 1,
+  brown: 2,
+  yellow: 3,
+  green: 4,
+  teal: 5,
+  blue: 7,
+  purple: 8,
+  pink: 9,
+  gray: 12,
 };
 
-export function fromExchangePreset(preset: string): CategoryColor {
-  return presetMap[preset.toLowerCase()] ?? 'gray';
+/** The canonical preset written for each design color. */
+export function toExchangePreset(color: CategoryColor): number {
+  return canonicalPreset[color];
 }
 
 export function nextCategoryColor(used: CategoryColor[]): CategoryColor {

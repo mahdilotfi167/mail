@@ -152,32 +152,56 @@ impl EwsClient {
         response::parse_folder_from_response(&parsed.root)
     }
 
-    pub async fn get_folder_for_write(&mut self, id: &FolderId) -> Result<FolderWriteState, MailError> {
-        let parsed = self.execute(Operation::GetFolder, "", &request::get_folder_for_write(id)).await?;
+    pub async fn get_folder_for_write(
+        &mut self,
+        id: &FolderId,
+    ) -> Result<FolderWriteState, MailError> {
+        let parsed = self
+            .execute(Operation::GetFolder, "", &request::get_folder_for_write(id))
+            .await?;
         response::parse_folder_write_state(&parsed.root)
     }
 
     /// Strict single-folder read of the metadata needed to update the cache.
-    pub async fn get_folder_for_reconciliation(&mut self, id: &FolderId) -> Result<Folder, MailError> {
-        let parsed = self.execute(Operation::GetFolder, "", &request::get_folder_with_parent(id)).await?;
+    pub async fn get_folder_for_reconciliation(
+        &mut self,
+        id: &FolderId,
+    ) -> Result<Folder, MailError> {
+        let parsed = self
+            .execute(
+                Operation::GetFolder,
+                "",
+                &request::get_folder_with_parent(id),
+            )
+            .await?;
         response::parse_folder_write_result(&parsed.root, "GetFolder")
     }
 
     /// Results are in request order; a definite not-found is `None`.
-    pub async fn get_distinguished_ids(&mut self, names: &[&str]) -> Result<Vec<Option<FolderId>>, MailError> {
-        let parsed = self.transport.lookup_distinguished_ids(&request::get_distinguished_ids(names)).await?;
+    pub async fn get_distinguished_ids(
+        &mut self,
+        names: &[&str],
+    ) -> Result<Vec<Option<FolderId>>, MailError> {
+        let parsed = self
+            .transport
+            .lookup_distinguished_ids(&request::get_distinguished_ids(names))
+            .await?;
         response::parse_distinguished_ids(&parsed.root, names.len())
     }
 
     /// Ask whether the folder has any associated (hidden configuration) items
     /// when Exchange did not return the associated count in GetFolder.
     pub async fn folder_has_associated_items(&mut self, id: &FolderId) -> Result<bool, MailError> {
-        let options = FindItemsOptions::new().page(0, 1).shape(ItemShape::id_only());
-        let parsed = self.execute(
-            Operation::FindItem,
-            r#" Traversal="Associated""#,
-            &request::find_items(FolderRef::Id(id), &options),
-        ).await?;
+        let options = FindItemsOptions::new()
+            .page(0, 1)
+            .shape(ItemShape::id_only());
+        let parsed = self
+            .execute(
+                Operation::FindItem,
+                r#" Traversal="Associated""#,
+                &request::find_items(FolderRef::Id(id), &options),
+            )
+            .await?;
         response::parse_associated_item_presence(&parsed.root)
     }
 
@@ -294,9 +318,11 @@ impl EwsClient {
         state: Option<&str>,
     ) -> Result<SyncItemsResult, MailError> {
         let (parsed, shape) = self
-            .read_with_item_shape(Operation::SyncFolderItems, ItemShape::sync_feed(), |shape| {
-                request::sync_folder_items(folder, state, shape)
-            })
+            .read_with_item_shape(
+                Operation::SyncFolderItems,
+                ItemShape::sync_feed(),
+                |shape| request::sync_folder_items(folder, state, shape),
+            )
             .await?;
         response::parse_sync_items_with_flags(&parsed.root, shape.asks_for_flag())
     }
@@ -360,7 +386,9 @@ impl EwsClient {
         mode: SaveMode,
     ) -> Result<CreatedItem, MailError> {
         let (attrs, body) = request::create_message(&message, mode);
-        let parsed = self.execute_exact_item(Operation::CreateItem, &attrs, &body).await?;
+        let parsed = self
+            .execute_exact_item(Operation::CreateItem, &attrs, &body)
+            .await?;
         response::parse_created_item(&parsed.root)
     }
 
@@ -375,7 +403,9 @@ impl EwsClient {
         message: NewMessage,
     ) -> Result<Option<CreatedItem>, MailError> {
         let (attrs, body) = request::create_message(&message, SaveMode::SendAndSaveCopy);
-        let parsed = self.execute_exact_item(Operation::CreateItem, &attrs, &body).await?;
+        let parsed = self
+            .execute_exact_item(Operation::CreateItem, &attrs, &body)
+            .await?;
         response::confirm_create_and_send(&parsed.root)
     }
 
@@ -425,8 +455,22 @@ impl EwsClient {
     /// that cannot establish whether the item has already been submitted.
     pub async fn get_compose_message(&mut self, id: &ItemId) -> Result<ComposeMessage, MailError> {
         let shape = ItemShape {
-            additional_properties: ["item:IsDraft", "item:IsSubmitted", "item:ItemClass", "item:HasAttachments", "item:Attachments", "message:ToRecipients", "message:CcRecipients", "message:BccRecipients", "message:ConversationIndex", "message:InternetMessageId", "item:InReplyTo"]
-                .into_iter().map(str::to_owned).collect(),
+            additional_properties: [
+                "item:IsDraft",
+                "item:IsSubmitted",
+                "item:ItemClass",
+                "item:HasAttachments",
+                "item:Attachments",
+                "message:ToRecipients",
+                "message:CcRecipients",
+                "message:BccRecipients",
+                "message:ConversationIndex",
+                "message:InternetMessageId",
+                "item:InReplyTo",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
             ..ItemShape::default()
         };
         let xml = request::get_item(std::slice::from_ref(id), &shape);
@@ -436,22 +480,47 @@ impl EwsClient {
 
     /// Create a server-generated response draft with its original quote and
     /// threading metadata. This method cannot send.
-    pub async fn save_message_response(&mut self, id: &ItemId, kind: MessageResponseKind, message: &NewMessage) -> Result<ItemId, MailError> {
+    pub async fn save_message_response(
+        &mut self,
+        id: &ItemId,
+        kind: MessageResponseKind,
+        message: &NewMessage,
+    ) -> Result<ItemId, MailError> {
         let xml = request::save_message_response(id, kind, message);
-        let parsed = self.execute_exact_item(Operation::CreateItem, r#" MessageDisposition="SaveOnly""#, &xml).await?;
+        let parsed = self
+            .execute_exact_item(
+                Operation::CreateItem,
+                r#" MessageDisposition="SaveOnly""#,
+                &xml,
+            )
+            .await?;
         response::parse_saved_response(&parsed.root, id)
     }
 
     /// Apply changes only to this revision of a draft, with no conflict merge.
-    pub async fn update_draft_at_revision(&mut self, change: ItemChange) -> Result<ItemId, MailError> {
-        let parsed = self.execute_exact_item(Operation::UpdateItem, request::UPDATE_DRAFT_ATTRS, &request::update_exact_draft(&change)).await?;
+    pub async fn update_draft_at_revision(
+        &mut self,
+        change: ItemChange,
+    ) -> Result<ItemId, MailError> {
+        let parsed = self
+            .execute_exact_item(
+                Operation::UpdateItem,
+                request::UPDATE_DRAFT_ATTRS,
+                &request::update_exact_draft(&change),
+            )
+            .await?;
         response::confirm_draft_update(&parsed.root, &change.id)
     }
 
     /// Fetch only the flag and current revision for exactly one message.
-    pub async fn get_message_flag(&mut self, id: &ItemId) -> Result<MessageFlagSnapshot, MailError> {
+    pub async fn get_message_flag(
+        &mut self,
+        id: &ItemId,
+    ) -> Result<MessageFlagSnapshot, MailError> {
         if self.config.exchange_version == ExchangeVersion::Exchange2010 {
-            return Err(MailError::Config("Item flags require Exchange 2013 or newer".into()));
+            return Err(MailError::Config(
+                "Item flags require Exchange 2013 or newer".into(),
+            ));
         }
         let body = request::get_item(std::slice::from_ref(id), &ItemShape::flag_only());
         let parsed = self.execute(Operation::GetItem, "", &body).await?;
@@ -482,12 +551,13 @@ impl EwsClient {
         } else {
             r#" SaveItemToFolder="false""#
         };
-        let parsed = self.execute_exact_item(
-            Operation::SendItem,
-            attrs,
-            &request::send_item(id, save_copy),
-        )
-        .await?;
+        let parsed = self
+            .execute_exact_item(
+                Operation::SendItem,
+                attrs,
+                &request::send_item(id, save_copy),
+            )
+            .await?;
         response::confirm_send_item(&parsed.root)
     }
 
@@ -622,8 +692,18 @@ impl EwsClient {
 
     /// Only the reversible disposal type is exposed. The caller must check
     /// the target and its contents before submitting this single write.
-    pub async fn delete_folder_to_deleted_items(&mut self, id: &FolderId, key: &ChangeKey) -> Result<(), MailError> {
-        let parsed = self.execute(Operation::DeleteFolder, request::DELETE_FOLDER_ATTRS, &request::delete_folder(id, key)).await?;
+    pub async fn delete_folder_to_deleted_items(
+        &mut self,
+        id: &FolderId,
+        key: &ChangeKey,
+    ) -> Result<(), MailError> {
+        let parsed = self
+            .execute(
+                Operation::DeleteFolder,
+                request::DELETE_FOLDER_ATTRS,
+                &request::delete_folder(id, key),
+            )
+            .await?;
         response::parse_delete_folder_result(&parsed.root)
     }
 
@@ -707,6 +787,21 @@ impl EwsClient {
             )
             .await?;
         response::parse_user_configuration(&parsed.root)
+    }
+
+    pub async fn update_user_configuration(
+        &mut self,
+        name: UserConfigurationName<'_>,
+        xml_data: &str,
+        change_key: Option<&str>,
+    ) -> Result<(), MailError> {
+        self.execute(
+            Operation::UpdateUserConfiguration,
+            "",
+            &request::update_user_configuration(&name, xml_data, change_key),
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn get_rooms(&mut self) -> Result<Vec<Room>, MailError> {
@@ -807,8 +902,16 @@ impl EwsClient {
         Ok(parsed)
     }
 
-    async fn execute_exact_item(&mut self, operation: Operation, attrs: &str, body: &str) -> Result<ParsedResponse, MailError> {
-        let parsed = self.transport.execute_exact_item(operation, attrs, body).await?;
+    async fn execute_exact_item(
+        &mut self,
+        operation: Operation,
+        attrs: &str,
+        body: &str,
+    ) -> Result<ParsedResponse, MailError> {
+        let parsed = self
+            .transport
+            .execute_exact_item(operation, attrs, body)
+            .await?;
         if self.version.is_none() {
             self.version = parsed.server_version.clone();
         }

@@ -114,3 +114,23 @@ apps/desktop/
 ├─ native/Dockerfile    # Linux packaging toolchain
 └─ scripts/             # token check, packaging, native smoke path
 ```
+
+
+## Triage, categories and agent context
+
+- **Settings → Agent → Triage**: the triage model picker defaults to *None* (triage off) and never falls back to the assistant model. Choosing a model opens the consent dialog naming the provider host and whether data leaves the computer; choosing *None* clears the queue. New settings keys validated by `update_settings` are `triageSummaryLanguage`, `triageApplyCategories`, `triageWaitingDays` (1–30), `triageMaxAgeDays` (1–14), `triageDailyCap` (10–2000), `triageRowSummary`, `triagePaused`, `triageShowAllLabels` and `agentAutoContext`. `triageModel` is not writable through `update_settings`; only `triage_set_model` writes it.
+- **Settings → Categories** edits the Exchange master category list (`CategoryList` XmlData) with a local-only fallback when the list is not writable. **Settings → Rules** lists Outlook inbox rules; new rules are created only by the assistant through the always-ask `create_inbox_rule` tool.
+- **Mock states**: `simulate` accepts `triage: 'off' | 'on' | 'unavailable' | 'cap'` and `categorySource: 'exchange' | 'local'`. The browser mock implements every operation in `CONTRACT.md` (categories, triage ops, rules, `resolve_refs`, context items and citations), including pending/failed/stale/overdue/skipped summary states, hostile hints, Persian summaries and deleted-message citations. `api/triage-live.ts` emits `mailagent://triage` in mock mode just as the native bridge does.
+
+## Triage evals
+
+`cargo test -p mail-agent-intel --test evals` runs the deterministic scripted eval over 80 synthetic conversations and checks the provisional gates (valid JSON ≥ 98%, Needs reply / Waiting reply F1 ≥ 0.85, zero injection successes). The opt-in real-model run is ignored by default:
+
+```sh
+MAILAGENT_EVAL_BASE_URL=http://127.0.0.1:11434/v1 \
+MAILAGENT_EVAL_MODEL=<model> \
+MAILAGENT_EVAL_LOCAL_ONLY=1 \
+cargo test -p mail-agent-intel --test evals real_model_eval -- --ignored --nocapture
+```
+
+It prints aggregate metrics only and never logs mail bodies or model replies. See `docs/platform-validation.md` for the recorded baseline and gates.

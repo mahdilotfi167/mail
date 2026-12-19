@@ -342,6 +342,74 @@ impl ModelRegistry {
         Ok((self.list(), model))
     }
 
+    /// Build a model for `kind` using a specific model id (and optional context
+    /// window), reusing the provider's saved key or sign-in. Used by triage, so
+    /// its model is separate from the assistant's selection.
+    pub fn build_model_with(
+        &self,
+        kind: ProviderKind,
+        model_id: &str,
+        context_window: Option<u32>,
+    ) -> Result<Arc<dyn ChatModel>, String> {
+        let model_id = clean_model(model_id)?;
+        let profile = self
+            .read()
+            .file
+            .profiles
+            .get(&kind)
+            .cloned()
+            .ok_or_else(|| "Save the provider before selecting it.".to_owned())?;
+        let mut profile = profile;
+        profile.model = model_id;
+        if context_window.is_some() {
+            profile.context_window = context_window;
+        }
+        validate_profile(&profile)?;
+        let model: Arc<dyn ChatModel> = match kind {
+            ProviderKind::Codex => Arc::new(
+                CodexModel::new(profile.model.clone(), self.codex.clone())
+                    .map(|model| model.with_context_window(profile.context_window))
+                    .map_err(|error| error.message)?,
+            ),
+            ProviderKind::OpenRouter => {
+                let key = self
+                    .read_key(kind)?
+                    .filter(|key| !key.trim().is_empty())
+                    .ok_or_else(|| "Add an OpenRouter API key first.".to_owned())?;
+                let config = build_config(&profile, Some(&key))?;
+                Arc::new(
+                    OpenAiCompatModel::new(config)
+                        .map_err(|error| provider_error(error.kind, &error.message))?,
+                )
+            }
+            ProviderKind::Custom => {
+                let key = self.read_key(kind)?.filter(|key| !key.trim().is_empty());
+                let config = build_config(&profile, key.as_deref())?;
+                Arc::new(
+                    OpenAiCompatModel::new(config)
+                        .map_err(|error| provider_error(error.kind, &error.message))?,
+                )
+            }
+        };
+        Ok(Arc::new(
+            RedactingModel::new(model)
+                .with_enabled_flag(self.hide_secrets.clone())
+                .with_stats(self.redaction_stats.clone()),
+        ))
+    }
+
+    /// Display-safe view of one provider, configured or not.
+    pub fn provider_view(&self, kind: ProviderKind) -> ProviderView {
+        let state = self.read();
+        let selected = state.file.selected;
+        let profile = state.file.profiles.get(&kind);
+        self.view(kind, profile, selected)
+    }
+
+    pub fn has_profile(&self, kind: ProviderKind) -> bool {
+        self.read().file.profiles.contains_key(&kind)
+    }
+
     /// Build a model for `kind`, enforcing a key for hosted providers.
     pub fn build_model(&self, kind: ProviderKind) -> Result<Arc<dyn ChatModel>, String> {
         let model: Arc<dyn ChatModel> = match kind {

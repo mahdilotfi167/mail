@@ -1,10 +1,11 @@
 import { useMemo, useSyncExternalStore } from 'react';
+import type { TriageLabel } from '@/api/types';
 
 export type View = 'mail' | 'calendar' | 'people' | 'tasks' | 'agent' | 'automations' | 'settings' | 'onboarding' | 'gallery' | 'composer';
 
 export type Route =
-  | { name: 'mail'; folderId: string; conversationId?: string; messageId?: string }
-  | { name: 'calendar'; view: 'day' | 'work-week' | 'week' | 'month' | 'agenda'; date?: string }
+  | { name: 'mail'; folderId: string; conversationId?: string; messageId?: string; smartView?: TriageLabel; category?: string }
+  | { name: 'calendar'; view: 'day' | 'work-week' | 'week' | 'month' | 'agenda'; date?: string; eventId?: string }
   | { name: 'people'; id?: string }
   | { name: 'tasks' }
   | { name: 'agent'; threadId?: string }
@@ -30,7 +31,7 @@ export function parseHash(hash: string): Route {
   switch (head) {
     case 'calendar': {
       const view = (rest[0] as Extract<Route, { name: 'calendar' }>['view']) ?? 'week';
-      return { name: 'calendar', view: ['day', 'work-week', 'week', 'month', 'agenda'].includes(view) ? view : 'week', date: rest[1] };
+      return { name: 'calendar', view: ['day', 'work-week', 'week', 'month', 'agenda'].includes(view) ? view : 'week', date: rest[1], eventId: rest[2] };
     }
     case 'people':
       return { name: 'people', id: rest[0] };
@@ -50,6 +51,12 @@ export function parseHash(hash: string): Route {
       return { name: 'composer', draftId: rest[0] };
     case 'mail':
     default:
+      if (rest[0] === 'smart' && rest[1]) {
+        return { name: 'mail', folderId: 'f-inbox', smartView: rest[1] as TriageLabel };
+      }
+      if (rest[0] === 'category' && rest[1]) {
+        return { name: 'mail', folderId: 'f-inbox', category: rest[1] };
+      }
       return { name: 'mail', folderId: rest[0] || 'f-inbox', conversationId: rest[1], messageId: rest[1] };
   }
 }
@@ -68,9 +75,11 @@ export function navigate(to: string): void {
 export function pathFor(route: Route): string {
   switch (route.name) {
     case 'mail':
+      if (route.smartView) return `/mail/smart/${encodeURIComponent(route.smartView)}`;
+      if (route.category) return `/mail/category/${encodeURIComponent(route.category)}`;
       return `/mail/${encodeURIComponent(route.folderId)}${route.conversationId ? `/${encodeURIComponent(route.conversationId)}` : ''}`;
     case 'calendar':
-      return `/calendar/${route.view}${route.date ? `/${encodeURIComponent(route.date)}` : ''}`;
+      return `/calendar/${route.view}${route.date ? `/${encodeURIComponent(route.date)}` : ''}${route.eventId ? `/${encodeURIComponent(route.eventId)}` : ''}`;
     case 'people':
       return `/people${route.id ? `/${encodeURIComponent(route.id)}` : ''}`;
     case 'agent':

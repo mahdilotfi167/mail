@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/app-runtime", "crates/ews", "crates/store", "crates/sanitize", "crates/secrets", "crates/agent-api", "crates/agent", "crates/agent-engine-native", "crates/agent-conformance", "crates/llm", "tools/mock-exchange"]
+members = ["crates/core", "crates/app-runtime", "crates/ews", "crates/store", "crates/sanitize", "crates/secrets", "crates/agent-api", "crates/agent", "crates/agent-engine-native", "crates/agent-conformance", "crates/llm", "crates/mail-intel", "tools/mock-exchange"]
 exclude = ["tools/spike-ntlm", "tools/spike-render", "tools/spike-storage", "apps/desktop/src-tauri"]
 
 [workspace.package]

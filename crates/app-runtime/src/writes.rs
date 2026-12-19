@@ -235,13 +235,15 @@ impl<'a> UserMailbox<'a> {
         id: &ItemId,
         flagged: bool,
     ) -> Result<Option<ItemId>, WriteFailure> {
-        let fresh = self.client.get_message_flag(id).await.map_err(|error| {
-            WriteFailure {
+        let fresh = self
+            .client
+            .get_message_flag(id)
+            .await
+            .map_err(|error| WriteFailure {
                 message: "Could not read the message flag; nothing was changed".into(),
                 ews_code: error.ews_code().map(str::to_owned),
                 may_have_succeeded: false,
-            }
-        })?;
+            })?;
         self.client
             .set_message_flag(fresh, flagged)
             .await
@@ -552,7 +554,10 @@ fn flag_write_failure(error: MailError) -> WriteFailure {
             | MailError::Missing(_)
             | MailError::InvalidResponse(_)
             | MailError::SoapFault { .. }
-            | MailError::HttpStatus { status: 408 | 429, .. }
+            | MailError::HttpStatus {
+                status: 408 | 429,
+                ..
+            }
     ) || matches!(&error, MailError::Ews { response_class, .. } if response_class != "Error");
     if failure.may_have_succeeded {
         failure.message = "Exchange did not confirm the flag change. Check the message in Outlook before trying again.".into();
@@ -657,14 +662,22 @@ mod tests {
             MailError::Transport("reset".into()),
             MailError::Missing("one item result"),
             MailError::Xml("truncated".into()),
-            MailError::HttpStatus { status: 408, message: "timeout".into() },
+            MailError::HttpStatus {
+                status: 408,
+                message: "timeout".into(),
+            },
             MailError::InvalidResponse("wrong item returned".into()),
         ] {
             let failure = flag_write_failure(error);
             assert!(failure.may_have_succeeded);
             assert!(failure.message.contains("before trying again"));
         }
-        let conflict = flag_write_failure(MailError::Ews { response_class: "Error".into(), code: "ErrorIrresolvableConflict".into(), message: "changed".into(), backoff_ms: None });
+        let conflict = flag_write_failure(MailError::Ews {
+            response_class: "Error".into(),
+            code: "ErrorIrresolvableConflict".into(),
+            message: "changed".into(),
+            backoff_ms: None,
+        });
         assert!(!conflict.may_have_succeeded);
         assert!(conflict.message.contains("changed on the server"));
     }

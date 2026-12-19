@@ -112,6 +112,14 @@ impl RuntimeState {
     }
 
     #[cfg(feature = "app-runtime")]
+    pub fn subscribe_triage(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<mail_agent_app_runtime::triage_service::TriageEventPayload>>
+    {
+        self.runtime.as_ref().map(|runtime| runtime.subscribe_triage())
+    }
+
+    #[cfg(feature = "app-runtime")]
     pub async fn sync_state(&self) -> Option<serde_json::Value> {
         match self.runtime.as_ref() {
             Some(runtime) => runtime

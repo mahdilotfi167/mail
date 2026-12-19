@@ -16,6 +16,8 @@ evidence for the architecture gates (R1–R7) is tracked in
 | [0006](0006-agent-build-vs-buy.md) | Buy the provider layer, build the agent loop and persistence | Accepted |
 | [0007](0007-swappable-agent-engine.md) | Engine-neutral `agent-api` and a conformance adoption gate | Accepted |
 | [0008](0008-in-app-mail-rendering.md) | In-app mail rendering in a Shadow DOM | Accepted |
+| [0009](0009-background-triage.md) | Background AI triage, categories and rules | Accepted |
+| [0010](0010-agent-context-and-refs.md) | Agent context snapshots and host-assigned citation refs | Accepted |
 
 ## Rules
 

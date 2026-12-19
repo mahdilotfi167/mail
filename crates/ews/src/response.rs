@@ -18,7 +18,10 @@ pub fn parse_folder(node: &XmlNode) -> Result<Folder, MailError> {
     );
     Ok(Folder {
         id,
-        change_key: id_node.attr("ChangeKey").filter(|key| !key.is_empty()).map(ChangeKey::new),
+        change_key: id_node
+            .attr("ChangeKey")
+            .filter(|key| !key.is_empty())
+            .map(ChangeKey::new),
         parent_id: node
             .child("ParentFolderId")
             .and_then(|n| n.attr("Id"))
@@ -210,7 +213,10 @@ fn attendee_mailboxes(node: &XmlNode, container: &str) -> Vec<Mailbox> {
     if wrapped.is_empty() {
         parse_mailboxes(node, container)
     } else {
-        wrapped.into_iter().map(|attendee| attendee.mailbox).collect()
+        wrapped
+            .into_iter()
+            .map(|attendee| attendee.mailbox)
+            .collect()
     }
 }
 
@@ -433,9 +439,15 @@ pub(crate) fn parse_sync_items_with_flags(
                     {
                         items.push(parse_item_with_flags(item, requested_flags)?);
                     } else if std::env::var("MAIL_AGENT_SYNC_LOG").is_ok_and(|value| value == "1") {
-                        let kinds: Vec<&str> =
-                            change.children.iter().map(|child| child.name.as_str()).collect();
-                        eprintln!("[sync] skipped {} change without an item id {kinds:?}", change.name);
+                        let kinds: Vec<&str> = change
+                            .children
+                            .iter()
+                            .map(|child| child.name.as_str())
+                            .collect();
+                        eprintln!(
+                            "[sync] skipped {} change without an item id {kinds:?}",
+                            change.name
+                        );
                     }
                 }
                 "Delete" => {
@@ -545,7 +557,11 @@ pub(crate) fn parse_message_flag_snapshot(
         "MeetingRequest" => "MeetingRequest",
         "MeetingResponse" => "MeetingResponse",
         "MeetingCancellation" => "MeetingCancellation",
-        _ => return Err(MailError::Config("Only mail messages can be flagged".into())),
+        _ => {
+            return Err(MailError::Config(
+                "Only mail messages can be flagged".into(),
+            ));
+        }
     };
     let id = matching_revision(node, expected)?;
     let status = match node.child("Flag") {
@@ -574,18 +590,26 @@ pub(crate) fn confirm_message_flag_update(
 
 fn single_response_item<'a>(root: &'a XmlNode, operation: &str) -> Result<&'a XmlNode, MailError> {
     let message = single_success_message(root, operation)?;
-    match message.child("Items").map(|items| items.children.as_slice()) {
+    match message
+        .child("Items")
+        .map(|items| items.children.as_slice())
+    {
         Some([item]) => Ok(item),
         _ => Err(MailError::Missing("one item result")),
     }
 }
 
-fn single_success_message<'a>(root: &'a XmlNode, operation: &str) -> Result<&'a XmlNode, MailError> {
+fn single_success_message<'a>(
+    root: &'a XmlNode,
+    operation: &str,
+) -> Result<&'a XmlNode, MailError> {
     let message = crate::xml::exact_item_response(root, operation)?;
     if message.attr("ResponseClass") != Some("Success")
         || message.child_text("ResponseCode").as_deref() != Some("NoError")
     {
-        return Err(MailError::InvalidResponse("item operation not confirmed".into()));
+        return Err(MailError::InvalidResponse(
+            "item operation not confirmed".into(),
+        ));
     }
     Ok(message)
 }
@@ -606,26 +630,43 @@ fn matching_revision(item: &XmlNode, expected: &ItemId) -> Result<ItemId, MailEr
     Ok(ItemId::with_change_key(expected.as_str(), key))
 }
 
-pub(crate) fn parse_compose_message(root: &XmlNode, expected: &ItemId) -> Result<ComposeMessage, MailError> {
+pub(crate) fn parse_compose_message(
+    root: &XmlNode,
+    expected: &ItemId,
+) -> Result<ComposeMessage, MailError> {
     let node = single_response_item(root, "GetItem")?;
     if node.name != "Message" {
-        return Err(MailError::Config("Only ordinary messages are supported".into()));
+        return Err(MailError::Config(
+            "Only ordinary messages are supported".into(),
+        ));
     }
     matching_revision(node, expected)?;
     for role in ["ToRecipients", "CcRecipients", "BccRecipients"] {
         let mut containers = node.children_named(role);
-        if let Some(container) = containers.next() {
-            if containers.next().is_some() || !container.text.trim().is_empty()
-                || container.children.iter().any(|entry| entry.name != "Mailbox") {
-                return Err(MailError::InvalidResponse("unexpected recipient list".into()));
-            }
+        if let Some(container) = containers.next()
+            && (containers.next().is_some()
+                || !container.text.trim().is_empty()
+                || container
+                    .children
+                    .iter()
+                    .any(|entry| entry.name != "Mailbox"))
+        {
+            return Err(MailError::InvalidResponse(
+                "unexpected recipient list".into(),
+            ));
         }
     }
     Ok(ComposeMessage {
         item: parse_item(node)?,
-        is_draft: node.child_text("IsDraft").and_then(|value| parse_bool(&value)),
-        is_submitted: node.child_text("IsSubmitted").and_then(|value| parse_bool(&value)),
-        conversation_index: node.child_text("ConversationIndex").and_then(|value| BASE64.decode(value).ok()),
+        is_draft: node
+            .child_text("IsDraft")
+            .and_then(|value| parse_bool(&value)),
+        is_submitted: node
+            .child_text("IsSubmitted")
+            .and_then(|value| parse_bool(&value)),
+        conversation_index: node
+            .child_text("ConversationIndex")
+            .and_then(|value| BASE64.decode(value).ok()),
         internet_message_id: node.child_text("InternetMessageId"),
         in_reply_to: node.child_text("InReplyTo"),
     })
@@ -634,9 +675,13 @@ pub(crate) fn parse_compose_message(root: &XmlNode, expected: &ItemId) -> Result
 pub(crate) fn parse_saved_response(root: &XmlNode, original: &ItemId) -> Result<ItemId, MailError> {
     let item = single_response_item(root, "CreateItem")?;
     if item.name != "Message" {
-        return Err(MailError::InvalidResponse("expected a saved response message".into()));
+        return Err(MailError::InvalidResponse(
+            "expected a saved response message".into(),
+        ));
     }
-    let id = item.child("ItemId").and_then(|id| id.attr("Id"))
+    let id = item
+        .child("ItemId")
+        .and_then(|id| id.attr("Id"))
         .filter(|id| !id.trim().is_empty() && *id != original.as_str())
         .ok_or(MailError::Missing("new response draft id"))?;
     matching_revision(item, &ItemId::new(id))
@@ -653,15 +698,21 @@ pub(crate) fn confirm_send_item(root: &XmlNode) -> Result<(), MailError> {
 
 pub(crate) fn confirm_create_and_send(root: &XmlNode) -> Result<Option<CreatedItem>, MailError> {
     let acknowledgement = single_success_message(root, "CreateItem")?;
-    Ok(acknowledgement.child("Items").and_then(|items| items.children.first()).and_then(|item| {
-        let id = item.child("ItemId")?;
-        let value = id.attr("Id").filter(|value| !value.trim().is_empty())?;
-        let change_key = id.attr("ChangeKey").map(ChangeKey::new);
-        Some(CreatedItem {
-            id: ItemId { id: value.to_owned(), change_key: change_key.clone() },
-            change_key,
-        })
-    }))
+    Ok(acknowledgement
+        .child("Items")
+        .and_then(|items| items.children.first())
+        .and_then(|item| {
+            let id = item.child("ItemId")?;
+            let value = id.attr("Id").filter(|value| !value.trim().is_empty())?;
+            let change_key = id.attr("ChangeKey").map(ChangeKey::new);
+            Some(CreatedItem {
+                id: ItemId {
+                    id: value.to_owned(),
+                    change_key: change_key.clone(),
+                },
+                change_key,
+            })
+        }))
 }
 
 pub fn parse_moved_item(root: &XmlNode) -> Result<CreatedItem, MailError> {
@@ -691,10 +742,14 @@ pub fn parse_folder_from_response(root: &XmlNode) -> Result<Folder, MailError> {
 fn folder_message<'a>(root: &'a XmlNode, operation: &str) -> Result<&'a XmlNode, MailError> {
     let messages = folder_messages(root, operation)?;
     let [message] = messages.children.as_slice() else {
-        return Err(MailError::InvalidResponse(format!("expected one {operation} result")));
+        return Err(MailError::InvalidResponse(format!(
+            "expected one {operation} result"
+        )));
     };
     if !folder_message_success(message, operation) {
-        return Err(MailError::InvalidResponse(format!("unconfirmed {operation} result")));
+        return Err(MailError::InvalidResponse(format!(
+            "unconfirmed {operation} result"
+        )));
     }
     Ok(message)
 }
@@ -713,13 +768,19 @@ fn folder_message_success(message: &XmlNode, operation: &str) -> bool {
 }
 
 fn single_folder(message: &XmlNode) -> Result<&XmlNode, MailError> {
-    let Some([folder]) = message.child("Folders").map(|folders| folders.children.as_slice()) else {
+    let Some([folder]) = message
+        .child("Folders")
+        .map(|folders| folders.children.as_slice())
+    else {
         return Err(MailError::Missing("one folder result"));
     };
     Ok(folder)
 }
 
-pub(crate) fn parse_folder_write_result(root: &XmlNode, operation: &str) -> Result<Folder, MailError> {
+pub(crate) fn parse_folder_write_result(
+    root: &XmlNode,
+    operation: &str,
+) -> Result<Folder, MailError> {
     let folder = parse_folder(single_folder(folder_message(root, operation)?)?)?;
     if folder.id.as_str().trim().is_empty() {
         return Err(MailError::Missing("folder result ID"));
@@ -731,56 +792,93 @@ pub(crate) fn parse_delete_folder_result(root: &XmlNode) -> Result<(), MailError
     folder_message(root, "DeleteFolder").map(|_| ())
 }
 
-pub(crate) fn parse_distinguished_ids(root: &XmlNode, count: usize) -> Result<Vec<Option<FolderId>>, MailError> {
+pub(crate) fn parse_distinguished_ids(
+    root: &XmlNode,
+    count: usize,
+) -> Result<Vec<Option<FolderId>>, MailError> {
     let messages = folder_messages(root, "GetFolder")?;
     if messages.children.len() != count {
-        return Err(MailError::InvalidResponse("incomplete distinguished folder lookup".into()));
+        return Err(MailError::InvalidResponse(
+            "incomplete distinguished folder lookup".into(),
+        ));
     }
-    messages.children.iter().map(|message| {
-        if folder_message_success(message, "GetFolder") {
-            let folder = parse_folder(single_folder(message)?)?;
-            if !folder.id.as_str().trim().is_empty() {
-                return Ok(Some(folder.id));
+    messages
+        .children
+        .iter()
+        .map(|message| {
+            if folder_message_success(message, "GetFolder") {
+                let folder = parse_folder(single_folder(message)?)?;
+                if !folder.id.as_str().trim().is_empty() {
+                    return Ok(Some(folder.id));
+                }
+            } else if message.name == "GetFolderResponseMessage"
+                && message.attr("ResponseClass") == Some("Error")
+                && matches!(
+                    message.child_text("ResponseCode").as_deref(),
+                    Some("ErrorFolderNotFound" | "ErrorItemNotFound")
+                )
+            {
+                return Ok(None);
             }
-        } else if message.name == "GetFolderResponseMessage"
-            && message.attr("ResponseClass") == Some("Error")
-            && matches!(message.child_text("ResponseCode").as_deref(), Some("ErrorFolderNotFound" | "ErrorItemNotFound"))
-        {
-            return Ok(None);
-        }
-        Err(MailError::InvalidResponse("unconfirmed distinguished folder lookup".into()))
-    }).collect()
+            Err(MailError::InvalidResponse(
+                "unconfirmed distinguished folder lookup".into(),
+            ))
+        })
+        .collect()
 }
 
 pub(crate) fn parse_folder_write_state(root: &XmlNode) -> Result<FolderWriteState, MailError> {
     let node = single_folder(folder_message(root, "GetFolder")?)?;
     let property = |tag: u16| -> Result<Option<String>, MailError> {
         let mut matches = node.children_named("ExtendedProperty").filter(|entry| {
-            let Some(tag_text) = entry.child("ExtendedFieldURI").and_then(|uri| uri.attr("PropertyTag")) else { return false; };
-            tag_text.strip_prefix("0x").or_else(|| tag_text.strip_prefix("0X"))
-                .map_or_else(|| tag_text.parse(), |hex| u16::from_str_radix(hex, 16)) == Ok(tag)
+            let Some(tag_text) = entry
+                .child("ExtendedFieldURI")
+                .and_then(|uri| uri.attr("PropertyTag"))
+            else {
+                return false;
+            };
+            tag_text
+                .strip_prefix("0x")
+                .or_else(|| tag_text.strip_prefix("0X"))
+                .map_or_else(|| tag_text.parse(), |hex| u16::from_str_radix(hex, 16))
+                == Ok(tag)
         });
-        let Some(entry) = matches.next() else { return Ok(None); };
+        let Some(entry) = matches.next() else {
+            return Ok(None);
+        };
         let value = entry.child_text("Value");
         if value.is_none() || matches.next().is_some() {
-            return Err(MailError::InvalidResponse("ambiguous folder property".into()));
+            return Err(MailError::InvalidResponse(
+                "ambiguous folder property".into(),
+            ));
         }
         Ok(value)
     };
     let flag = |tag| -> Result<bool, MailError> {
         match property(tag)?.as_deref() {
             None => Ok(false), // Exchange omits unset optional extended flags.
-            Some(value) => parse_bool(value).ok_or_else(|| MailError::InvalidResponse("invalid folder flag".into())),
+            Some(value) => parse_bool(value)
+                .ok_or_else(|| MailError::InvalidResponse("invalid folder flag".into())),
         }
     };
     let binary = |tag| -> Result<Option<Vec<u8>>, MailError> {
-        property(tag)?.map(|value| BASE64.decode(value).ok().filter(|bytes| !bytes.is_empty())
-            .ok_or_else(|| MailError::InvalidResponse("invalid folder entry ID".into()))).transpose()
+        property(tag)?
+            .map(|value| {
+                BASE64
+                    .decode(value)
+                    .ok()
+                    .filter(|bytes| !bytes.is_empty())
+                    .ok_or_else(|| MailError::InvalidResponse("invalid folder entry ID".into()))
+            })
+            .transpose()
     };
     Ok(FolderWriteState {
         folder: parse_folder(node)?,
-        is_special: node.name != "Folder" || node.child("DistinguishedFolderId").is_some()
-            || node.child("ManagedFolderInformation").is_some() || flag(0x10F4)? || flag(0x10F5)?,
+        is_special: node.name != "Folder"
+            || node.child("DistinguishedFolderId").is_some()
+            || node.child("ManagedFolderInformation").is_some()
+            || flag(0x10F4)?
+            || flag(0x10F5)?,
         associated_count: property(0x3617)?.and_then(|value| value.parse().ok()),
         folder_flags: property(0x66A8)?.and_then(|value| value.parse().ok()),
         entry_id: binary(0x0FFF)?,
@@ -789,15 +887,24 @@ pub(crate) fn parse_folder_write_state(root: &XmlNode) -> Result<FolderWriteStat
 }
 
 pub(crate) fn parse_associated_item_presence(root: &XmlNode) -> Result<bool, MailError> {
-    let folder = folder_message(root, "FindItem")?.child("RootFolder")
+    let folder = folder_message(root, "FindItem")?
+        .child("RootFolder")
         .ok_or(MailError::Missing("associated RootFolder"))?;
-    let count = folder.attr("TotalItemsInView").and_then(|value| value.parse::<u32>().ok())
+    let count = folder
+        .attr("TotalItemsInView")
+        .and_then(|value| value.parse::<u32>().ok())
         .ok_or(MailError::Missing("associated TotalItemsInView"))?;
-    if count > 0 || folder.children_named("Items").any(|items| !items.children.is_empty()) {
+    if count > 0
+        || folder
+            .children_named("Items")
+            .any(|items| !items.children.is_empty())
+    {
         return Ok(true);
     }
     if folder.attr("IncludesLastItemInRange").and_then(parse_bool) != Some(true) {
-        return Err(MailError::InvalidResponse("incomplete associated item lookup".into()));
+        return Err(MailError::InvalidResponse(
+            "incomplete associated item lookup".into(),
+        ));
     }
     Ok(false)
 }
@@ -811,28 +918,43 @@ mod folder_write_tests {
     }
 
     fn get_folder(contents: &str) -> String {
-        format!(r#"<GetFolderResponseMessage ResponseClass="Success"><ResponseCode>NoError</ResponseCode><Folders><Folder>{contents}</Folder></Folders></GetFolderResponseMessage>"#)
+        format!(
+            r#"<GetFolderResponseMessage ResponseClass="Success"><ResponseCode>NoError</ResponseCode><Folders><Folder>{contents}</Folder></Folders></GetFolderResponseMessage>"#
+        )
     }
 
     #[test]
     fn folder_write_ack_is_operation_specific_and_requires_explicit_success() {
         let ack = r#"<DeleteFolderResponseMessage ResponseClass="Success"><ResponseCode>NoError</ResponseCode></DeleteFolderResponseMessage>"#;
         assert!(parse_delete_folder_result(&body("DeleteFolder", ack)).is_ok());
-        assert!(parse_delete_folder_result(&body("DeleteFolder", &ack.replace("<ResponseCode>NoError</ResponseCode>", ""))).is_err());
+        assert!(
+            parse_delete_folder_result(&body(
+                "DeleteFolder",
+                &ack.replace("<ResponseCode>NoError</ResponseCode>", "")
+            ))
+            .is_err()
+        );
         assert!(parse_delete_folder_result(&body("DeleteFolder", &ack.repeat(2))).is_err());
         assert!(parse_delete_folder_result(&body("UpdateFolder", ack)).is_err());
         for op in ["CreateFolder", "UpdateFolder"] {
-            let ack = format!(r#"<{op}ResponseMessage ResponseClass="Success"><ResponseCode>NoError</ResponseCode><Folders><Folder><FolderId Id="id" ChangeKey="ck"/></Folder></Folders></{op}ResponseMessage>"#);
+            let ack = format!(
+                r#"<{op}ResponseMessage ResponseClass="Success"><ResponseCode>NoError</ResponseCode><Folders><Folder><FolderId Id="id" ChangeKey="ck"/></Folder></Folders></{op}ResponseMessage>"#
+            );
             let folder = parse_folder_write_result(&body(op, &ack), op).unwrap();
             assert_eq!(folder.id.as_str(), "id");
             assert_eq!(folder.change_key.unwrap().as_str(), "ck");
-            assert!(parse_folder_write_result(&body(op, &ack.replace(r#"Id="id""#, r#"Id="""#)), op).is_err());
+            assert!(
+                parse_folder_write_result(&body(op, &ack.replace(r#"Id="id""#, r#"Id="""#)), op)
+                    .is_err()
+            );
         }
     }
 
     #[test]
     fn folder_write_preflight_keeps_missing_counts_distinct_and_detects_hidden() {
-        let message = get_folder(r#"<FolderId Id="opaque" ChangeKey="fresh"/><ParentFolderId Id="parent"/><FolderClass>IPF.Note</FolderClass><TotalCount>0</TotalCount><ChildFolderCount>0</ChildFolderCount><ExtendedProperty><ExtendedFieldURI PropertyTag="0x10F4" PropertyType="Boolean"/><Value>true</Value></ExtendedProperty><ExtendedProperty><ExtendedFieldURI PropertyTag="13847" PropertyType="Integer"/><Value>0</Value></ExtendedProperty><ExtendedProperty><ExtendedFieldURI PropertyTag="0x35FF" PropertyType="Binary"/><Value>YWJj</Value></ExtendedProperty>"#);
+        let message = get_folder(
+            r#"<FolderId Id="opaque" ChangeKey="fresh"/><ParentFolderId Id="parent"/><FolderClass>IPF.Note</FolderClass><TotalCount>0</TotalCount><ChildFolderCount>0</ChildFolderCount><ExtendedProperty><ExtendedFieldURI PropertyTag="0x10F4" PropertyType="Boolean"/><Value>true</Value></ExtendedProperty><ExtendedProperty><ExtendedFieldURI PropertyTag="13847" PropertyType="Integer"/><Value>0</Value></ExtendedProperty><ExtendedProperty><ExtendedFieldURI PropertyTag="0x35FF" PropertyType="Binary"/><Value>YWJj</Value></ExtendedProperty>"#,
+        );
         let state = parse_folder_write_state(&body("GetFolder", &message)).unwrap();
         assert!(state.is_special);
         assert_eq!(state.associated_count, Some(0));
@@ -849,20 +971,48 @@ mod folder_write_tests {
         let found = get_folder(r#"<FolderId Id="opaque"/>"#);
         let missing = r#"<GetFolderResponseMessage ResponseClass="Error"><ResponseCode>ErrorFolderNotFound</ResponseCode></GetFolderResponseMessage>"#;
         let batch = format!("{found}{missing}");
-        assert_eq!(parse_distinguished_ids(&body("GetFolder", &batch), 2).unwrap(), [Some(FolderId::new("opaque")), None]);
+        assert_eq!(
+            parse_distinguished_ids(&body("GetFolder", &batch), 2).unwrap(),
+            [Some(FolderId::new("opaque")), None]
+        );
         assert!(parse_distinguished_ids(&body("GetFolder", &batch), 3).is_err());
-        assert!(parse_distinguished_ids(&body("GetFolder", &batch.replace("ErrorFolderNotFound", "ErrorAccessDenied")), 2).is_err());
+        assert!(
+            parse_distinguished_ids(
+                &body(
+                    "GetFolder",
+                    &batch.replace("ErrorFolderNotFound", "ErrorAccessDenied")
+                ),
+                2
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn folder_write_associated_lookup_requires_a_complete_empty_result() {
-        let response = |attributes: &str, items: &str| body("FindItem", &format!(r#"<FindItemResponseMessage ResponseClass="Success"><ResponseCode>NoError</ResponseCode><RootFolder {attributes}><Items>{items}</Items></RootFolder></FindItemResponseMessage>"#));
+        let response = |attributes: &str, items: &str| {
+            body(
+                "FindItem",
+                &format!(
+                    r#"<FindItemResponseMessage ResponseClass="Success"><ResponseCode>NoError</ResponseCode><RootFolder {attributes}><Items>{items}</Items></RootFolder></FindItemResponseMessage>"#
+                ),
+            )
+        };
         let empty = r#"TotalItemsInView="0" IncludesLastItemInRange="true""#;
         assert!(!parse_associated_item_presence(&response(empty, "")).unwrap());
         assert!(parse_associated_item_presence(&response(empty, "<Item/>")).unwrap());
         assert!(parse_associated_item_presence(&response(r#"TotalItemsInView="1""#, "")).unwrap());
-        assert!(parse_associated_item_presence(&response(r#"TotalItemsInView="0" IncludesLastItemInRange="false""#, "")).is_err());
-        assert!(parse_associated_item_presence(&response(r#"IncludesLastItemInRange="true""#, "")).is_err());
+        assert!(
+            parse_associated_item_presence(&response(
+                r#"TotalItemsInView="0" IncludesLastItemInRange="false""#,
+                ""
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_associated_item_presence(&response(r#"IncludesLastItemInRange="true""#, ""))
+                .is_err()
+        );
     }
 }
 
@@ -939,11 +1089,27 @@ pub fn parse_user_configuration(root: &XmlNode) -> Result<UserConfiguration, Mai
             dictionary.push((key, values));
         }
     }
+    let change_key = config
+        .child_text("ChangeKey")
+        .or_else(|| {
+            config
+                .child("ItemId")
+                .and_then(|node| node.attr("ChangeKey"))
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            config
+                .attr("ChangeKey")
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned)
+        });
     Ok(UserConfiguration {
         id: config
             .child("UserConfigurationName")
             .and_then(|n| n.attr("Name"))
             .map(str::to_owned),
+        change_key,
         dictionary,
         xml_data: config.child_text("XmlData"),
     })
@@ -1108,19 +1274,39 @@ mod sync_tests {
             r#"<t:Update><t:Message><t:ItemId Id="5"/><t:Flag><t:FlagStatus>Unexpected</t:FlagStatus></t:Flag></t:Message></t:Update>"#,
             r#"<t:ReadFlagChange><t:ItemId Id="1"/><t:IsRead>true</t:IsRead></t:ReadFlagChange>"#,
         ));
-        let parsed = crate::xml::parse_response(body.as_bytes(), crate::xml::MAX_RESPONSE_BYTES).unwrap();
+        let parsed =
+            crate::xml::parse_response(body.as_bytes(), crate::xml::MAX_RESPONSE_BYTES).unwrap();
         let delta = parse_sync_items_with_flags(&parsed.root, true).unwrap();
         let flags: Vec<_> = delta.items.iter().map(|item| item.flag_status).collect();
-        assert_eq!(flags, [Some(FlagStatus::Flagged), Some(FlagStatus::NotFlagged), Some(FlagStatus::Complete), Some(FlagStatus::NotFlagged), None]);
+        assert_eq!(
+            flags,
+            [
+                Some(FlagStatus::Flagged),
+                Some(FlagStatus::NotFlagged),
+                Some(FlagStatus::Complete),
+                Some(FlagStatus::NotFlagged),
+                None
+            ]
+        );
         assert!(delta.read_flag_changes[0].is_read);
-        assert!(parse_sync_items_with_flags(&parsed.root, false).unwrap().items[3].flag_status.is_none());
+        assert!(
+            parse_sync_items_with_flags(&parsed.root, false)
+                .unwrap()
+                .items[3]
+                .flag_status
+                .is_none()
+        );
     }
 
     #[test]
     fn flag_write_requires_an_operation_specific_confirmation_for_the_same_item() {
         fn response(operation: &str, code: &str, items: &str) -> XmlNode {
-            let xml = format!(r#"<s:Envelope><s:Body><m:{operation}Response><m:ResponseMessages><m:{operation}ResponseMessage ResponseClass="Success">{code}<m:Items>{items}</m:Items></m:{operation}ResponseMessage></m:ResponseMessages></m:{operation}Response></s:Body></s:Envelope>"#);
-            crate::xml::parse_response(xml.as_bytes(), crate::xml::MAX_RESPONSE_BYTES).unwrap().root
+            let xml = format!(
+                r#"<s:Envelope><s:Body><m:{operation}Response><m:ResponseMessages><m:{operation}ResponseMessage ResponseClass="Success">{code}<m:Items>{items}</m:Items></m:{operation}ResponseMessage></m:ResponseMessages></m:{operation}Response></s:Body></s:Envelope>"#
+            );
+            crate::xml::parse_response(xml.as_bytes(), crate::xml::MAX_RESPONSE_BYTES)
+                .unwrap()
+                .root
         }
         let id = ItemId::new("m1");
         let ok = "<m:ResponseCode>NoError</m:ResponseCode>";
@@ -1128,12 +1314,28 @@ mod sync_tests {
         let snapshot = parse_message_flag_snapshot(&response("GetItem", ok, item), &id).unwrap();
         assert_eq!(snapshot.status, FlagStatus::NotFlagged);
         assert_eq!(snapshot.id.change_key, Some(ChangeKey::new("r2")));
-        assert!(parse_message_flag_snapshot(&response("GetItem", ok, &item.replace("Message", "Task")), &id).is_err());
+        assert!(
+            parse_message_flag_snapshot(
+                &response("GetItem", ok, &item.replace("Message", "Task")),
+                &id
+            )
+            .is_err()
+        );
         assert!(confirm_message_flag_update(&response("UpdateItem", ok, item), &id).is_ok());
         for (operation, code, payload) in [
-            ("GetItem", ok, item), ("UpdateItem", "", item), ("UpdateItem", ok, ""),
-            ("UpdateItem", ok, r#"<t:Message><t:ItemId Id="m1"/></t:Message>"#),
-            ("UpdateItem", ok, r#"<t:Message><t:ItemId Id="other" ChangeKey="r2"/></t:Message>"#),
+            ("GetItem", ok, item),
+            ("UpdateItem", "", item),
+            ("UpdateItem", ok, ""),
+            (
+                "UpdateItem",
+                ok,
+                r#"<t:Message><t:ItemId Id="m1"/></t:Message>"#,
+            ),
+            (
+                "UpdateItem",
+                ok,
+                r#"<t:Message><t:ItemId Id="other" ChangeKey="r2"/></t:Message>"#,
+            ),
         ] {
             assert!(confirm_message_flag_update(&response(operation, code, payload), &id).is_err());
         }
@@ -1175,7 +1377,10 @@ mod sync_tests {
         );
         assert_eq!(result.items.len(), 1);
         assert_eq!(result.items[0].kind, ItemKind::Message);
-        assert_eq!(result.items[0].location.as_deref(), Some("Conference Room 2"));
+        assert_eq!(
+            result.items[0].location.as_deref(),
+            Some("Conference Room 2")
+        );
     }
 
     #[test]
@@ -1183,7 +1388,11 @@ mod sync_tests {
         let result = sync_items_of(
             r#"<t:Create><t:Message><t:ItemId Id="a" ChangeKey="1"/></t:Message></t:Create><t:Create><t:MeetingRequest><t:ItemId Id="b" ChangeKey="1"/></t:MeetingRequest></t:Create><t:Update><t:MeetingCancellation><t:ItemId Id="c" ChangeKey="2"/></t:MeetingCancellation></t:Update><t:Delete><t:ItemId Id="d"/></t:Delete><t:ReadFlagChange><t:ItemId Id="a"/><t:IsRead>true</t:IsRead></t:ReadFlagChange>"#,
         );
-        let ids: Vec<&str> = result.items.iter().map(|item| item.id.id.as_str()).collect();
+        let ids: Vec<&str> = result
+            .items
+            .iter()
+            .map(|item| item.id.id.as_str())
+            .collect();
         assert_eq!(ids, ["a", "b", "c"]);
         assert_eq!(result.deleted_ids.len(), 1);
         assert_eq!(result.read_flag_changes.len(), 1);
@@ -1204,11 +1413,22 @@ mod sync_tests {
         let both = sync_items_of(
             r#"<t:Create><t:MeetingRequest><t:ItemId Id="m1"/><t:From><t:Mailbox><t:EmailAddress>from@example.com</t:EmailAddress></t:Mailbox></t:From><t:Organizer><t:Mailbox><t:EmailAddress>org@example.com</t:EmailAddress></t:Mailbox></t:Organizer></t:MeetingRequest></t:Create>"#,
         );
-        assert_eq!(both.items[0].from.as_ref().unwrap().address.as_deref(), Some("from@example.com"));
+        assert_eq!(
+            both.items[0].from.as_ref().unwrap().address.as_deref(),
+            Some("from@example.com")
+        );
         let sender_only = sync_items_of(
             r#"<t:Create><t:Message><t:ItemId Id="m2"/><t:Sender><t:Mailbox><t:EmailAddress>sender@example.com</t:EmailAddress></t:Mailbox></t:Sender></t:Message></t:Create>"#,
         );
-        assert_eq!(sender_only.items[0].from.as_ref().unwrap().address.as_deref(), Some("sender@example.com"));
+        assert_eq!(
+            sender_only.items[0]
+                .from
+                .as_ref()
+                .unwrap()
+                .address
+                .as_deref(),
+            Some("sender@example.com")
+        );
     }
 
     #[test]
@@ -1259,10 +1479,19 @@ mod sync_tests {
         let meeting = item.meeting.expect("a meeting");
         assert_eq!(meeting.request_type.as_deref(), Some("NewMeetingRequest"));
         assert_eq!(meeting.response_type.as_deref(), Some("NoResponseReceived"));
-        assert_eq!(meeting.organizer.as_ref().and_then(|o| o.address.as_deref()), Some("a@example.test"));
+        assert_eq!(
+            meeting
+                .organizer
+                .as_ref()
+                .and_then(|o| o.address.as_deref()),
+            Some("a@example.test")
+        );
         assert!(meeting.has_been_processed && meeting.is_online_meeting);
         assert!(!meeting.is_out_of_date && !meeting.is_cancelled && !meeting.is_recurring);
-        assert_eq!((meeting.conflicting_meetings, meeting.adjacent_meetings), (2, 1));
+        assert_eq!(
+            (meeting.conflicting_meetings, meeting.adjacent_meetings),
+            (2, 1)
+        );
         assert_eq!(meeting.time_zone.as_deref(), Some("(UTC+03:30) Tehran"));
         assert_eq!(meeting.required.len(), 2);
         assert_eq!(meeting.required[0].response.as_deref(), Some("Organizer"));
@@ -1277,27 +1506,49 @@ mod sync_tests {
             r#"<t:IsOnlineMeeting>true</t:IsOnlineMeeting><t:UID>040000008200E00074C5B7101A82E008</t:UID><t:RecurrenceId>2026-12-17T09:00:00Z</t:RecurrenceId><t:OriginalStart>2026-12-17T08:00:00Z</t:OriginalStart><t:CalendarItemType>Occurrence</t:CalendarItemType><t:AppointmentSequenceNumber>3</t:AppointmentSequenceNumber><t:DateTimeStamp>2026-12-09T10:05:00Z</t:DateTimeStamp><t:AssociatedCalendarItemId Id="cal-1" ChangeKey="x"/>"#,
         );
         let meeting = meeting_of(&xml).meeting.expect("a meeting");
-        assert_eq!(meeting.uid.as_deref(), Some("040000008200E00074C5B7101A82E008"));
-        assert_eq!(meeting.recurrence_id.as_deref(), Some("2026-12-17T09:00:00Z"));
-        assert_eq!(meeting.original_start.as_deref(), Some("2026-12-17T08:00:00Z"));
+        assert_eq!(
+            meeting.uid.as_deref(),
+            Some("040000008200E00074C5B7101A82E008")
+        );
+        assert_eq!(
+            meeting.recurrence_id.as_deref(),
+            Some("2026-12-17T09:00:00Z")
+        );
+        assert_eq!(
+            meeting.original_start.as_deref(),
+            Some("2026-12-17T08:00:00Z")
+        );
         assert_eq!(meeting.calendar_item_type.as_deref(), Some("Occurrence"));
         assert_eq!(meeting.sequence, Some(3));
-        assert_eq!(meeting.date_time_stamp.as_deref(), Some("2026-12-09T10:05:00Z"));
+        assert_eq!(
+            meeting.date_time_stamp.as_deref(),
+            Some("2026-12-09T10:05:00Z")
+        );
         assert_eq!(meeting.associated_calendar_item.as_deref(), Some("cal-1"));
     }
 
     #[test]
     fn a_server_that_leaves_the_identity_out_gives_none_of_it() {
         let meeting = meeting_of(REQUEST).meeting.expect("a meeting");
-        assert!(meeting.uid.is_none() && meeting.recurrence_id.is_none() && meeting.sequence.is_none());
+        assert!(
+            meeting.uid.is_none() && meeting.recurrence_id.is_none() && meeting.sequence.is_none()
+        );
         assert!(meeting.associated_calendar_item.is_none() && meeting.date_time_stamp.is_none());
     }
 
     #[test]
     fn attendees_wrapped_in_attendee_elements_are_read_as_mailboxes() {
         let item = meeting_of(REQUEST);
-        let required: Vec<_> = item.required_attendees.iter().filter_map(|m| m.address.as_deref()).collect();
-        assert_eq!(required, ["a@example.test", "m@example.test"], "this was read as none before");
+        let required: Vec<_> = item
+            .required_attendees
+            .iter()
+            .filter_map(|m| m.address.as_deref())
+            .collect();
+        assert_eq!(
+            required,
+            ["a@example.test", "m@example.test"],
+            "this was read as none before"
+        );
         assert_eq!(item.optional_attendees.len(), 1);
     }
 
@@ -1307,7 +1558,10 @@ mod sync_tests {
             r#"<t:CalendarItem><t:ItemId Id="c"/><t:RequiredAttendees><t:Attendee><t:Mailbox><t:EmailAddress>x@example.test</t:EmailAddress></t:Mailbox><t:ResponseType>Accept</t:ResponseType></t:Attendee></t:RequiredAttendees></t:CalendarItem>"#,
         );
         assert_eq!(item.required_attendees.len(), 1);
-        assert!(item.meeting.is_none(), "a calendar item is not a meeting message");
+        assert!(
+            item.meeting.is_none(),
+            "a calendar item is not a meeting message"
+        );
     }
 
     #[test]
@@ -1324,7 +1578,10 @@ mod sync_tests {
             r#"<t:MeetingCancellation><t:ItemId Id="x"/><t:Start>2026-12-12T06:30:00Z</t:Start><t:End>2026-12-12T08:00:00Z</t:End><t:Location>5</t:Location></t:MeetingCancellation>"#,
         );
         let meeting = cancelled.meeting.expect("meeting");
-        assert!(meeting.is_cancelled, "a cancellation does not say IsCancelled itself");
+        assert!(
+            meeting.is_cancelled,
+            "a cancellation does not say IsCancelled itself"
+        );
         assert_eq!(cancelled.location.as_deref(), Some("5"));
 
         let reply = meeting_of(
@@ -1337,10 +1594,16 @@ mod sync_tests {
 
     #[test]
     fn a_plain_message_has_no_meeting_and_blank_fields_are_not_values() {
-        assert!(meeting_of(r#"<t:Message><t:ItemId Id="m"/></t:Message>"#).meeting.is_none());
-        let sparse = meeting_of(r#"<t:MeetingRequest><t:ItemId Id="s"/><t:TimeZone>  </t:TimeZone></t:MeetingRequest>"#)
-            .meeting
-            .expect("meeting");
+        assert!(
+            meeting_of(r#"<t:Message><t:ItemId Id="m"/></t:Message>"#)
+                .meeting
+                .is_none()
+        );
+        let sparse = meeting_of(
+            r#"<t:MeetingRequest><t:ItemId Id="s"/><t:TimeZone>  </t:TimeZone></t:MeetingRequest>"#,
+        )
+        .meeting
+        .expect("meeting");
         assert_eq!(sparse.time_zone, None);
         assert_eq!(sparse.conflicting_meetings, 0);
         assert!(sparse.required.is_empty());
@@ -1400,24 +1663,45 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn compose_response(op: &str, body: &str) -> XmlNode {
-        let xml = format!("<Envelope><Body><{op}Response><ResponseMessages><{op}ResponseMessage ResponseClass=\"Success\"><ResponseCode>NoError</ResponseCode>{body}</{op}ResponseMessage></ResponseMessages></{op}Response></Body></Envelope>");
-        crate::xml::parse_response(xml.as_bytes(), 8192).unwrap().root
+        let xml = format!(
+            "<Envelope><Body><{op}Response><ResponseMessages><{op}ResponseMessage ResponseClass=\"Success\"><ResponseCode>NoError</ResponseCode>{body}</{op}ResponseMessage></ResponseMessages></{op}Response></Body></Envelope>"
+        );
+        crate::xml::parse_response(xml.as_bytes(), 8192)
+            .unwrap()
+            .root
     }
 
     #[test]
     fn native_response_draft_requires_a_new_exact_item_and_a_revision() {
         let original = ItemId::new("original");
-        let good = compose_response("CreateItem", r#"<Items><Message><ItemId Id="draft" ChangeKey="v1"/></Message></Items>"#);
-        assert_eq!(parse_saved_response(&good, &original).unwrap(), ItemId::with_change_key("draft", "v1"));
-        for body in ["<Items/>", r#"<Items><Message><ItemId Id="draft"/></Message></Items>"#, r#"<Items><Message><ItemId Id="original" ChangeKey="v1"/></Message></Items>"#] {
-            assert!(parse_saved_response(&compose_response("CreateItem", body), &original).is_err());
+        let good = compose_response(
+            "CreateItem",
+            r#"<Items><Message><ItemId Id="draft" ChangeKey="v1"/></Message></Items>"#,
+        );
+        assert_eq!(
+            parse_saved_response(&good, &original).unwrap(),
+            ItemId::with_change_key("draft", "v1")
+        );
+        for body in [
+            "<Items/>",
+            r#"<Items><Message><ItemId Id="draft"/></Message></Items>"#,
+            r#"<Items><Message><ItemId Id="original" ChangeKey="v1"/></Message></Items>"#,
+        ] {
+            assert!(
+                parse_saved_response(&compose_response("CreateItem", body), &original).is_err()
+            );
         }
     }
 
     #[test]
     fn native_response_compose_read_requires_an_exact_message_and_recipient_shape() {
         let item = r#"<Message><ItemId Id="draft" ChangeKey="v1"/><ItemClass>IPM.Note</ItemClass><IsDraft>true</IsDraft><IsSubmitted>false</IsSubmitted><ToRecipients><Mailbox><EmailAddress>a@example.test</EmailAddress></Mailbox></ToRecipients></Message>"#;
-        let read = |xml: &str| parse_compose_message(&compose_response("GetItem", &format!("<Items>{xml}</Items>")), &ItemId::new("draft"));
+        let read = |xml: &str| {
+            parse_compose_message(
+                &compose_response("GetItem", &format!("<Items>{xml}</Items>")),
+                &ItemId::new("draft"),
+            )
+        };
         let parsed = read(item).unwrap();
         assert_eq!(parsed.is_draft, Some(true));
         assert_eq!(parsed.is_submitted, Some(false));
@@ -1425,14 +1709,23 @@ mod tests {
         assert!(read(&item.replace("draft\"", "other\"")).is_err());
         assert!(read(&item.replace("Message>", "MeetingRequest>")).is_err());
         assert!(read(&item.replace("Mailbox>", "UnrecognizedRecipient>")).is_err());
-        assert_eq!(read(&item.replace("<IsDraft>true</IsDraft>", "")).unwrap().is_draft, None);
+        assert_eq!(
+            read(&item.replace("<IsDraft>true</IsDraft>", ""))
+                .unwrap()
+                .is_draft,
+            None
+        );
     }
 
     #[test]
     fn native_response_send_acknowledgement_needs_the_operation_but_no_item_id() {
         assert!(confirm_send_item(&compose_response("SendItem", "")).is_ok());
         assert!(confirm_send_item(&compose_response("CreateItem", "<Items/>")).is_err());
-        assert!(confirm_create_and_send(&compose_response("CreateItem", "<Items/>")).unwrap().is_none());
+        assert!(
+            confirm_create_and_send(&compose_response("CreateItem", "<Items/>"))
+                .unwrap()
+                .is_none()
+        );
         assert!(confirm_create_and_send(&compose_response("SendItem", "")).is_err());
     }
 
@@ -1446,7 +1739,10 @@ mod tests {
         let refused = r#"<Envelope><Body><CreateItemResponse><ResponseMessages><CreateItemResponseMessage ResponseClass="Error"><ResponseCode>ErrorInvalidRecipients</ResponseCode></CreateItemResponseMessage></ResponseMessages></CreateItemResponse></Body></Envelope>"#;
         let refused = crate::xml::parse_response(refused.as_bytes(), 8192).unwrap();
         assert!(crate::xml::exact_item_response(&refused.root, "CreateItem").is_ok());
-        assert_eq!(crate::xml::ensure_success(&refused).unwrap_err().ews_code(), Some("ErrorInvalidRecipients"));
+        assert_eq!(
+            crate::xml::ensure_success(&refused).unwrap_err().ews_code(),
+            Some("ErrorInvalidRecipients")
+        );
         assert!(crate::xml::parse_response(b"<Envelope/><Envelope/>", 8192).is_err());
     }
     fn node(name: &str) -> XmlNode {

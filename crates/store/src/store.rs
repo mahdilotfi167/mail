@@ -134,7 +134,7 @@ impl Store {
         Ok(())
     }
 
-    fn lock(&self) -> StoreResult<MutexGuard<'_, Connection>> {
+    pub(crate) fn lock(&self) -> StoreResult<MutexGuard<'_, Connection>> {
         self.connection.lock().map_err(|_| StoreError::LockPoisoned)
     }
 
@@ -153,7 +153,10 @@ impl Store {
     /// Internal only: release after a known save or when no uncertain write
     /// occurred. Never called in response to a UI acknowledgement of a warning.
     pub fn release_composer_write(&self, receipt: &str) -> StoreResult<()> {
-        self.lock()?.execute("DELETE FROM composer_write_guards WHERE receipt = ?1", [receipt])?;
+        self.lock()?.execute(
+            "DELETE FROM composer_write_guards WHERE receipt = ?1",
+            [receipt],
+        )?;
         Ok(())
     }
 
@@ -611,6 +614,43 @@ impl Store {
             clauses.push("i.folder_id = ?".to_string());
         }
 
+        if !query.exclude_folders.is_empty() {
+            let placeholders = vec!["?"; query.exclude_folders.len()].join(", ");
+            clauses.push(format!("i.folder_id NOT IN ({placeholders})"));
+            for folder in &query.exclude_folders {
+                values.push(Value::Text(folder.clone()));
+            }
+        }
+
+        if let Some(category) = &query.category {
+            values.push(Value::Text(category.clone()));
+            clauses.push(
+                "EXISTS (SELECT 1 FROM item_categories ic                  JOIN items ci ON ci.id = ic.item_id                  WHERE ic.name_key = ? AND ci.is_deleted = 0                  AND (ci.id = i.id OR (TRIM(COALESCE(i.conversation_id, '')) <> ''                  AND ci.conversation_id = i.conversation_id)))"
+                    .to_string(),
+            );
+        }
+
+        if let Some(view) = &query.triage_view {
+            values.push(Value::Text(view.clone()));
+            clauses.push(
+                "EXISTS (SELECT 1 FROM triage_results tr                  WHERE tr.conversation_id = COALESCE(NULLIF(TRIM(i.conversation_id), ''), i.id)                  AND tr.status = 'ready' AND tr.done_at IS NULL                  AND COALESCE(tr.user_view, tr.view) = ?)"
+                    .to_string(),
+            );
+        }
+
+        if let Some(focused) = query.focused {
+            let conversation = "COALESCE(NULLIF(TRIM(i.conversation_id), ''), i.id)";
+            if focused {
+                clauses.push(format!(
+                    "(NOT EXISTS (SELECT 1 FROM triage_results tr                       WHERE tr.conversation_id = {conversation} AND tr.status = 'ready')                      OR EXISTS (SELECT 1 FROM triage_results tr                       WHERE tr.conversation_id = {conversation} AND tr.status = 'ready'                       AND tr.done_at IS NULL                       AND COALESCE(tr.user_view, tr.view) IN                       ('needs-reply','waiting-reply','needs-action')))"
+                ));
+            } else {
+                clauses.push(format!(
+                    "EXISTS (SELECT 1 FROM triage_results tr                      WHERE tr.conversation_id = {conversation} AND tr.status = 'ready'                      AND tr.done_at IS NULL                      AND COALESCE(tr.user_view, tr.view) IN                      ('fyi','newsletter','notification','done'))"
+                ));
+            }
+        }
+
         if query.unread_only {
             clauses.push("i.is_read = 0".to_string());
         }
@@ -646,14 +686,33 @@ impl Store {
         }
 
         if query.group_by_conversation && expression.is_none() {
-            clauses.push(
-                "(TRIM(COALESCE(i.conversation_id, '')) = '' OR i.id = (\
-                    SELECT g.id FROM items g \
-                    WHERE g.conversation_id = i.conversation_id \
-                    AND g.folder_id = i.folder_id AND g.is_deleted = 0 \
-                    ORDER BY COALESCE(g.received_at, g.sent_at) DESC, g.id ASC LIMIT 1))"
-                    .to_string(),
-            );
+            if query.cross_folder {
+                let exclusion = if query.exclude_folders.is_empty() {
+                    String::new()
+                } else {
+                    let placeholders = vec!["?"; query.exclude_folders.len()].join(", ");
+                    for folder in &query.exclude_folders {
+                        values.push(Value::Text(folder.clone()));
+                    }
+                    format!(" AND g.folder_id NOT IN ({placeholders})")
+                };
+                clauses.push(format!(
+                    "(TRIM(COALESCE(i.conversation_id, '')) = '' OR i.id = (\
+                        SELECT g.id FROM items g \
+                        WHERE g.conversation_id = i.conversation_id \
+                        AND g.is_deleted = 0{exclusion} \
+                        ORDER BY COALESCE(g.received_at, g.sent_at) DESC, g.id ASC LIMIT 1))"
+                ));
+            } else {
+                clauses.push(
+                    "(TRIM(COALESCE(i.conversation_id, '')) = '' OR i.id = (\
+                        SELECT g.id FROM items g \
+                        WHERE g.conversation_id = i.conversation_id \
+                        AND g.folder_id = i.folder_id AND g.is_deleted = 0 \
+                        ORDER BY COALESCE(g.received_at, g.sent_at) DESC, g.id ASC LIMIT 1))"
+                        .to_string(),
+                );
+            }
         }
 
         let from_sql = if expression.is_some() {
@@ -848,10 +907,13 @@ impl Store {
             upserted_folders: 0,
             deleted_folders: 0,
             new_unread: Vec::new(),
+            new_items: Vec::new(),
         };
         // A batch with no prior cursor is the first sync of its scope: even a
         // caller that asked for reporting must not produce a burst of mail.
         let report_new_unread = batch.report_new_unread && batch.expected_state.is_some();
+        let report_new_items =
+            batch.expected_state.is_some() && !batch.report_new_items_in.is_empty();
 
         for change in &batch.changes {
             match change {
@@ -861,6 +923,16 @@ impl Store {
                     let existing = get_item_tx(&transaction, &item.id)?;
                     if report_new_unread && existing.is_none() && !item.is_read && !item.is_draft {
                         outcome.new_unread.push(NewMailRef::from_item(item));
+                    }
+                    if report_new_items
+                        && existing.is_none()
+                        && !item.is_draft
+                        && batch
+                            .report_new_items_in
+                            .iter()
+                            .any(|folder| folder == &item.folder_id)
+                    {
+                        outcome.new_items.push(NewMailRef::from_item(item));
                     }
                     if existing
                         .as_ref()
@@ -1555,13 +1627,38 @@ fn upsert_item_tx(transaction: &Transaction<'_>, item: &ItemRecord) -> StoreResu
             item.size_bytes,
             serde_json::to_string(&item.reply_to)?,
             item.meeting.as_ref().map(|meeting| meeting.kind.as_str()),
-            item.meeting.as_ref().and_then(|meeting| meeting.key.as_deref()),
+            item.meeting
+                .as_ref()
+                .and_then(|meeting| meeting.key.as_deref()),
             item.meeting.as_ref().and_then(|meeting| meeting.sequence),
             item.meeting.as_ref().and_then(|meeting| meeting.stamp),
             item.flagged,
         ],
     )?;
+    replace_item_categories_tx(transaction, &item.id, &item.categories)?;
     rebuild_fts_tx(transaction, &item.id)?;
+    Ok(())
+}
+
+fn replace_item_categories_tx(
+    transaction: &Transaction<'_>,
+    item_id: &str,
+    categories: &[String],
+) -> StoreResult<()> {
+    // The V8 tables exist on every store opened through `Store::open`; tests
+    // that build older schemas by hand never call this helper.
+    transaction.execute("DELETE FROM item_categories WHERE item_id = ?1", [item_id])?;
+    let mut seen = std::collections::HashSet::new();
+    for category in categories {
+        let key = crate::normalize::normalize_for_search(category);
+        if key.is_empty() || !seen.insert(key.clone()) {
+            continue;
+        }
+        transaction.execute(
+            "INSERT OR IGNORE INTO item_categories(item_id, name_key) VALUES (?1, ?2)",
+            params![item_id, key],
+        )?;
+    }
     Ok(())
 }
 

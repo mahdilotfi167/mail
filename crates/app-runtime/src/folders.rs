@@ -385,10 +385,10 @@ async fn read_ordinary(
     if state.folder.id != *id || state.folder.folder_class.is_none() {
         return Err(UNKNOWN);
     }
-    if let Some(archive_entry_id) = &protected.archive_entry_id {
-        if state.entry_id.as_ref().ok_or(UNKNOWN)? == archive_entry_id {
-            return Err(PROTECTED);
-        }
+    if let Some(archive_entry_id) = &protected.archive_entry_id
+        && state.entry_id.as_ref().ok_or(UNKNOWN)? == archive_entry_id
+    {
+        return Err(PROTECTED);
     }
     if !ordinary(&state) {
         return Err(PROTECTED);

@@ -13,13 +13,14 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::stream;
 use roxmltree::{Document, Node};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{broadcast, oneshot};
 use url::Url;
 
-use crate::model::{ItemRecord, JournalKind, Mailbox, ModelError};
+use crate::model::{CategoryRecord, ItemRecord, JournalKind, Mailbox, ModelError};
 use crate::ntlm;
 use crate::soap;
 
@@ -288,7 +289,10 @@ impl MockExchange {
         item.end = Some("2026-12-17T10:30:00Z".to_owned());
         item.location = Some("Room 4".to_owned());
         item.required_attendees = vec![
-            (Some("Organizer".to_owned()), "organizer@example.test".to_owned()),
+            (
+                Some("Organizer".to_owned()),
+                "organizer@example.test".to_owned(),
+            ),
             (Some("Me".to_owned()), "me@example.test".to_owned()),
         ];
         item.optional_attendees = vec![(None, "optional@example.test".to_owned())];
@@ -349,8 +353,14 @@ impl MockExchange {
         if let Some(item) = mailbox.items.get_mut(item_id) {
             item.meeting_uid = Some(uid.to_owned());
             item.meeting_recurrence_id = recurrence_id.map(str::to_owned);
-            item.meeting_calendar_item_type =
-                Some(if recurrence_id.is_some() { "Occurrence" } else { "Single" }.to_owned());
+            item.meeting_calendar_item_type = Some(
+                if recurrence_id.is_some() {
+                    "Occurrence"
+                } else {
+                    "Single"
+                }
+                .to_owned(),
+            );
             item.meeting_sequence = Some(sequence);
             item.meeting_stamp = Some(stamp.to_owned());
         }
@@ -687,9 +697,10 @@ async fn ews_handler(
     let mut mailbox = inner.mailbox.lock().expect("mock mailbox");
     match dispatch(&action, &document, &mut mailbox) {
         Ok(_) if omit_send_id => xml_ok(&soap::envelope(&action, "<m:Items/>")),
-        Ok(inner_xml) if strip_identity => {
-            xml_ok(&soap::envelope(&action, &without_meeting_identity(&inner_xml)))
-        }
+        Ok(inner_xml) if strip_identity => xml_ok(&soap::envelope(
+            &action,
+            &without_meeting_identity(&inner_xml),
+        )),
         Ok(inner_xml) => xml_ok(&soap::envelope(&action, &inner_xml)),
         Err(error) => xml_ok(&soap::error(&action, error.code, &error.message)),
     }
@@ -707,7 +718,9 @@ fn without_meeting_identity(xml: &str) -> String {
     ] {
         let (open, close) = (format!("<t:{tag}>"), format!("</t:{tag}>"));
         while let Some(start) = out.find(&open) {
-            let Some(end) = out[start..].find(&close) else { break };
+            let Some(end) = out[start..].find(&close) else {
+                break;
+            };
             out.replace_range(start..start + end + close.len(), "");
         }
     }
@@ -1088,6 +1101,7 @@ fn dispatch(
         "GetInboxRules" => get_inbox_rules(mailbox),
         "UpdateInboxRules" => update_inbox_rules(request, mailbox),
         "GetUserConfiguration" => get_user_configuration(request, mailbox),
+        "UpdateUserConfiguration" => update_user_configuration(request, mailbox),
         "GetRooms" => get_rooms(mailbox),
         "GetRoomLists" => get_room_lists(mailbox),
         other => Err(ModelError::invalid(format!(
@@ -2063,19 +2077,83 @@ fn update_inbox_rules(request: Node<'_, '_>, mailbox: &mut Mailbox) -> Result<St
     Ok(String::new())
 }
 
+fn category_list_xml(categories: &[CategoryRecord]) -> String {
+    let mut xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><CategoryList xmlns="http://schemas.microsoft.com/exchange/2010/08/categories">"#,
+    );
+    for category in categories {
+        xml.push_str(&format!(
+            r#"<category name="{}" color="{}" guid="{}"/>"#,
+            soap::escape(&category.name),
+            category.color.min(24),
+            soap::escape(&category.guid)
+        ));
+    }
+    xml.push_str("</CategoryList>");
+    xml
+}
+
 fn get_user_configuration(request: Node<'_, '_>, mailbox: &Mailbox) -> Result<String, ModelError> {
     let name = find_descendant(request, "UserConfigurationName")
         .and_then(|node| attr(node, "Name"))
         .unwrap_or("CategoryList");
-    let values: Vec<String> = mailbox
-        .oof_categories
-        .iter()
-        .map(|value| format!("<m:String>{}</m:String>", soap::escape(value)))
-        .collect();
+    let xml_data = BASE64.encode(category_list_xml(&mailbox.categories).as_bytes());
     Ok(format!(
-        r#"<m:UserConfiguration><m:UserConfigurationName Name="{}"/><m:Dictionary><m:DictionaryEntry><m:DictionaryKey>CategoryList</m:DictionaryKey><m:DictionaryValue>{}</m:DictionaryValue></m:DictionaryEntry></m:Dictionary></m:UserConfiguration>"#,
+        r#"<m:UserConfiguration><m:UserConfigurationName Name="{}"><t:FolderId Id="calendar"/></m:UserConfigurationName><m:ItemId Id="catlist-1" ChangeKey="{}"/><m:ChangeKey>{}</m:ChangeKey><m:Dictionary/><m:XmlData>{}</m:XmlData></m:UserConfiguration>"#,
         soap::escape(name),
-        values.join("")
+        soap::escape(&mailbox.category_change_key),
+        soap::escape(&mailbox.category_change_key),
+        soap::escape(&xml_data)
+    ))
+}
+
+fn update_user_configuration(
+    request: Node<'_, '_>,
+    mailbox: &mut Mailbox,
+) -> Result<String, ModelError> {
+    let name = find_descendant(request, "UserConfigurationName")
+        .and_then(|node| attr(node, "Name"))
+        .unwrap_or("CategoryList");
+    if name != "CategoryList" {
+        return Err(ModelError::not_found("user configuration"));
+    }
+    let change_key = find_descendant(request, "ChangeKey")
+        .and_then(|node| node.text())
+        .map(str::trim)
+        .filter(|key| !key.is_empty());
+    let xml_data = find_descendant(request, "XmlData")
+        .and_then(|node| node.text())
+        .ok_or_else(|| ModelError::invalid("missing XmlData"))?;
+    let bytes = BASE64
+        .decode(xml_data.trim())
+        .map_err(|_| ModelError::invalid("XmlData is not base64"))?;
+    let text = String::from_utf8(bytes).map_err(|_| ModelError::invalid("XmlData is not UTF-8"))?;
+    let document =
+        Document::parse(&text).map_err(|_| ModelError::invalid("invalid CategoryList XML"))?;
+    let mut categories = Vec::new();
+    for node in document
+        .descendants()
+        .filter(|node| node.is_element() && local(*node) == "category")
+    {
+        let category_name = attr(node, "name")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ModelError::invalid("category has no name"))?;
+        let color = attr(node, "color")
+            .and_then(|value| value.trim().parse::<u8>().ok())
+            .filter(|value| *value <= 24)
+            .unwrap_or(0);
+        let guid = attr(node, "guid").unwrap_or_default().to_owned();
+        categories.push(CategoryRecord {
+            name: category_name.to_owned(),
+            color,
+            guid,
+        });
+    }
+    let change_key = mailbox.update_category_list(categories, change_key)?;
+    Ok(format!(
+        "<m:ChangeKey>{}</m:ChangeKey>",
+        soap::escape(&change_key)
     ))
 }
 

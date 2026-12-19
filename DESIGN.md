@@ -301,7 +301,7 @@ These are adapted from the extension's `src/components/ai/*`, with the same visu
 | `MailRefChip` | As the extension's `mail-chip.tsx`: a pill with the mail icon, sender, subject and date. Clicking it opens the message in the reader (not OWA). Hover shows a preview card |
 | `ContextMeter` | A ring (16 px) with a percentage tooltip: tokens used vs the model window, plus cost when known |
 | `ModelPicker` | A combobox in the agent panel header (§7.7) |
-| `PrivacyBadge` | §8.4 |
+| `ProviderChip` | §8.4 |
 | `AiBlock` | The container for any AI-written block in the mail UI (§8.1) |
 | `SuggestionChips` | Pills with an icon, used in empty states and under the composer |
 
@@ -369,7 +369,8 @@ Done: "You're all set." with three suggestion chips that open the agent panel wi
 - Unread counts: Inbox and custom folders show unread counts. Drafts shows the total. Junk shows nothing unless the user turns it on.
 - **Context menu on a folder:** New subfolder, Rename, Move, Mark all as read, Pin to Favorites, Empty (Deleted and Junk only, with confirmation; since v1 never hard-deletes, "Empty" moves items to the server's purge flow only if supported, otherwise this item is hidden).
 - **Drag and drop:** messages dropped on a folder move (or copy with ⌥/Alt held; the cursor shows a "+" badge). The target row highlights with `surface-selected` and a 1 px `border-brand-primary`. Folders can be dragged to reorder or nest.
-- **Categories** section: each category with its color dot; clicking filters the list.
+- **Smart views** section: Needs reply, Waiting reply, Needs action and FYI, with Newsletter and Notification behind "More". Rows show an AI-tinted icon, a count for Needs reply/action (bold brand) and Waiting reply (muted), the active row uses `surface-selected` plus the 3 px `border-brand-primary` bar, and a status line appears only while triaging, paused, capped or unavailable. With no triage model and no stored results the section collapses to "Set up AI triage".
+- **Categories** section: real per-account categories from the Exchange master list (or local fallback) as wrapping toggle chips using `cat-*` tokens (`aria-pressed`); a "＋" opens the `CategoryPicker` create flow and a gear opens Settings → Categories. Empty state: "No categories yet · Create one". Uncatalogued names appear only in settings, never here.
 
 ### 7.3 Message list
 
@@ -377,7 +378,7 @@ Done: "You're all set." with three suggestion chips that open the agent panel wi
 
 - **Search field** (§7.6), 36 px, full width of the list. Placeholder: "Search mail". Shows "⌘K" as a hint on the inline-end.
 - Below it: the folder name (`text-lg`), the total count in `content-default-secondary`, and on the inline-end a **filter menu** (All, Unread, Flagged, Has attachments, To me, Mentions me) and a **sort menu** (Date, Sender, Subject, Size; ascending or descending). An active filter shows as a removable chip under the header.
-- **Focused / Other** tabs appear only if triage is on (§8.5).
+- **Focused / Other** tabs are real: Focused contains untriaged mail plus Needs reply, Waiting reply and Needs action; Other contains FYI, Newsletter, Notification and Done. Other shows an unread dot when it holds unread mail. A smart-view or category list is cross-folder and names itself in the header with a removable "Smart view" or "Category" chip.
 
 #### 7.3.2 Row (comfortable, 76 px)
 
@@ -394,12 +395,12 @@ Done: "You're all set." with three suggestion chips that open the agent panel wi
 - **Line 1:** sender (or "To: recipients" in Sent and Drafts; "Draft" label in `content-negative-primary` for drafts), with the conversation count in parentheses when > 1. On the inline-end: attachment icon, flag, importance (`!` icon when high), and the time.
 - **Time format:** today → time ("10:42" or "۱۰:۴۲"); this week → weekday; this year → day and month; older → full short date. All of it goes through `Intl` with the user's calendar and digits (§12.3).
 - **Line 2:** subject, single line, truncated with an ellipsis.
-- **Line 3:** preview (first ~140 characters of sanitized text, single line) in `content-default-secondary`, then up to 2 category chips, "+N" for more, and the AI triage pill if triage is on.
-- **Compact row (36 px):** one line: dot · sender (fixed 200 px column) · subject — preview (flexible) · icons · time.
+- **Line 3:** preview (first ~140 characters of sanitized text, single line; with "Show AI summary instead of preview in the list" a ready AI summary with a 12 px `Sparkles` replaces it) in `content-default-secondary`, then up to 2 `CategoryChip`s, "+N" for more, and the `SmartViewPill` (full pill for needs-reply/waiting-reply/needs-action; quiet 14 px icon for fyi/newsletter/notification/done unless "Show all labels in the list" is on; overdue waiting uses the warning tone and "Waiting · 4 d"). Chips and pill never shrink; the preview truncates first. The tooltip prefixes the reason with "AI · ".
+- **Compact row (36 px):** one line: dot · sender · subject — preview (flexible) · pill icon only before time · hover actions.
 - **Direction:** each text cell uses the shared direction helper (`detectDirection`) on its own content. The row layout itself follows the UI direction.
 - **States:** hover `surface-hover`; selected `surface-selected` **plus** a 3 px `border-brand-primary` bar on the row's inline-start edge (required: in dark mode the selected background is only about 1.2:1 from the page, so the bar carries the signal); keyboard focus adds the focus ring inside the row (inset 2 px); a multi-selected row shows a checked checkbox; dragging shows a ghost with "Moving 3 messages".
 - **Hover actions** (inline-end, replacing the icons and time while hovered): Archive, Delete, Mark read/unread, Flag. These are 28 px icon buttons with tooltips.
-- **Context menu:** Reply, Reply all, Forward, Mark as read/unread, Flag ▸, Categorize ▸, Move to ▸, Archive, Delete, "Ask AI about this", "Summarize", Open in new window, View source (headers).
+- **Context menu:** Reply, Reply all, Forward, Mark as read/unread, Flag, Categorize (opens the shared `CategoryPicker`), Change label ▸, Mark as done, Move to ▸, Archive, Delete, "Ask AI about this", "Summarize", Open in new window, View source (headers). After Mark as done in a smart view the cursor moves to the next row and the conversation leaves the view until a new message arrives.
 
 #### 7.3.3 List behavior
 
@@ -428,7 +429,7 @@ Reply, Reply all, Forward | Archive, Delete, Move to, Flag, Categorize, Mark unr
   - Remote content blocked (§7.4.3).
   - "This message is from outside your organization" with the External badge, when the setting is on.
   - Display name / address mismatch: "The sender's name looks like {name}, but the address is {address}." (negative tint). Show it when a display name contains an email address different from the sending address.
-- **AI summary block** (§8.2): shown only when a real summary exists. Fixture text is never shown on a real thread.
+- **TriageCard** (§8.2): under the thread header, above the first message card, full reader width, 12 px gap, not sticky; shown only for a real result or an on-demand Summarize control. Fixture text is never shown on a real thread.
 - **Attachments:** image attachments form a 96 px thumbnail strip with a lightbox; files use redesigned `AttachmentTile`s with Save all and Ask AI on the inline-end.
 
 #### 7.4.3 Body (`MailContent`)
@@ -478,7 +479,7 @@ A conversation shows its messages oldest at top, newest at bottom (setting to re
 - **Toolbar:** Bold, Italic, Underline, Strikethrough | Bulleted, Numbered | Outdent, Indent | **paragraph direction RTL/LTR** (explicit override; by default each paragraph's direction is automatic) | Link, Inline image, Attach | **AI menu** (§8.3).
 - **Editor:** TipTap with `--font-content`, `text-content`. Each paragraph gets `dir="auto"` unless overridden. Pasted HTML is sanitized and stripped of fonts and colors except bold, italic, underline, lists, links and simple tables.
 - **Attachments:** drop anywhere on the composer (a full overlay "Drop files to attach" appears on drag). Inline images dropped into the editor are embedded. Over the server's size limit: an inline error on the tile.
-- **Footer:** the **Send** split button (primary) with a menu: Send later… (date-time picker), Send and archive. **Discard** (ghost, asks to confirm if there's content). On the inline-end: the autosave state ("Saved 10:44" / "Saving…" / "Offline, will save when connected") and the privacy badge when AI is used (§8.4).
+- **Footer:** the **Send** split button (primary) with a menu: Send later… (date-time picker), Send and archive. **Discard** (ghost, asks to confirm if there's content). On the inline-end: the autosave state ("Saved 10:44" / "Saving…" / "Offline, will save when connected") and the provider chip when AI is used (§8.4).
 - **Pre-send checks:** a short blocking dialog when the subject is empty, when an attachment is mentioned ("attached", "پیوست") but none is attached, or when there are External recipients and the setting "Warn before sending outside the organization" is on.
 - **Undo send:** after sending, a toast "Sending… Undo" for 5 seconds (configurable 0–30 s); the outbox holds the message until then.
 
@@ -522,12 +523,13 @@ Inline replies open at the bottom of the conversation with the same layout minus
 
 - **Header:** title, `ModelPicker` (shows provider and model, with the privacy mode icon), **New chat** (⌘⇧N in the panel), **History** (opens a list of past chats with search, grouped by date, each with Rename/Delete).
 - **Thread:** follows the extension's patterns (§6.3). Streaming text uses `aria-live="polite"` with the "complete message" being announced when finished, not every token.
-- **Composer:** an auto-growing textarea (1–8 lines), Enter to send, ⇧Enter for a new line, a **Stop** button while streaming. Above it, **context chips** show what is attached: "This email", "3 selected messages", "Selection", "Attachment: budget.xlsx". Each chip can be removed. The default is to attach the currently open message (setting).
-- **Footer line:** the `ContextMeter` and the `PrivacyBadge`.
+- **Composer:** an auto-growing textarea (1–8 lines), Enter to send, ⇧Enter for a new line, a **Stop** button while streaming. Above it sits `AgentContextTray`: 24 px chips with kind icons, `<bdi>` labels and 24 × 24 remove buttons. Auto chips ("This email" or "{n} selected", dashed border) update live and can be pinned; manual chips have a solid border. Removal of an auto chip sticks for the current selection. An unchanged conversation already attached in this chat shows muted as "In chat" and is not attached again. More than 5 selected conversations attach as an index ("{n} selected · titles only"). A ＋ button, typing `@`, or dropping message rows on the panel opens the `ContextPicker` (Mail 5, People 5, Events 5) or adds chips. The tray shows 3 chips then "+N", enforces at most 8 items, and unavailable items are struck through and skipped on send. Nothing is sent until Send; sent chips freeze read-only above the user message.
+- **Footer line:** the `ContextMeter` and the `ProviderChip`.
 - **Empty state:** the 64 px AI disc (`surface-ai-secondary` with a `content-ai-primary` Sparkles icon), "Ask about your mail", and suggestion chips that change with context:
-  - A message is open: Summarize this, Draft a reply, Translate this email (fa↔en), Find related mail.
+  - A selection is attached: Compare these, Summarize these, Which of these need a reply?.
+  - A message is open or context is attached: Summarize this, Draft a reply, Translate this email, Find related mail.
   - Nothing open: Summarize unread, What needs my reply?, What's on my calendar today?, Find attachments from last week.
-- **No AI configured:** a "Set up AI" card instead of the composer, with the privacy mode choice and a button to Settings → AI.
+- **No AI configured:** the existing provider setup path in Settings → AI; model disclosure follows the code's `ProviderChip` (D15), with no separate privacy modes.
 - **Full-screen Agent view** (rail item): the same thread centered at max 760 px, with the history list as a left column (240 px).
 
 ### 7.8 Calendar
@@ -576,9 +578,11 @@ A full-screen view with a section list on the inline-start (220 px) and content 
 | Accounts | Each account: status, server, sign-in method, sync window, signature, "Remove local data", "Remove account". Add account |
 | Appearance | Theme, language, calendar (Auto/Jalali/Gregorian), digits (Auto/Persian/Latin), density, reading pane position, conversation view, rich mail in dark mode (experimental) |
 | Mail | Mark as read (immediately / after N seconds / never), external-sender warnings, undo send delay, default reply (Reply / Reply all), open composer in window, remote content (allowed senders list) |
+| Categories | Category rows with color swatches, read-only name (rename not supported), AI hint (up to 300 chars), "AI may suggest this" switch, item count, Show messages/Delete, inline New category, uncatalogued names with "Add to my categories", and a bulk Review AI suggestions dialog; local-only color notice when the master list is not writable |
+| Rules | Inbox rules from Outlook: name, conditions/actions text, enabled switch with Saved, Delete with confirmation, empty state; rules are created only through the assistant's always-ask approval, named "Mail Agent · …" |
 | Notifications | Desktop notifications on/off, show preview (on / sender only / nothing), per folder, sounds, do-not-disturb hours |
 | AI | Privacy mode, providers (the provider UX from PLAN.md §5.4, adapted), default model, model per feature (summaries, compose, triage), budgets (monthly cost cap) |
-| Agent | Global instructions, memory (list of remembered facts, each editable and deletable), skills, triage on/off, summaries (auto for long threads / on request) |
+| Agent | Triage card first (Triage model picker with None = off and no fallback, consent dialog naming host/model and data leaving the computer, backfill step with counts, status line, summary language, categories suggest/auto, overdue days, list summary/all labels switches, daily limit readout, pause, backfill/re-run, clear all results), then global instructions, memory, skills, summaries |
 | Policies & automations | Policies table, links to Automations |
 | Privacy & activity | Data shared with providers (explanation), local data size and cache window, "Remove all local data", the Activity log (§7.12), crash reports opt-in |
 | Integrations (MCP) | MCP servers we connect to (name, command or URL, tools allowlist, "can send data out" flag); the MCP server we expose (off by default, how to connect, which clients are paired) |
@@ -609,12 +613,14 @@ Every block written by a model, outside the agent chat itself, uses `AiBlock`:
 
 Inside the composer, AI-inserted text is temporarily highlighted with `surface-ai-secondary` until the user edits or accepts it (Tab accepts, Esc rejects for ghost text).
 
-### 8.2 Summaries
+### 8.2 Summaries and AI triage card
 
-- In the reader, between the header and the body. Collapsed by default to a "✨ Summarize" button; expanded automatically for conversations with more than 4 messages or bodies over 1,500 words when "auto" is on.
-- Content: up to 5 bullets, then a line "Action needed: …" if any, and **source chips** (one `MailRefChip` per message used) so each claim can be checked.
-- While generating: an `AiBlock` with three skeleton lines and a Stop button.
-- Cached per conversation and change key; a newer message in the thread shows "Summary is out of date · Update".
+- `TriageCard` sits under the thread header and above the first message card. It is an `aside` labelled "AI summary", built on the `surface-ai-secondary` / `content-ai-primary` / `border-ai` tokens.
+- A summary is produced only when the thread needs one (more than 1,200 unique characters, 4+ messages, a budget reduction, or a forced Summarize); short threads get a compact card with the label, categories, reason/action needed and actions, and a quiet Summarize text button. The model schema itself omits `summary` for short threads.
+- Card content: 24 px label pill button opening Change label (seven labels plus "Use the AI's label" when overridden; Mark as done is separate), applied category chips and suggested chips with Accept/Dismiss, the plain-text summary (per-block `dir`), an "Action needed: …" line when present, up to three probable action chips with plain-text hints under them, and "AI can make mistakes. Check important details.".
+- Expanded by default for Needs reply, Waiting reply and Needs action; collapsed to one line for FYI, Newsletter, Notification and Done; Done shows Reopen. On-demand states: pending skeletons + "Reading the conversation…", failed negative-tint row with Try again and Details, off/too old single button ("Summarize" or "Choose a triage model" when no model is chosen), stale banner "Summary is out of date · Update" only when no refresh is queued.
+- Probable action chips follow §10.9: busy spinner and 600 ms double-click guard, open the agent panel in a new chat (deduplicated for 30 minutes per conversation+kind), send the fixed localized prompt with the conversation attached and the triage hint inside the untrusted context block, then run normally; writes still wait in the approval window.
+- Results use the stored fingerprint: reading, flagging or categorizing does not invalidate; a new, deleted or moved message does. Stale results keep the old label until refreshed.
 
 ### 8.3 Compose assistance
 
@@ -623,25 +629,17 @@ Inside the composer, AI-inserted text is temporarily highlighted with `surface-a
 - **Ghost text:** inline completion in `content-default-tertiary` after a 600 ms pause. Tab accepts, Esc dismisses. Off by default; enabled per setting, and only when the privacy mode allows (§8.4).
 - **Selection in the reader:** a floating "✨ Ask AI" button above the selection opens a mini menu: Explain, Translate, Reply to this part, Ask a question.
 
-### 8.4 Privacy indicator
+### 8.4 Provider disclosure (matches the code)
 
-The `PrivacyBadge` appears in the agent panel footer, in the composer footer when AI was used, and in the AI summary header:
+There are no privacy modes in the product (the code deliberately removed them). The `ProviderChip` names the destination and whether data stays on this computer ("Runs on this computer" or "Sends to {host}"), and its "What leaves this computer?" popover says that chat, instructions and mailbox data read by the assistant go to the selected provider, with secrets hidden by a best-effort filter when `hideSecrets` is on (or sent unchanged when off). The triage consent dialog uses the same wording. See ADR 0009 for triage consent.
 
-| Mode | Look |
-|---|---|
-| Local only | `HardDrive` icon, label "Local only", `surface-positive-secondary` / `content-positive-on-secondary` |
-| Cloud, redacted | `Cloud` icon, "{Provider} · redacted", `surface-default-secondary` / `content-default-secondary` |
-| Cloud | `Cloud` icon, "{Provider}", `surface-warning-secondary` / `content-warning-on-secondary` |
+### 8.5 Triage and smart views
 
-Clicking the badge opens a popover: "What is sent?" with one or two sentences for the current mode and a link to Settings → AI.
+Triage labels conversations, not single messages, using the entire thread. The seven labels are Needs reply, Waiting reply, Needs action, FYI, Newsletter, Notification and Done (`vip` remains only for type compatibility and is never produced). Each label maps to an icon and pill in §10.1 of the plan; the row shows the label as described in §7.3.2 and hovering shows the reason prefixed "AI · ". Deterministic guards coerce impossible labels from who wrote last. The reader card lets the user override the label (persisted until a new message arrives, recorded as feedback), mark Done/Reopen, regenerate, and accept or dismiss suggested categories. Focused = untriaged + Needs reply + Waiting reply + Needs action; Other = FYI + Newsletter + Notification + Done. A waiting-reply conversation becomes Overdue locally when my last message is older than the configured days, changing the pill to the warning tone and enabling Draft a follow-up. Triage never moves mail; "Apply automatically" (off by default) only adds names from the user's list, is capped and logged. Triage is off until the user chooses a triage model in Settings → Agent → Triage; there is no fallback to the assistant's model.
 
-### 8.5 Triage
+### 8.6 Ask your mailbox and citations
 
-When on, each message gets one label: Needs reply, FYI, Newsletter, Notification, VIP (an `AI` pill style variant with the label). Hovering shows the reason ("Sara asks you a question about the budget."). The row context menu has "Change label ▸" (the correction trains future triage). The Focused tab contains Needs reply and VIP; Other contains the rest. Triage never moves mail between folders unless an automation with a policy allows it.
-
-### 8.6 Ask your mailbox
-
-Questions from search ("Ask AI instead") or the agent panel that need retrieval show the answer with **numbered citations** [1] [2] linked to `MailRefChip`s listed under the answer ("Sources"). A citation hover shows the quoted passage. If nothing relevant is found, the agent says so; the UI never shows a made-up citation chip (chips are built only from tool results).
+Assistant text may cite with `[[m3]]`, `[[p1]]`, `[[e2]]`, `[[d1]]` (mail, person, event, saved draft). Tokens inside code spans/blocks stay literal. Known refs render inline as 22 px `CitationChip`s (mail: mail icon, sender first name `·` subject truncated at 160 px; person: 16 px avatar + name; event: calendar icon + title + short time; draft: pen icon + subject with Open draft in the hover card). Hover and keyboard focus open a hover card with display details. Clicks run `resolve_refs` first: mail opens the conversation in its current folder (⌘/Ctrl-click opens its own window), person opens `/people/{email}`, event opens the calendar week deep link with the details popover, draft opens the composer; a gone item shows "This message is no longer in your mailbox." and marks the chip unavailable. Unknown refs (not produced by tools or context in this chat) render as muted literal text, never as a chip. While streaming, a trailing unterminated `[[…` token is hidden. When an assistant message cites three or more distinct refs, a collapsed "Sources (n)" disclosure lists the chips in first-citation order. This refines the earlier numbered-citation design.
 
 ---
 
@@ -772,12 +770,14 @@ Single-key shortcuts are on by default and are ignored while typing in a field. 
 | Select | `x` |
 | Mark read / unread | ⇧I / ⇧U |
 | Flag | `s` |
-| Move to… / Categorize… | `v` / `l` |
+| Move to… / Categorize | `v` / `l` |
+| Mark done / Change label | `d` / `⇧L` |
+| Add agent context | `⌘⇧K` |
 | Toggle agent panel | ⌘J |
 | Ask AI about the current message | ⌘⇧J |
 | Send (composer) | ⌘Enter |
 | Approve / Deny (approval window) | ⌘Enter / Esc |
-| Go to Inbox / Drafts / Sent / Calendar / People | `g` then `i` / `d` / `t` / `c` / `p` |
+| Go to Inbox / Needs reply / Waiting reply / Drafts / Sent / Calendar / People | `g` then `i` / `n` / `w` / `d` / `t` / `c` / `p` |
 | Switch views | ⌘1 Mail, ⌘2 Calendar, ⌘3 People, ⌘4 Tasks, ⌘5 Agent |
 | Settings | ⌘, |
 | Shortcut help | `?` |
@@ -788,7 +788,7 @@ Physical keys, not characters: single-key shortcuts use `event.code` (for exampl
 
 ### 11.2 Command palette
 
-A shadcn `Command` dialog, 640 px wide, at 20% from the top. Groups: **Actions** (everything in §11.1, with their shortcuts shown), **Go to** (folders, views, settings sections), **People**, **Messages** (top 5 local matches), and a last item **"Ask AI: {typed text}"**. Fuzzy matching on normalized text (Persian letter and digit folding, as in PLAN.md §4.2).
+A shadcn `Command` dialog, 640 px wide, at 20% from the top. Groups: **Actions** (everything in §11.1, with their shortcuts shown, plus Pause/Resume triage, Re-run triage on this conversation, Manage categories, New category), **Go to** (folders, smart views, views, settings sections), **People**, **Messages** (top 5 local matches), and a last item **"Ask AI: {typed text}"**. Fuzzy matching on normalized text (Persian letter and digit folding, as in PLAN.md §4.2).
 
 ---
 
@@ -894,7 +894,7 @@ apps/desktop/ui/src/
 │  ├─ shell/      # rail, sidebar, splitters, banners, status line, command palette
 │  ├─ mail/       # §6.2
 │  ├─ composer/   # editor, recipient field, AI menu, attachments
-│  ├─ ai/         # §6.3, AiBlock, PrivacyBadge
+│  ├─ ai/         # §6.3, AiBlock, ProviderChip
 │  ├─ approval/   # approval window app (separate entry, §16.3)
 │  ├─ calendar/   # grid, event block, editor, mini month
 │  ├─ people/  tasks/  automations/  settings/  onboarding/
@@ -935,7 +935,7 @@ The approval window is a **separate Vite entry** (`approval.html` → `src/compo
 | S (scaffold) | Tokens, fonts, i18n, theme switching, the shell skeleton (rail, sidebar, empty list, empty reader), gallery route, browser dev mode |
 | D1 | Onboarding steps 1–3, folder sidebar, message list (rows, selection, virtualization), reader with `MailBodyFrame`, attachments, banners for sign-in and certificate errors |
 | D2 | Search, filters, sync status line, offline states, notifications, tray, compact density |
-| D3 | Agent panel, tool lines, `AiBlock`, privacy badge, approval window, activity log, onboarding steps 4–5, AI settings |
+| D3 | Agent panel, tool lines, `AiBlock`, provider chip, approval window, activity log, onboarding steps 4–5, AI settings |
 | D4 | Composer (window and inline), recipient field, context menus and drag and drop, calendar views and event editor, meeting card, people, tasks, mail settings |
 | D5 | Summaries, compose assistance, ghost text, triage labels and Focused/Other, Ask your mailbox citations |
 | D6 | Automations (list, editor, dry run, run history), policies, MCP settings |

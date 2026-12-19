@@ -26,6 +26,7 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod intel;
 mod key;
 mod migrations;
 mod model;
@@ -36,6 +37,10 @@ mod store;
 mod sync;
 
 pub use error::{StoreError, StoreResult};
+pub use intel::{
+    CategoryMeta, NewTriageFeedback, TriageActionEntry, TriageCategoryEntry, TriageFeedbackRecord,
+    TriageQueueEntry, TriageResultRecord, TriageUsageRecord,
+};
 pub use key::StoreKey;
 pub use model::{
     AttachmentRecord, FolderRecord, ItemRecord, MeetingIdentity, MessageBody, Participant,

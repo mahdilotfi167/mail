@@ -1,6 +1,7 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { mailCommand } from '@/api/client';
 import type {
+  AgentSendContext,
   AgentThread,
   CalendarEvent,
   ComposerDraft,
@@ -16,6 +17,9 @@ export const queryKeys = {
   bootstrap: ['bootstrap'] as const,
   conversations: (accountId: string, folderId: string, filterKey: string) =>
     ['conversations', accountId, folderId, filterKey] as const,
+  categories: (accountId: string) => ['categories', accountId] as const,
+  triageStatus: ['triage-status'] as const,
+  inboxRules: (accountId: string) => ['inbox-rules', accountId] as const,
   conversation: (accountId: string, conversationId: string) =>
     ['conversation', accountId, conversationId] as const,
   search: (accountId: string, query: string) => ['search', accountId, query] as const,
@@ -40,6 +44,8 @@ export function useConversations(
     sort?: ConversationSort;
     focused?: 'focused' | 'other';
     query?: string;
+    smartView?: Extract<MailRequest, { op: 'list_conversations' }>['smartView'];
+    category?: string;
     enabled?: boolean;
   } = {},
 ) {
@@ -55,6 +61,8 @@ export function useConversations(
         sort: options.sort,
         focused: options.focused,
         query: options.query,
+        smartView: options.smartView,
+        category: options.category,
       }),
     enabled: options.enabled ?? true,
     staleTime: 15_000,
@@ -69,6 +77,8 @@ export function useInfiniteConversations(
     sort?: ConversationSort;
     focused?: 'focused' | 'other';
     query?: string;
+    smartView?: Extract<MailRequest, { op: 'list_conversations' }>['smartView'];
+    category?: string;
     enabled?: boolean;
     limit?: number;
     unifiedAccountIds?: string[];
@@ -79,7 +89,7 @@ export function useInfiniteConversations(
     queryKey: [...queryKeys.conversations(accountId, folderId, filterKey), 'infinite'],
     initialPageParam: 0,
     queryFn: async ({ pageParam }) => {
-      if (folderId === 'f-unified' && options.unifiedAccountIds?.length) {
+      if (folderId === 'f-unified' && options.unifiedAccountIds?.length && !options.smartView && !options.category) {
         const responses = await Promise.all(
           options.unifiedAccountIds.map((id) =>
             mailCommand('list_conversations', {
@@ -107,6 +117,8 @@ export function useInfiniteConversations(
         sort: options.sort,
         focused: options.focused,
         query: options.query,
+        smartView: options.smartView,
+        category: options.category,
       });
     },
     getNextPageParam: (lastPage, pages) =>
@@ -232,9 +244,9 @@ export function useMessageActions() {
       onSuccess: () => invalidate([['conversations'], ['conversation'], ['bootstrap']]),
     }),
     categorize: useMutation({
-      mutationFn: (input: { accountId: string; ids: string[]; add?: any[]; remove?: any[] }) =>
+      mutationFn: (input: { accountId: string; ids: string[]; add?: string[]; remove?: string[]; source?: 'user' | 'triage-accept' }) =>
         mailCommand('categorize_messages', input),
-      onSuccess: () => invalidate([['conversations'], ['conversation']]),
+      onSuccess: () => invalidate([['conversations'], ['conversation'], ['bootstrap']]),
     }),
   };
 }
@@ -294,7 +306,7 @@ export function useAgentActions() {
   const invalidate = useInvalidate();
   return {
     send: useMutation({
-      mutationFn: (input: { threadId?: string; text: string; context?: { messageIds?: string[] } }) =>
+      mutationFn: (input: { threadId?: string; text: string; context?: AgentSendContext }) =>
         mailCommand('agent_send', input),
       onSuccess: () => invalidate([['agent'], ['bootstrap']]),
     }),
@@ -304,6 +316,46 @@ export function useAgentActions() {
     }),
     stop: useMutation({ mutationFn: (threadId: string) => mailCommand('agent_stop', { threadId }) }),
   };
+}
+
+export function useCategories(accountId: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.categories(accountId),
+    queryFn: () => mailCommand('list_categories', { accountId }),
+    enabled: Boolean(accountId) && enabled,
+    staleTime: 10_000,
+  });
+}
+
+export function useTriageStatus() {
+  return useQuery({
+    queryKey: queryKeys.triageStatus,
+    queryFn: () => mailCommand('triage_status', {}),
+    staleTime: 5_000,
+  });
+}
+
+export function useInboxRules(accountId: string) {
+  return useQuery({
+    queryKey: queryKeys.inboxRules(accountId),
+    queryFn: () => mailCommand('list_inbox_rules', { accountId }),
+    staleTime: 5_000,
+  });
+}
+
+export function useCategoryActions(accountId: string) {
+  const client = useQueryClient();
+  const refresh = () => {
+    void client.invalidateQueries({ queryKey: queryKeys.categories(accountId) });
+    void client.invalidateQueries({ queryKey: ['bootstrap'] });
+    void client.invalidateQueries({ queryKey: ['conversations'] });
+    void client.invalidateQueries({ queryKey: ['conversation'] });
+  };
+  const remove = useMutation({
+    mutationFn: (name: string) => mailCommand('delete_category', { accountId, name }),
+    onSuccess: refresh,
+  });
+  return { remove, refresh };
 }
 
 export function useSettingsMutation() {

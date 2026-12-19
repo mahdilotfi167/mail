@@ -8,6 +8,8 @@ mod notify;
 mod runtime;
 #[cfg(feature = "app-runtime")]
 mod sync_bridge;
+#[cfg(feature = "app-runtime")]
+mod triage_bridge;
 mod tray;
 
 use tauri::Manager;
@@ -70,6 +72,11 @@ pub fn run() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     sync_bridge::run(bridge, handle).await;
+                });
+                let triage_bridge_state = app.state::<runtime::RuntimeState>().inner().clone();
+                let triage_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    triage_bridge::run(triage_bridge_state, triage_handle).await;
                 });
             }
             tauri::async_runtime::spawn(async move {

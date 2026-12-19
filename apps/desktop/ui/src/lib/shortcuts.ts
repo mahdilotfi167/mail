@@ -39,6 +39,10 @@ export const shortcuts: Shortcut[] = [
   { id: 'mark-unread', labelKey: 'Mark unread', keys: ['Shift+KeyU'], outlookKeys: ['Mod+KeyU'], group: 'Actions', context: ['list', 'reader'] },
   { id: 'flag', labelKey: 'Flag', keys: ['KeyS'], outlookKeys: ['Insert'], group: 'Actions', context: ['list', 'reader'] },
   { id: 'move', labelKey: 'Move to…', keys: ['KeyV'], outlookKeys: ['Mod+Shift+KeyV'], group: 'Actions', context: ['list', 'reader'] },
+  { id: 'categorize', labelKey: 'Categorize', keys: ['KeyL'], group: 'Actions', context: ['list', 'reader'] },
+  { id: 'mark-done', labelKey: 'Mark as done', keys: ['KeyD'], group: 'Actions', context: ['list', 'reader'] },
+  { id: 'change-label', labelKey: 'Change label', keys: ['Shift+KeyL'], group: 'Actions', context: ['list', 'reader'] },
+  { id: 'agent-add-context', labelKey: 'Add context', keys: ['Mod+Shift+KeyK'], group: 'Actions', context: ['agent'] },
   { id: 'new-message', labelKey: 'New message', keys: ['Mod+KeyN', 'KeyC'], outlookKeys: ['Mod+KeyN'], group: 'Actions', context: ['list', 'reader', 'global'] },
 
   { id: 'command-palette', labelKey: 'Command palette', keys: ['Mod+KeyK'], group: 'Actions', context: ['global'] },
@@ -57,6 +61,8 @@ export const shortcuts: Shortcut[] = [
   { id: 'zoom-reset', labelKey: 'Zoom reset', keys: ['Mod+Digit0'], group: 'View', context: ['reader'] },
 
   { id: 'go-inbox', labelKey: 'Inbox', keys: ['KeyG KeyI'], group: 'Go to', context: ['global', 'list', 'reader'] },
+  { id: 'go-needs-reply', labelKey: 'Needs reply', keys: ['KeyG KeyN'], group: 'Go to', context: ['global', 'list', 'reader'] },
+  { id: 'go-waiting-reply', labelKey: 'Waiting reply', keys: ['KeyG KeyW'], group: 'Go to', context: ['global', 'list', 'reader'] },
   { id: 'go-drafts', labelKey: 'Drafts', keys: ['KeyG KeyD'], group: 'Go to', context: ['global', 'list', 'reader'] },
   { id: 'go-sent', labelKey: 'Sent', keys: ['KeyG KeyT'], group: 'Go to', context: ['global', 'list', 'reader'] },
   { id: 'go-calendar', labelKey: 'Calendar', keys: ['KeyG KeyC', 'Mod+Digit2'], group: 'Go to', context: ['global', 'list', 'reader'] },

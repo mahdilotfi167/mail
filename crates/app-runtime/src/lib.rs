@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use agent_api::{
@@ -12,7 +12,7 @@ use agent_api::{
 };
 use agent_service::{
     ActivityQuery, AgentSendContext, AgentSendRequest, AgentService, AgentServiceConfig,
-    MemoryThreadDirectory, ThreadDirectory,
+    ThreadDirectory,
 };
 use mail_agent::{MemoryAudit, SqliteConversationStore};
 use mail_agent_engine_native::NativeEngine;
@@ -27,9 +27,11 @@ use tokio::sync::Mutex;
 
 mod account;
 pub mod agent_bridge;
+mod agent_context;
 pub mod agent_service;
 mod attachments;
 pub mod calendar;
+pub mod categories;
 pub mod composer;
 mod folders;
 pub mod mailbox_settings;
@@ -40,9 +42,10 @@ mod providers;
 pub mod scheduler;
 mod settings;
 mod stream;
-mod synclog;
 #[allow(dead_code)]
 mod sync;
+mod synclog;
+pub mod triage_service;
 #[allow(dead_code)]
 mod writes;
 
@@ -148,6 +151,8 @@ enum Request {
         add: Vec<String>,
         #[serde(default)]
         remove: Vec<String>,
+        #[serde(default)]
+        source: Option<String>,
     },
     ToggleFlag {
         account_id: String,
@@ -252,14 +257,85 @@ enum Request {
     },
     ListConversations {
         account_id: String,
-        folder_id: String,
+        #[serde(default)]
+        folder_id: Option<String>,
         offset: Option<u32>,
         limit: Option<u32>,
         query: Option<String>,
         filter: Option<Value>,
         sort: Option<Value>,
-        focused: Option<bool>,
+        focused: Option<Value>,
+        #[serde(default)]
+        smart_view: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
     },
+    ListCategories {
+        account_id: String,
+    },
+    SaveCategory {
+        account_id: String,
+        name: String,
+        color: String,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        ai_enabled: Option<bool>,
+    },
+    DeleteCategory {
+        account_id: String,
+        name: String,
+    },
+    TriageStatus {},
+    TriageSetModel {
+        #[serde(default)]
+        provider: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        context_window: Option<u32>,
+        #[serde(default)]
+        consent_host: Option<String>,
+    },
+    TriageRun {
+        account_id: String,
+        conversation_id: String,
+        #[serde(default)]
+        force_summary: Option<bool>,
+    },
+    TriageSetView {
+        conversation_id: String,
+        view: Option<String>,
+    },
+    TriageMarkDone {
+        conversation_id: String,
+        done: bool,
+    },
+    TriageCategory {
+        conversation_id: String,
+        name: String,
+        decision: String,
+    },
+    TriageBackfillEstimate {
+        days: u32,
+    },
+    TriageBackfill {
+        days: u32,
+    },
+    TriageClear {
+        account_id: String,
+    },
+    ResolveRefs {
+        account_id: String,
+        refs: Vec<ResolveRefItem>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ResolveRefItem {
+    kind: String,
+    id: String,
 }
 
 pub struct Runtime {
@@ -267,6 +343,10 @@ pub struct Runtime {
     mailbox: Arc<Mutex<Option<Arc<Mailbox>>>>,
     /// One coordinator per connected account. Replaced atomically on connect.
     sync: Mutex<Option<SyncRuntime>>,
+    triage: Arc<triage_service::TriageShared>,
+    triage_worker: Mutex<Option<TriageWorker>>,
+    categories_cache: Mutex<Option<categories::CategoriesSnapshot>>,
+    agent_streaming: Arc<AtomicUsize>,
     /// The runtime is shared so a long turn never holds this lock.
     agent: Mutex<Option<Arc<AgentRuntime>>>,
     live: Arc<agent_service::LiveRelay>,
@@ -276,11 +356,11 @@ pub struct Runtime {
     /// the first answer already reflects a restored account.
     restored: tokio::sync::watch::Sender<bool>,
     secrets: Arc<dyn SecretStore>,
-    providers: Mutex<providers::ModelRegistry>,
+    providers: Arc<Mutex<providers::ModelRegistry>>,
     provider_auth: providers::ProviderAuth,
     hide_secrets: Arc<AtomicBool>,
     redaction_stats: Arc<RedactionStats>,
-    preferences: Mutex<Value>,
+    preferences: Arc<Mutex<Value>>,
     /// True while any app window has focus. The scheduler uses it for cadence.
     app_active: Arc<std::sync::atomic::AtomicBool>,
     /// UNIX milliseconds when this process opened its runtime. Notifications
@@ -293,6 +373,12 @@ pub struct Runtime {
 struct SyncRuntime {
     coordinator: SyncCoordinator,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+struct TriageWorker {
+    account_id: String,
+    cancel: tokio_util::sync::CancellationToken,
+    handle: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for SyncRuntime {
@@ -380,7 +466,7 @@ impl AgentKind {
     }
 }
 
-struct Mailbox {
+pub(crate) struct Mailbox {
     id: String,
     inbox_id: String,
     endpoint: String,
@@ -514,6 +600,110 @@ impl agent_bridge::DraftSink for MailboxDraftSink {
             change_key: saved.change_key.map(|key| key.0),
         })
     }
+
+    async fn save_response_draft(
+        &self,
+        account: &agent_api::AccountId,
+        source_id: &str,
+        kind: mail_agent_ews::MessageResponseKind,
+        mut message: mail_agent_ews::NewMessage,
+    ) -> Result<agent_bridge::SavedDraft, agent_bridge::DraftSinkError> {
+        let state = self
+            .mailbox
+            .lock()
+            .await
+            .clone()
+            .filter(|state| state.id == account.as_str())
+            .ok_or_else(|| agent_bridge::DraftSinkError::definite("Mailbox is not connected"))?;
+        let saved = {
+            let mut client = state.client.lock().await;
+            let source = client
+                .get_compose_message(&mail_agent_ews::ItemId::new(source_id))
+                .await
+                .map_err(|_| {
+                    agent_bridge::DraftSinkError::definite(
+                        "The original message could not be loaded",
+                    )
+                })?;
+            crate::composer::validate_response_source(&source, kind).map_err(|_| {
+                agent_bridge::DraftSinkError::definite(
+                    "This message cannot be replied to or forwarded",
+                )
+            })?;
+            if message.subject.trim().is_empty()
+                && let Some(subject) = source.item.subject.as_deref()
+            {
+                let trimmed = subject.trim();
+                let prefix = match kind {
+                    mail_agent_ews::MessageResponseKind::Forward => "FW: ",
+                    _ => "RE: ",
+                };
+                let has_prefix = trimmed
+                    .to_ascii_lowercase()
+                    .starts_with(&prefix.to_ascii_lowercase());
+                message.subject = if has_prefix {
+                    trimmed.to_owned()
+                } else {
+                    format!("{prefix}{trimmed}")
+                };
+            }
+            match kind {
+                mail_agent_ews::MessageResponseKind::Reply => {
+                    if message.to.is_empty()
+                        && let Some(from) = source.item.from.clone()
+                    {
+                        message.to.push(from);
+                    }
+                }
+                mail_agent_ews::MessageResponseKind::ReplyAll => {
+                    if message.to.is_empty() {
+                        let own = state.email.trim().to_ascii_lowercase();
+                        let mut seen = std::collections::HashSet::new();
+                        for mailbox in source
+                            .item
+                            .from
+                            .iter()
+                            .chain(source.item.to.iter())
+                            .chain(source.item.cc.iter())
+                        {
+                            let address = mailbox.address.as_deref().unwrap_or_default();
+                            if address.is_empty()
+                                || address.eq_ignore_ascii_case(&own)
+                                || !seen.insert(address.to_ascii_lowercase())
+                            {
+                                continue;
+                            }
+                            message.to.push(mailbox.clone());
+                        }
+                    }
+                }
+                mail_agent_ews::MessageResponseKind::Forward => {
+                    if message.to.is_empty() && message.cc.is_empty() {
+                        return Err(agent_bridge::DraftSinkError::definite(
+                            "Add at least one recipient to forward this message",
+                        ));
+                    }
+                }
+            }
+            client
+                .save_message_response(&source.item.id, kind, &message)
+                .await
+                .map_err(|error| {
+                    if error.may_have_succeeded() {
+                        agent_bridge::DraftSinkError::ambiguous("Check Drafts before trying again")
+                    } else {
+                        agent_bridge::DraftSinkError::definite("Exchange rejected the draft")
+                    }
+                })?
+        };
+        if let Some(sync) = &self.sync {
+            let _ = sync.request(SyncRequest::All).await;
+        }
+        Ok(agent_bridge::SavedDraft {
+            draft_id: saved.id,
+            change_key: saved.change_key.map(|key| key.0),
+        })
+    }
 }
 
 /// Local-first reads fetch and sanitize a body only when the cache misses.
@@ -587,15 +777,40 @@ fn build_agent(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let audit: Arc<dyn AuditSink> = Arc::new(MemoryAudit::new(clock.clone()));
     let conversations: Arc<dyn ConversationStore> = agent_store.clone();
-    let approvals: Arc<dyn ApprovalStore> = agent_store;
+    let approvals: Arc<dyn ApprovalStore> = agent_store.clone();
     let reads: Arc<dyn mail_agent::MailReadProvider> = Arc::new(
-        agent_bridge::LocalMailReads::new(store).with_body_fetcher(Arc::new(MailboxBodyFetcher {
-            account_id: account_id.to_owned(),
-            mailbox: mailbox.clone(),
-        })),
+        agent_bridge::LocalMailReads::new(store)
+            .with_body_fetcher(Arc::new(MailboxBodyFetcher {
+                account_id: account_id.to_owned(),
+                mailbox: mailbox.clone(),
+            }))
+            .with_context_fetcher(Arc::new(agent_context::RuntimeContextFetcher {
+                mailbox: mailbox.clone(),
+                account_id: account_id.to_owned(),
+            })),
     );
-    let draft_sink: Arc<dyn agent_bridge::DraftSink> = Arc::new(MailboxDraftSink { mailbox, sync });
-    let threads: Arc<dyn ThreadDirectory> = Arc::new(MemoryThreadDirectory::new());
+    let draft_sink: Arc<dyn agent_bridge::DraftSink> = Arc::new(MailboxDraftSink {
+        mailbox: mailbox.clone(),
+        sync,
+    });
+    let event_sink: Arc<dyn agent_bridge::EventSink> = Arc::new(agent_context::RuntimeEventSink {
+        mailbox: mailbox.clone(),
+        account_id: account_id.to_owned(),
+    });
+    let rule_backend: Arc<dyn agent_bridge::RuleBackend> =
+        Arc::new(agent_context::RuntimeRuleBackend {
+            mailbox: mailbox.clone(),
+            account_id: account_id.to_owned(),
+            account_email: account_email.to_owned(),
+            agent_store: agent_store.clone(),
+        });
+    let context_resolver: Arc<dyn agent_service::ContextResolver> =
+        Arc::new(agent_context::RuntimeContextResolver {
+            mailbox: mailbox.clone(),
+            account_id: account_id.to_owned(),
+            account_email: account_email.to_owned(),
+        });
+    let threads: Arc<dyn ThreadDirectory> = Arc::new(SqliteThreadDirectory { store: agent_store });
     let engine: Arc<dyn AgentEngine> = Arc::new(NativeEngine::new());
 
     // Hide secrets at the one choke point every model call passes through.
@@ -623,11 +838,57 @@ fn build_agent(
     config.approval_actor_label = "desktop-approval-window".to_owned();
     config.redaction_stats = Some(redaction_stats);
     config.live = Some(live);
+    config.context_resolver = Some(context_resolver);
+    config.event_sink = Some(event_sink);
+    config.rule_backend = Some(rule_backend);
 
     Ok(Arc::new(AgentRuntime {
         service: AgentService::new(config),
         kind: std::sync::Mutex::new(kind),
     }))
+}
+
+struct SqliteThreadDirectory {
+    store: Arc<SqliteConversationStore>,
+}
+
+#[async_trait::async_trait]
+impl ThreadDirectory for SqliteThreadDirectory {
+    async fn list(&self) -> Result<Vec<agent_service::ThreadRecord>, agent_api::StoreError> {
+        Ok(self
+            .store
+            .list_thread_records()
+            .map_err(|_| agent_api::StoreError::Other("thread index unavailable".to_owned()))?
+            .into_iter()
+            .map(|(id, created_at_ms)| agent_service::ThreadRecord {
+                id: agent_api::ThreadId::parse(id),
+                created_at_ms,
+            })
+            .collect())
+    }
+
+    async fn get(
+        &self,
+        thread: &agent_api::ThreadId,
+    ) -> Result<Option<agent_service::ThreadRecord>, agent_api::StoreError> {
+        Ok(self
+            .store
+            .get_thread_record(thread.as_str())
+            .map_err(|_| agent_api::StoreError::Other("thread index unavailable".to_owned()))?
+            .map(|created_at_ms| agent_service::ThreadRecord {
+                id: thread.clone(),
+                created_at_ms,
+            }))
+    }
+
+    async fn register(
+        &self,
+        record: agent_service::ThreadRecord,
+    ) -> Result<(), agent_api::StoreError> {
+        self.store
+            .register_thread_record(record.id.as_str(), record.created_at_ms)
+            .map_err(|_| agent_api::StoreError::Other("thread index unavailable".to_owned()))
+    }
 }
 
 fn agent_unavailable() -> String {
@@ -667,9 +928,13 @@ fn reserve_composer_write(
 ) -> Result<String, composer::SendOutcome> {
     match store.reserve_composer_write(&draft.write_target()) {
         Ok(Some(receipt)) => Ok(receipt),
-        Ok(None) => Err(composer::SendOutcome::Blocked { error: composer::UNRESOLVED_WRITE.into() }),
+        Ok(None) => Err(composer::SendOutcome::Blocked {
+            error: composer::UNRESOLVED_WRITE.into(),
+        }),
         Err(_) => Err(composer::SendOutcome::Blocked {
-            error: "The app could not check for a previous write. No new request was sent to Exchange.".into(),
+            error:
+                "The app could not check for a previous write. No new request was sent to Exchange."
+                    .into(),
         }),
     }
 }
@@ -699,36 +964,58 @@ impl Runtime {
         })?;
         let has_saved_session = SavedSession::path(&path).exists();
         let trusted_senders = load_trusted_senders(&path);
-        let preferences = settings::load(&path);
+        let preferences_value = settings::load(&path);
         let hide_secrets = Arc::new(AtomicBool::new(
-            preferences
+            preferences_value
                 .get("hideSecrets")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
         ));
         let redaction_stats = Arc::new(RedactionStats::new());
-        let providers = providers::ModelRegistry::open(
+        let providers_value = providers::ModelRegistry::open(
             &path,
             secrets.clone(),
             hide_secrets.clone(),
             redaction_stats.clone(),
         )?;
         let provider_auth =
-            providers::ProviderAuth::new(secrets.clone(), providers.codex_sessions());
+            providers::ProviderAuth::new(secrets.clone(), providers_value.codex_sessions());
+        let providers = Arc::new(Mutex::new(providers_value));
+        let preferences = Arc::new(Mutex::new(preferences_value));
+        let mailbox = Arc::new(Mutex::new(None));
+        let agent_streaming = Arc::new(AtomicUsize::new(0));
+        let (triage_events, _) = tokio::sync::broadcast::channel(64);
+        let triage = Arc::new(triage_service::TriageShared {
+            mailbox: mailbox.clone(),
+            preferences: preferences.clone(),
+            providers: providers.clone(),
+            events: triage_events,
+            agent_streaming: agent_streaming.clone(),
+            calling: AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
+            cancel: Mutex::new(tokio_util::sync::CancellationToken::new()),
+            last_error: Mutex::new(None),
+            auth_error: Mutex::new(None),
+            state: Mutex::new(Default::default()),
+        });
         Ok(Self {
             core: mail_agent_core::Runtime::new(path),
-            mailbox: Arc::new(Mutex::new(None)),
+            mailbox,
             sync: Mutex::new(None),
+            triage,
+            triage_worker: Mutex::new(None),
+            categories_cache: Mutex::new(None),
+            agent_streaming,
             agent: Mutex::new(None),
             live: Arc::new(agent_service::LiveRelay::default()),
             connect: Mutex::new(()),
             restored: tokio::sync::watch::channel(!has_saved_session).0,
             secrets,
-            providers: Mutex::new(providers),
+            providers,
             provider_auth,
             hide_secrets,
             redaction_stats,
-            preferences: Mutex::new(preferences),
+            preferences,
             app_active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             app_started_at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -765,6 +1052,13 @@ impl Runtime {
         self.sync_coordinator()
             .await
             .map(|coordinator| coordinator.subscribe())
+    }
+
+    /// Subscribe to triage events (`mailagent://triage` payloads). No mail text.
+    pub fn subscribe_triage(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<triage_service::TriageEventPayload> {
+        self.triage.events.subscribe()
     }
 
     /// Public status snapshot for the shell's `mailagent://sync` payload.
@@ -829,6 +1123,32 @@ impl Runtime {
         Ok(())
     }
 
+    async fn ensure_triage_worker(&self, account_id: &str) {
+        let mut slot = self.triage_worker.lock().await;
+        if let Some(worker) = slot.as_ref()
+            && worker.account_id == account_id
+            && !worker.handle.is_finished()
+        {
+            self.triage.wake.notify_waiters();
+            return;
+        }
+        if let Some(previous) = slot.take() {
+            previous.cancel.cancel();
+            previous.handle.abort();
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let handle = triage_service::spawn_worker(
+            self.triage.clone(),
+            account_id.to_owned(),
+            cancel.clone(),
+        );
+        *slot = Some(TriageWorker {
+            account_id: account_id.to_owned(),
+            cancel,
+            handle,
+        });
+    }
+
     async fn spawn_sync(
         &self,
         mailbox: Arc<Mailbox>,
@@ -840,12 +1160,31 @@ impl Runtime {
             .unwrap_or(false);
         let config = SyncConfig::from_preferences(&preferences);
         let stream_mailbox = mailbox.clone();
+        let account_id = mailbox.id.clone();
         let (coordinator, mut tasks) =
             SyncCoordinator::spawn(mailbox, config, paused, self.app_active.clone());
         tasks.push(tokio::spawn(crate::stream::run(
             stream_mailbox,
             coordinator.clone(),
         )));
+        let triage = self.triage.clone();
+        let account_id = Some(account_id);
+        let mut sync_events = coordinator.subscribe();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match sync_events.recv().await {
+                    Ok(scheduler::SyncEvent::Finished { new_items, .. }) => {
+                        if let Some(account_id) = account_id.as_deref() {
+                            triage_service::on_sync_finished(triage.clone(), account_id, new_items)
+                                .await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }));
         (coordinator, tasks)
     }
 
@@ -1214,6 +1553,18 @@ impl Runtime {
                         let _ = sync.resume().await;
                     }
                 }
+                let triage_paused = settings
+                    .get("triagePaused")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if triage_paused {
+                    self.triage.cancel_running().await;
+                } else {
+                    self.triage.wake.notify_waiters();
+                }
+                if let Some(state) = self.mailbox.lock().await.clone() {
+                    self.ensure_triage_worker(&state.id).await;
+                }
                 Ok(json!({"settings": settings}))
             }
             Request::ProviderList {} => {
@@ -1238,6 +1589,8 @@ impl Runtime {
                 if let Some(model) = model {
                     self.apply_provider_model(model).await?;
                 }
+                self.triage.clear_auth_error().await;
+                self.triage.wake.notify_waiters();
                 json_response(list)
             }
             Request::ProviderRemove { kind } => {
@@ -1257,6 +1610,8 @@ impl Runtime {
                 if was_selected && !provider_env_override() {
                     self.apply_provider_model(None).await?;
                 }
+                self.triage.cancel_running().await;
+                self.triage.wake.notify_waiters();
                 json_response(list)
             }
             Request::ProviderModels {
@@ -1347,12 +1702,17 @@ impl Runtime {
                         Err(outcome) => return json_response(outcome),
                     };
                     let saved = draft.save(&mut client).await;
-                    if !saved.as_ref().is_err_and(|error| error.may_have_succeeded()) {
+                    if !saved
+                        .as_ref()
+                        .is_err_and(|error| error.may_have_succeeded())
+                    {
                         let _ = state.store.release_composer_write(&receipt);
                     }
                     match saved {
                         Ok(saved) => saved,
-                        Err(error) => return json_response(composer::SendOutcome::from_draft_error(error)),
+                        Err(error) => {
+                            return json_response(composer::SendOutcome::from_draft_error(error));
+                        }
                     }
                 };
                 let synced = self.request_sync(SyncRequest::All).await.is_ok();
@@ -1394,14 +1754,22 @@ impl Runtime {
                         }
                         Err(error) => {
                             let outcome = composer::SendOutcome::from_draft_error(error);
-                            if let (composer::SendOutcome::Rejected { .. }, Some(receipt)) = (&outcome, &receipt) {
+                            if let (composer::SendOutcome::Rejected { .. }, Some(receipt)) =
+                                (&outcome, &receipt)
+                            {
                                 let _ = state.store.release_composer_write(receipt);
                             }
                             return json_response(outcome);
                         }
                     }
                 };
-                let synced = self.request_sync(SyncRequest::All).await.is_ok();
+                let synced = match sent_folder_id(&state.store) {
+                    Some(sent_id) => self
+                        .request_sync(SyncRequest::Folder(sent_id))
+                        .await
+                        .is_ok(),
+                    None => self.request_sync(SyncRequest::All).await.is_ok(),
+                };
                 // Exchange confirms a send without an item id, so the id is
                 // optional. A confirmed send never becomes a failure just
                 // because the following read-only sync cannot reconcile it.
@@ -1412,9 +1780,14 @@ impl Runtime {
                     receipt,
                 })
             }
-            Request::AcknowledgeComposerSend { account_id, receipt } => {
+            Request::AcknowledgeComposerSend {
+                account_id,
+                receipt,
+            } => {
                 let state = self.mailbox_for(&account_id).await?;
-                let acknowledged = state.store.acknowledge_composer_send(&receipt)
+                let acknowledged = state
+                    .store
+                    .acknowledge_composer_send(&receipt)
                     .map_err(|_| "Could not record send confirmation")?;
                 Ok(json!({"acknowledged":acknowledged}))
             }
@@ -1468,7 +1841,7 @@ impl Runtime {
                         .list_conversation_items(&conversation_id)
                         .map_err(|_| "Could not read the conversation")?,
                 );
-                let summary = presentation::conversation_summary_from_store_items(
+                let mut summary = presentation::conversation_summary_from_store_items(
                     &updated,
                     state.account_id(),
                 )
@@ -1484,7 +1857,43 @@ impl Runtime {
                 }
                 // Hide quoted history that already has its own card.
                 presentation::dedupe_quoted(&mut messages);
-                Ok(json!({"summary": summary, "messages": messages}))
+                let snapshot = self.categories_snapshot(&state).await;
+                for message in &mut messages {
+                    categories::enrich_message(message, &snapshot.colors);
+                }
+                categories::enrich_summary(&mut summary, &snapshot.colors);
+                let preferences = self.preferences.lock().await.clone();
+                if state
+                    .store
+                    .get_triage_result(&conversation_id)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    self.maybe_enqueue_on_open(&state, &preferences, &conversation_id)
+                        .await;
+                }
+                if let Some(record) = state
+                    .store
+                    .get_triage_result(&conversation_id)
+                    .ok()
+                    .flatten()
+                {
+                    let row_summary = preferences
+                        .get("triageRowSummary")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    triage_service::apply_triage_to_summary(&mut summary, &record, row_summary);
+                }
+                let triage = triage_service::triage_result_view(
+                    &self.triage,
+                    &state,
+                    &preferences,
+                    &conversation_id,
+                    &snapshot.colors,
+                )
+                .await;
+                Ok(json!({"summary": summary, "messages": messages, "triage": triage}))
             }
             Request::MarkRead { account_id, ids } => {
                 self.mutate(account_id, ids, Mutation::Read(true)).await
@@ -1497,20 +1906,14 @@ impl Runtime {
                 ids,
                 add,
                 remove,
+                source,
             } => {
-                const COLORS: [&str; 10] = [
-                    "red", "orange", "yellow", "green", "teal", "blue", "purple", "pink", "gray",
-                    "brown",
-                ];
-                if add.len() > COLORS.len()
-                    || remove.len() > COLORS.len()
-                    || add
-                        .iter()
-                        .chain(&remove)
-                        .any(|color| !COLORS.contains(&color.as_str()))
-                {
-                    return Err("Invalid message categories".into());
+                let _ = source;
+                if add.len() > 50 || remove.len() > 50 {
+                    return Err("Too many categories".into());
                 }
+                let add = triage_service::normalize_category_names(&add)?;
+                let remove = triage_service::normalize_category_names(&remove)?;
                 self.mutate(account_id, ids, Mutation::Categories { add, remove })
                     .await
             }
@@ -1538,8 +1941,14 @@ impl Runtime {
                 parent_folder_id,
                 name,
             } => {
-                self.write_folder(&account_id, folders::FolderWrite::Create { parent_folder_id, name })
-                    .await
+                self.write_folder(
+                    &account_id,
+                    folders::FolderWrite::Create {
+                        parent_folder_id,
+                        name,
+                    },
+                )
+                .await
             }
             Request::RenameFolder {
                 account_id,
@@ -1547,8 +1956,15 @@ impl Runtime {
                 expected_name,
                 name,
             } => {
-                self.write_folder(&account_id, folders::FolderWrite::Rename { folder_id, expected_name, name })
-                    .await
+                self.write_folder(
+                    &account_id,
+                    folders::FolderWrite::Rename {
+                        folder_id,
+                        expected_name,
+                        name,
+                    },
+                )
+                .await
             }
             Request::DeleteFolder {
                 account_id,
@@ -1562,8 +1978,13 @@ impl Runtime {
                 }
                 self.write_folder(
                     &account_id,
-                    folders::FolderWrite::Delete { folder_id, confirmed_name, confirmed_parent_id },
-                ).await
+                    folders::FolderWrite::Delete {
+                        folder_id,
+                        confirmed_name,
+                        confirmed_parent_id,
+                    },
+                )
+                .await
             }
             Request::RespondToMeeting {
                 account_id,
@@ -1571,11 +1992,15 @@ impl Runtime {
                 response,
             } => {
                 let answer = match response {
-                    presentation::MeetingResponse::Accepted => mail_agent_ews::MeetingResponse::Accept,
+                    presentation::MeetingResponse::Accepted => {
+                        mail_agent_ews::MeetingResponse::Accept
+                    }
                     presentation::MeetingResponse::Tentative => {
                         mail_agent_ews::MeetingResponse::Tentative
                     }
-                    presentation::MeetingResponse::Declined => mail_agent_ews::MeetingResponse::Decline,
+                    presentation::MeetingResponse::Declined => {
+                        mail_agent_ews::MeetingResponse::Decline
+                    }
                     presentation::MeetingResponse::NeedsAction => {
                         return Err("Choose Accept, Tentative or Decline".into());
                     }
@@ -1605,8 +2030,8 @@ impl Runtime {
                     let _ = self.request_sync(SyncRequest::All).await;
                     refreshed = state.refetch_body(&message_id).await;
                 }
-                let body = refreshed
-                    .map_err(|_| "Could not confirm the invitation is still current")?;
+                let body =
+                    refreshed.map_err(|_| "Could not confirm the invitation is still current")?;
                 let item = state
                     .store
                     .get_item(&message_id)
@@ -1671,7 +2096,10 @@ impl Runtime {
                     .map_err(|_| "Could not read the local message")?
                     .unwrap_or(item);
                 let body = state.ensure_body(&message_id).await.ok().flatten().or(body);
-                let attachments = state.store.list_attachments(&message_id).unwrap_or_default();
+                let attachments = state
+                    .store
+                    .list_attachments(&message_id)
+                    .unwrap_or_default();
                 let mut message = presentation::message_from_store(
                     &item,
                     body.as_ref(),
@@ -1720,6 +2148,8 @@ impl Runtime {
                     Some(state.email.as_str()),
                 );
                 state.flag_superseded_meeting(&mut message);
+                let snapshot = self.categories_snapshot(&state).await;
+                categories::enrich_message(&mut message, &snapshot.colors);
                 Ok(json!({"message": message}))
             }
             Request::SyncAction { action, folder_id } => match action.as_str() {
@@ -1793,14 +2223,17 @@ impl Runtime {
                     return Err("Server search is not available".into());
                 }
                 let state = self.mailbox_for(&account_id).await?;
-                let (items, total) = list_items(
+                let (text, category) = split_category_query(&query);
+                let (mut items, total) = list_items(
                     &state,
                     SearchQuery {
-                        text: query,
+                        text,
+                        category,
                         limit: limit.unwrap_or(50).clamp(1, 100),
                         ..SearchQuery::default()
                     },
                 )?;
+                self.enrich_summaries(&state, &mut items).await;
                 Ok(json!({"items":items,"total":total,"serverSearched":false}))
             }
             Request::ListConversations {
@@ -1812,24 +2245,63 @@ impl Runtime {
                 filter,
                 sort,
                 focused,
+                smart_view,
+                category,
             } => {
                 let state = self.mailbox_for(&account_id).await?;
                 let offset = offset.unwrap_or(0);
-                let requested_folder = folder_id.clone();
-                let _ = (sort, focused);
-                let (items, total) = list_items(
+                let requested_folder = folder_id.clone().unwrap_or_default();
+                let _ = sort;
+                let cross_folder = smart_view.is_some() || category.is_some();
+                let focused = match focused {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Bool(value)) => Some(value),
+                    Some(Value::String(value)) if value == "focused" => Some(true),
+                    Some(Value::String(value)) if value == "other" => Some(false),
+                    Some(_) => return Err("Invalid focused filter".into()),
+                };
+                let smart_view = match smart_view.as_deref() {
+                    Some(value) => Some(
+                        mail_agent_intel::TriageView::parse(value)
+                            .map(|view| view.as_str().to_owned())
+                            .ok_or("Invalid smart view")?,
+                    ),
+                    None => None,
+                };
+                let category = category
+                    .map(|name| mail_agent_intel::category_name_key(&name))
+                    .filter(|key| !key.is_empty());
+                let exclude_folders = if cross_folder {
+                    triage_service::excluded_mail_folder_ids(&state.store)
+                } else {
+                    Vec::new()
+                };
+                let (mut items, total) = list_items(
                     &state,
                     SearchQuery {
                         text: query.unwrap_or_default(),
-                        folder_id: Some(folder_id),
+                        folder_id: if cross_folder {
+                            None
+                        } else {
+                            Some(requested_folder.clone())
+                        },
+                        cross_folder,
+                        exclude_folders,
+                        category,
+                        triage_view: smart_view,
+                        focused,
                         offset,
                         limit: limit.unwrap_or(50).clamp(1, 100),
                         unread_only: filter.as_ref().and_then(Value::as_str) == Some("unread"),
-                        flagged_only: filter.as_ref().and_then(|filter| filter.get("flagged"))
-                            .and_then(Value::as_bool) == Some(true),
+                        flagged_only: filter
+                            .as_ref()
+                            .and_then(|filter| filter.get("flagged"))
+                            .and_then(Value::as_bool)
+                            == Some(true),
                         ..SearchQuery::default()
                     },
                 )?;
+                self.enrich_summaries(&state, &mut items).await;
                 let has_more = u64::from(offset) + (items.len() as u64) < total;
                 if synclog::enabled() {
                     synclog::line(format_args!(
@@ -1876,15 +2348,17 @@ impl Runtime {
                 context,
             } => {
                 let runtime = self.agent_runtime().await?;
-                let response = runtime
+                self.agent_streaming.fetch_add(1, Ordering::SeqCst);
+                let result = runtime
                     .service
                     .send(AgentSendRequest {
                         thread_id,
                         text,
                         context,
                     })
-                    .await
-                    .map_err(|error| error.to_string())?;
+                    .await;
+                self.agent_streaming.fetch_sub(1, Ordering::SeqCst);
+                let response = result.map_err(|error| error.to_string())?;
                 json_response(response)
             }
             Request::AgentStop { thread_id } => {
@@ -2012,10 +2486,47 @@ impl Runtime {
                         })
                     })
                     .unwrap_or_else(|| json!({"status": "idle", "message": "Ready"}));
+                let (categories_json, smart_view_counts, triage_status_value) = if let Some(state) =
+                    state.as_ref()
+                {
+                    let snapshot = self.refresh_categories_snapshot(state).await;
+                    let mut counts = serde_json::Map::new();
+                    for label in [
+                        "needs-reply",
+                        "waiting-reply",
+                        "needs-action",
+                        "fyi",
+                        "newsletter",
+                        "notification",
+                        "done",
+                    ] {
+                        counts.insert(label.to_owned(), json!(0));
+                    }
+                    for (view, count) in state.store.triage_view_counts().unwrap_or_default() {
+                        counts.insert(view, json!(count));
+                    }
+                    let status = triage_service::triage_status(&self.triage, &state.store).await;
+                    (
+                        serde_json::to_value(snapshot.categories).unwrap_or_else(|_| json!([])),
+                        Value::Object(counts),
+                        serde_json::to_value(status).unwrap_or(Value::Null),
+                    )
+                } else {
+                    (json!([]), json!({}), Value::Null)
+                };
+                if let Some(error) = self.triage.auth_error.lock().await.clone() {
+                    banners.push(json!({
+                        "id": "triage-provider",
+                        "kind": "provider",
+                        "message": error
+                    }));
+                }
                 Ok(json!({
                     "accounts": accounts,
                     "folders": folders,
-                    "categories": [],
+                    "categories": categories_json,
+                    "smartViewCounts": smart_view_counts,
+                    "triageStatus": triage_status_value,
                     "calendars": calendars,
                     "settings": preferences,
                     "sync": sync,
@@ -2030,6 +2541,338 @@ impl Runtime {
                     "banners": banners,
                     "trustedImageSenders": self.trusted_image_senders()
                 }))
+            }
+            Request::ListCategories { account_id } => {
+                let state = self.mailbox_for(&account_id).await?;
+                let snapshot = self.refresh_categories_snapshot(&state).await;
+                json_response(categories::CategoriesResponse {
+                    categories: snapshot.categories,
+                    uncatalogued: snapshot.uncatalogued,
+                    source: snapshot.source,
+                })
+            }
+            Request::SaveCategory {
+                account_id,
+                name,
+                color,
+                description,
+                ai_enabled,
+            } => {
+                let state = self.mailbox_for(&account_id).await?;
+                let category = categories::save_category(
+                    &state,
+                    &name,
+                    &color,
+                    description.as_deref(),
+                    ai_enabled,
+                )
+                .await?;
+                let _ = self.refresh_categories_snapshot(&state).await;
+                Ok(json!({"category": category}))
+            }
+            Request::DeleteCategory { account_id, name } => {
+                let state = self.mailbox_for(&account_id).await?;
+                let deleted = categories::delete_category(&state, &name).await?;
+                let _ = self.refresh_categories_snapshot(&state).await;
+                Ok(json!({"deleted": deleted}))
+            }
+            Request::TriageStatus {} => {
+                let state = self.connected_mailbox().await?;
+                let status = triage_service::triage_status(&self.triage, &state.store).await;
+                json_response(status)
+            }
+            Request::TriageSetModel {
+                provider,
+                model,
+                context_window,
+                consent_host,
+            } => {
+                self.triage_set_model_op(provider, model, context_window, consent_host)
+                    .await
+            }
+            Request::TriageRun {
+                account_id,
+                conversation_id,
+                force_summary,
+            } => {
+                let state = self.mailbox_for(&account_id).await?;
+                let preferences = self.preferences.lock().await.clone();
+                let Some(config) = triage_service::parse_triage_model(&preferences) else {
+                    return Err("triage_off".into());
+                };
+                if triage_service::model_availability(&self.triage, &config)
+                    .await
+                    .is_err()
+                {
+                    return Err("triage_unavailable".into());
+                }
+                let exists = !mail_items_only(
+                    &state.store,
+                    state
+                        .store
+                        .list_conversation_items(&conversation_id)
+                        .unwrap_or_default(),
+                )
+                .is_empty()
+                    || state
+                        .store
+                        .get_item(&conversation_id)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if !exists {
+                    return Err("Conversation not found".into());
+                }
+                let now = mail_agent_store::now_millis();
+                state
+                    .store
+                    .enqueue_triage(&mail_agent_store::TriageQueueEntry {
+                        conversation_id,
+                        reason: "user".to_owned(),
+                        enqueued_at: now,
+                        not_before: now,
+                        attempts: 0,
+                        force_summary: force_summary.unwrap_or(false),
+                    })
+                    .map_err(|_| "Could not queue triage")?;
+                self.ensure_triage_worker(&state.id).await;
+                self.triage.wake.notify_waiters();
+                Ok(json!({"queued": true}))
+            }
+            Request::TriageSetView {
+                conversation_id,
+                view,
+            } => {
+                let state = self.connected_mailbox().await?;
+                let record = state
+                    .store
+                    .get_triage_result(&conversation_id)
+                    .ok()
+                    .flatten()
+                    .ok_or("No triage result for this conversation")?;
+                if let Some(view) = &view
+                    && mail_agent_intel::TriageView::parse(view).is_none()
+                {
+                    return Err("Unknown smart view".into());
+                }
+                let now = mail_agent_store::now_millis();
+                if let Some(view) = &view
+                    && record.effective_view() != view
+                {
+                    let (domain, subject) = conversation_hint(&state.store, &conversation_id);
+                    let _ =
+                        state
+                            .store
+                            .insert_triage_feedback(&mail_agent_store::NewTriageFeedback {
+                                conversation_id: conversation_id.clone(),
+                                kind: "view".to_owned(),
+                                from_value: Some(record.view.clone()),
+                                to_value: Some(view.clone()),
+                                sender_domain: domain,
+                                subject_hint: subject,
+                                at: now,
+                            });
+                }
+                let _ = state
+                    .store
+                    .set_triage_user_view(&conversation_id, view.as_deref(), now);
+                let preferences = self.preferences.lock().await.clone();
+                let snapshot = self.categories_snapshot(&state).await;
+                let triage = triage_service::triage_result_view(
+                    &self.triage,
+                    &state,
+                    &preferences,
+                    &conversation_id,
+                    &snapshot.colors,
+                )
+                .await;
+                Ok(json!({"triage": triage}))
+            }
+            Request::TriageMarkDone {
+                conversation_id,
+                done,
+            } => {
+                let state = self.connected_mailbox().await?;
+                let now = mail_agent_store::now_millis();
+                let updated = state
+                    .store
+                    .set_triage_done(&conversation_id, done, now)
+                    .map_err(|_| "Could not update the triage result")?;
+                if updated.is_none() {
+                    return Err("No triage result for this conversation".into());
+                }
+                let preferences = self.preferences.lock().await.clone();
+                let snapshot = self.categories_snapshot(&state).await;
+                let triage = triage_service::triage_result_view(
+                    &self.triage,
+                    &state,
+                    &preferences,
+                    &conversation_id,
+                    &snapshot.colors,
+                )
+                .await;
+                Ok(json!({"triage": triage}))
+            }
+            Request::TriageCategory {
+                conversation_id,
+                name,
+                decision,
+            } => {
+                let state = self.connected_mailbox().await?;
+                let mut record = state
+                    .store
+                    .get_triage_result(&conversation_id)
+                    .ok()
+                    .flatten()
+                    .ok_or("No triage result for this conversation")?;
+                let name = mail_agent_intel::validate_category_name(&name)?;
+                let key = mail_agent_intel::category_name_key(&name);
+                let now = mail_agent_store::now_millis();
+                let (domain, subject) = conversation_hint(&state.store, &conversation_id);
+                let mut updated = None;
+                match decision.as_str() {
+                    "accept" => {
+                        let result = self
+                            .mutate(
+                                state.id.clone(),
+                                vec![conversation_id.clone()],
+                                Mutation::Categories {
+                                    add: vec![name.clone()],
+                                    remove: Vec::new(),
+                                },
+                            )
+                            .await?;
+                        updated = result.get("updated").and_then(Value::as_u64);
+                        let _ = state.store.insert_triage_feedback(
+                            &mail_agent_store::NewTriageFeedback {
+                                conversation_id: conversation_id.clone(),
+                                kind: "category_accept".to_owned(),
+                                from_value: None,
+                                to_value: Some(name.clone()),
+                                sender_domain: domain,
+                                subject_hint: subject,
+                                at: now,
+                            },
+                        );
+                        if let Some(category) = record.categories.iter_mut().find(|category| {
+                            mail_agent_intel::category_name_key(&category.name) == key
+                        }) {
+                            category.state = "applied".to_owned();
+                        } else {
+                            record
+                                .categories
+                                .push(mail_agent_store::TriageCategoryEntry {
+                                    name: name.clone(),
+                                    state: "applied".to_owned(),
+                                });
+                        }
+                    }
+                    "dismiss" => {
+                        let _ = state.store.insert_triage_feedback(
+                            &mail_agent_store::NewTriageFeedback {
+                                conversation_id: conversation_id.clone(),
+                                kind: "category_dismiss".to_owned(),
+                                from_value: Some(name.clone()),
+                                to_value: Some("dismissed".to_owned()),
+                                sender_domain: domain,
+                                subject_hint: subject,
+                                at: now,
+                            },
+                        );
+                        if let Some(category) = record.categories.iter_mut().find(|category| {
+                            mail_agent_intel::category_name_key(&category.name) == key
+                        }) {
+                            category.state = "dismissed".to_owned();
+                        }
+                    }
+                    _ => return Err("Unsupported triage category decision".into()),
+                }
+                record.updated_at = now;
+                let _ = state.store.put_triage_result(&record);
+                let preferences = self.preferences.lock().await.clone();
+                let snapshot = self.categories_snapshot(&state).await;
+                let triage = triage_service::triage_result_view(
+                    &self.triage,
+                    &state,
+                    &preferences,
+                    &conversation_id,
+                    &snapshot.colors,
+                )
+                .await;
+                let mut response = json!({"triage": triage});
+                if let Some(updated) = updated {
+                    response["updated"] = json!(updated);
+                }
+                Ok(response)
+            }
+            Request::TriageBackfillEstimate { days } => {
+                if days != 3 && days != 14 {
+                    return Err("Choose 3 or 14 days".into());
+                }
+                let state = self.connected_mailbox().await?;
+                let excluded = triage_service::excluded_mail_folder_ids(&state.store);
+                let since = mail_agent_store::now_millis() - i64::from(days) * 86_400_000;
+                let count = state
+                    .store
+                    .conversations_since(since, &excluded)
+                    .map(|rows| rows.len())
+                    .unwrap_or(0);
+                Ok(json!({"conversations": count}))
+            }
+            Request::TriageBackfill { days } => {
+                if days != 3 && days != 14 {
+                    return Err("Choose 3 or 14 days".into());
+                }
+                let state = self.connected_mailbox().await?;
+                let preferences = self.preferences.lock().await.clone();
+                let Some(config) = triage_service::parse_triage_model(&preferences) else {
+                    return Err("triage_off".into());
+                };
+                if triage_service::model_availability(&self.triage, &config)
+                    .await
+                    .is_err()
+                {
+                    return Err("triage_unavailable".into());
+                }
+                let excluded = triage_service::excluded_mail_folder_ids(&state.store);
+                let since = mail_agent_store::now_millis() - i64::from(days) * 86_400_000;
+                let rows = state
+                    .store
+                    .conversations_since(since, &excluded)
+                    .unwrap_or_default();
+                let now = mail_agent_store::now_millis();
+                let mut queued = 0u64;
+                for (conversation, newest) in &rows {
+                    state
+                        .store
+                        .enqueue_triage(&mail_agent_store::TriageQueueEntry {
+                            conversation_id: conversation.clone(),
+                            reason: "backfill".to_owned(),
+                            enqueued_at: *newest,
+                            not_before: now,
+                            attempts: 0,
+                            force_summary: false,
+                        })
+                        .ok();
+                    queued += 1;
+                }
+                self.ensure_triage_worker(&state.id).await;
+                self.triage.wake.notify_waiters();
+                Ok(json!({"queued": queued.min(200)}))
+            }
+            Request::TriageClear { account_id } => {
+                let state = self.mailbox_for(&account_id).await?;
+                self.triage.cancel_running().await;
+                let cleared = state
+                    .store
+                    .clear_triage_results()
+                    .map_err(|_| "Could not clear triage results")?;
+                self.triage.wake.notify_waiters();
+                Ok(json!({"cleared": cleared}))
+            }
+            Request::ResolveRefs { account_id, refs } => {
+                let state = self.mailbox_for(&account_id).await?;
+                self.resolve_refs_op(&state, refs).await
             }
             Request::ConnectMock { endpoint } => {
                 let _connect = self.connect.lock().await;
@@ -2082,7 +2925,10 @@ impl Runtime {
                 self.replace_sync(sync, tasks).await;
                 let mut agent_slot = self.agent.lock().await;
                 *self.mailbox.lock().await = Some(state);
+                *self.categories_cache.lock().await = None;
                 *agent_slot = Some(agent);
+                drop(agent_slot);
+                self.ensure_triage_worker(&account_id).await;
                 Ok(response)
             }
             Request::DiscoverExchange { email } => match account::discover_exchange(&email) {
@@ -2146,11 +2992,10 @@ impl Runtime {
             decision,
         };
         let runtime = self.agent_runtime().await?;
-        let response = runtime
-            .service
-            .approval_decide(request)
-            .await
-            .map_err(|error| error.to_string())?;
+        self.agent_streaming.fetch_add(1, Ordering::SeqCst);
+        let result = runtime.service.approval_decide(request).await;
+        self.agent_streaming.fetch_sub(1, Ordering::SeqCst);
+        let response = result.map_err(|error| error.to_string())?;
         json_response(response)
     }
 
@@ -2223,8 +3068,13 @@ impl Runtime {
         // Read-only reconciliation, including after ambiguity; it never
         // upgrades an unconfirmed response to a successful write.
         let mut synced = false;
-        if result.is_ok() || result.as_ref().is_err_and(|failure| failure.may_have_succeeded) {
-            synced = self.request_sync(SyncRequest::Folder(item.folder_id))
+        if result.is_ok()
+            || result
+                .as_ref()
+                .is_err_and(|failure| failure.may_have_succeeded)
+        {
+            synced = self
+                .request_sync(SyncRequest::Folder(item.folder_id))
                 .await
                 .is_ok_and(|report| report.failure.is_none())
                 && state.store.get_item(id).ok().flatten().is_some_and(|item| {
@@ -2236,7 +3086,8 @@ impl Runtime {
                         .and_then(|id| id.as_ref())
                         .and_then(|id| id.change_key.as_ref());
                     item.flagged == Some(value)
-                        && revision.is_none_or(|key| item.change_key.as_deref() == Some(key.as_str()))
+                        && revision
+                            .is_none_or(|key| item.change_key.as_deref() == Some(key.as_str()))
                 });
         }
         let updated = result.map_err(|failure| failure.message)?;
@@ -2459,19 +3310,485 @@ impl Runtime {
         // mailbox so a new connection cannot leave an old agent attached.
         let mut agent_slot = self.agent.lock().await;
         *self.mailbox.lock().await = Some(state);
+        *self.categories_cache.lock().await = None;
         *agent_slot = agent;
+        drop(agent_slot);
+        self.ensure_triage_worker(&account_id).await;
         Ok(response)
     }
 }
 
+fn sent_folder_id(store: &Store) -> Option<String> {
+    store
+        .list_folders()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|folder| {
+            folder.id.eq_ignore_ascii_case("sentitems")
+                || folder.display_name.eq_ignore_ascii_case("sent items")
+                || folder.display_name.eq_ignore_ascii_case("sent")
+        })
+        .map(|folder| folder.id)
+}
+
+impl Runtime {
+    async fn connected_mailbox(&self) -> Result<Arc<Mailbox>, String> {
+        self.mailbox
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "Mailbox is not connected".to_owned())
+    }
+
+    async fn enrich_summaries(
+        &self,
+        state: &Mailbox,
+        items: &mut [presentation::ConversationSummary],
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let snapshot = self.categories_snapshot(state).await;
+        let preferences = self.preferences.lock().await.clone();
+        let row_summary = preferences
+            .get("triageRowSummary")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        for summary in items.iter_mut() {
+            categories::enrich_summary(summary, &snapshot.colors);
+            if let Ok(Some(record)) = state.store.get_triage_result(&summary.id) {
+                triage_service::apply_triage_to_summary(summary, &record, row_summary);
+            }
+        }
+    }
+
+    async fn categories_snapshot(&self, mailbox: &Mailbox) -> categories::CategoriesSnapshot {
+        if let Some(cached) = self.categories_cache.lock().await.clone() {
+            return cached;
+        }
+        let snapshot = categories::build_snapshot(&mailbox.store, None);
+        *self.categories_cache.lock().await = Some(snapshot.clone());
+        snapshot
+    }
+
+    async fn refresh_categories_snapshot(
+        &self,
+        mailbox: &Mailbox,
+    ) -> categories::CategoriesSnapshot {
+        let snapshot = categories::load_snapshot(mailbox).await;
+        *self.categories_cache.lock().await = Some(snapshot.clone());
+        snapshot
+    }
+
+    async fn maybe_enqueue_on_open(
+        &self,
+        state: &Mailbox,
+        preferences: &Value,
+        conversation_id: &str,
+    ) {
+        let Some(config) = triage_service::parse_triage_model(preferences) else {
+            return;
+        };
+        if preferences
+            .get("triagePaused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if triage_service::model_availability(&self.triage, &config)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let now = mail_agent_store::now_millis();
+        let items = state
+            .store
+            .list_conversation_items(conversation_id)
+            .unwrap_or_default();
+        let newest = items
+            .iter()
+            .filter(|item| !item.is_draft)
+            .filter_map(|item| item.received_at.or(item.sent_at))
+            .max();
+        let max_age_ms = preferences
+            .get("triageMaxAgeDays")
+            .and_then(Value::as_u64)
+            .unwrap_or(3) as i64
+            * 86_400_000;
+        if newest.is_some_and(|time| now.saturating_sub(time) > max_age_ms) {
+            return;
+        }
+        let queued = state
+            .store
+            .peek_triage_queue()
+            .unwrap_or_default()
+            .iter()
+            .any(|entry| entry.conversation_id == conversation_id);
+        if queued {
+            self.triage.wake.notify_waiters();
+            return;
+        }
+        let _ = state
+            .store
+            .enqueue_triage(&mail_agent_store::TriageQueueEntry {
+                conversation_id: conversation_id.to_owned(),
+                reason: "user".to_owned(),
+                enqueued_at: now,
+                not_before: now,
+                attempts: 0,
+                force_summary: false,
+            });
+        self.ensure_triage_worker(&state.id).await;
+        self.triage.wake.notify_waiters();
+    }
+
+    async fn standalone_triage_status(&self, preferences: &Value) -> Value {
+        let now = mail_agent_store::now_millis();
+        let day = triage_service::local_day(now);
+        let cap = preferences
+            .get("triageDailyCap")
+            .and_then(Value::as_u64)
+            .unwrap_or(300);
+        let paused = preferences
+            .get("triagePaused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let today = json!({
+            "calls": 0, "failures": 0, "inputTokens": 0, "outputTokens": 0, "cap": cap
+        });
+        let _ = day;
+        let Some(config) = triage_service::parse_triage_model(preferences) else {
+            return json!({
+                "state": "off",
+                "paused": paused,
+                "queued": 0,
+                "running": self.triage.calling.load(Ordering::Relaxed),
+                "today": today
+            });
+        };
+        let (host, local) = triage_service::model_host_info(&self.triage, &config)
+            .await
+            .unwrap_or((None, false));
+        let model = json!({
+            "provider": config.provider,
+            "model": config.model,
+            "host": host,
+            "local": local,
+        });
+        match triage_service::model_availability(&self.triage, &config).await {
+            Ok(()) => json!({
+                "state": "on",
+                "model": model,
+                "paused": paused,
+                "queued": 0,
+                "running": self.triage.calling.load(Ordering::Relaxed),
+                "today": today
+            }),
+            Err(reason) => json!({
+                "state": "unavailable",
+                "model": model,
+                "unavailableReason": reason,
+                "paused": paused,
+                "queued": 0,
+                "running": self.triage.calling.load(Ordering::Relaxed),
+                "today": today
+            }),
+        }
+    }
+
+    async fn triage_set_model_op(
+        &self,
+        provider: Option<String>,
+        model: Option<String>,
+        context_window: Option<u32>,
+        consent_host: Option<String>,
+    ) -> Result<Value, String> {
+        let mailbox = self.mailbox.lock().await.clone();
+        if provider.is_none() {
+            {
+                let mut preferences = self.preferences.lock().await;
+                preferences["triageModel"] = Value::Null;
+                triage_service::parse_triage_model(&preferences);
+                settings::save(self.data_dir(), &preferences);
+            }
+            if let Some(state) = mailbox.as_ref() {
+                let _ = state.store.clear_triage_queue();
+            }
+            self.triage.cancel_running().await;
+            self.triage.clear_auth_error().await;
+            *self.triage.last_error.lock().await = None;
+            self.triage.wake.notify_waiters();
+            let preferences = self.preferences.lock().await.clone();
+            let status = match mailbox.as_ref() {
+                Some(state) => serde_json::to_value(
+                    triage_service::triage_status(&self.triage, &state.store).await,
+                )
+                .unwrap_or(Value::Null),
+                None => self.standalone_triage_status(&preferences).await,
+            };
+            return Ok(json!({"status": status}));
+        }
+        let provider = provider.unwrap().trim().to_owned();
+        let kind = triage_service::parse_provider_kind(&provider)
+            .ok_or("Choose a configured provider.")?;
+        let model = model.unwrap_or_default().trim().to_owned();
+        if model.is_empty() {
+            return Err("Choose a model for triage.".into());
+        }
+        let (computed_host, local) = {
+            let registry = self.providers.lock().await;
+            if !registry.has_profile(kind) {
+                return Err("Set up this provider first.".into());
+            }
+            let view = registry.provider_view(kind);
+            if !view.configured {
+                return Err("Set up this provider first.".into());
+            }
+            if matches!(
+                view.status,
+                providers::ProviderStatus::NotConfigured
+                    | providers::ProviderStatus::SignedOut
+                    | providers::ProviderStatus::Error
+            ) {
+                return Err("Finish signing in to this provider first.".into());
+            }
+            registry.build_model_with(kind, &model, context_window)?;
+            let host = view.host.clone().unwrap_or_else(|| "local".to_owned());
+            (host, view.local)
+        };
+        let existing_preferences = self.preferences.lock().await.clone();
+        let existing_consent = triage_service::parse_triage_model(&existing_preferences)
+            .and_then(|config| config.consent_host);
+        let supplied = consent_host.as_deref().map(str::trim).unwrap_or_default();
+        let supplied_matches = if local {
+            matches!(supplied, "local" | "this computer" | "This computer")
+        } else {
+            supplied.eq_ignore_ascii_case(&computed_host)
+        };
+        let stored_matches = existing_consent
+            .as_deref()
+            .is_some_and(|host| host.eq_ignore_ascii_case(&computed_host));
+        if !supplied_matches && !stored_matches {
+            return Err("Consent is required to turn on triage for this host.".into());
+        }
+        {
+            let mut preferences = self.preferences.lock().await;
+            let mut object = serde_json::Map::new();
+            object.insert(
+                "provider".to_owned(),
+                json!(triage_service::provider_kind_name(kind)),
+            );
+            object.insert("model".to_owned(), json!(model));
+            if let Some(context_window) = context_window {
+                object.insert("contextWindow".to_owned(), json!(context_window));
+            }
+            object.insert("consentHost".to_owned(), json!(computed_host));
+            preferences["triageModel"] = Value::Object(object);
+            settings::save(self.data_dir(), &preferences);
+        }
+        self.triage.cancel_running().await;
+        self.triage.clear_auth_error().await;
+        *self.triage.last_error.lock().await = None;
+        if let Some(state) = mailbox.as_ref() {
+            self.ensure_triage_worker(&state.id).await;
+        }
+        self.triage.wake.notify_waiters();
+        let preferences = self.preferences.lock().await.clone();
+        let status = match mailbox.as_ref() {
+            Some(state) => serde_json::to_value(
+                triage_service::triage_status(&self.triage, &state.store).await,
+            )
+            .unwrap_or(Value::Null),
+            None => self.standalone_triage_status(&preferences).await,
+        };
+        Ok(json!({"status": status}))
+    }
+
+    async fn resolve_refs_op(
+        &self,
+        state: &Mailbox,
+        refs: Vec<ResolveRefItem>,
+    ) -> Result<Value, String> {
+        let mut items = Vec::new();
+        for item in refs {
+            match item.kind.as_str() {
+                "conversation" | "message" | "mail" => {
+                    let direct = state.store.get_item(&item.id).ok().flatten();
+                    let found = if let Some(direct) = direct {
+                        vec![direct]
+                    } else {
+                        mail_items_only(
+                            &state.store,
+                            state
+                                .store
+                                .list_conversation_items(&item.id)
+                                .unwrap_or_default(),
+                        )
+                    };
+                    if let Some(newest) = found
+                        .iter()
+                        .max_by_key(|entry| entry.received_at.or(entry.sent_at).unwrap_or(i64::MIN))
+                    {
+                        let conversation = newest
+                            .conversation_id
+                            .clone()
+                            .filter(|value| !value.trim().is_empty())
+                            .unwrap_or_else(|| newest.id.clone());
+                        items.push(json!({
+                            "kind": item.kind,
+                            "id": item.id,
+                            "exists": true,
+                            "folderId": newest.folder_id,
+                            "conversationId": conversation,
+                            "label": newest.subject,
+                        }));
+                    } else {
+                        items.push(json!({
+                            "kind": item.kind,
+                            "id": item.id,
+                            "exists": false,
+                            "label": ""
+                        }));
+                    }
+                }
+                "person" => {
+                    let email = item.id.trim();
+                    items.push(json!({
+                        "kind": item.kind,
+                        "id": item.id,
+                        "exists": !email.is_empty() && email.contains('@'),
+                        "label": email
+                    }));
+                }
+                "event" | "draft" | "attachment" => {
+                    if let Some(found) = state.store.get_item(&item.id).ok().flatten() {
+                        let conversation = found
+                            .conversation_id
+                            .clone()
+                            .filter(|value| !value.trim().is_empty())
+                            .unwrap_or_else(|| found.id.clone());
+                        items.push(json!({
+                            "kind": item.kind,
+                            "id": item.id,
+                            "exists": true,
+                            "folderId": found.folder_id,
+                            "conversationId": conversation,
+                            "label": found.subject,
+                        }));
+                    } else {
+                        items.push(json!({
+                            "kind": item.kind,
+                            "id": item.id,
+                            "exists": false,
+                            "label": ""
+                        }));
+                    }
+                }
+                _ => items.push(json!({
+                    "kind": item.kind,
+                    "id": item.id,
+                    "exists": false,
+                    "label": ""
+                })),
+            }
+        }
+        Ok(json!({"items": items}))
+    }
+}
+
+fn split_category_query(query: &str) -> (String, Option<String>) {
+    let mut text = String::new();
+    let mut category = None;
+    let mut chars = query.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character.is_whitespace() {
+            continue;
+        }
+        let mut token = String::new();
+        let prefix = if character == '-' {
+            token.push(character);
+            chars.next().unwrap_or_default()
+        } else {
+            character
+        };
+        token.push(prefix);
+        while let Some(&next) = chars.peek() {
+            if next.is_whitespace() {
+                break;
+            }
+            token.push(chars.next().unwrap());
+        }
+        if let Some(rest) = token
+            .strip_prefix("category:")
+            .or_else(|| token.strip_prefix("-category:"))
+        {
+            let mut value = rest.to_owned();
+            if value.starts_with('"') {
+                value.remove(0);
+                // Support a quoted value with spaces.
+                while !value.ends_with('"') {
+                    match chars.next() {
+                        Some(' ') => value.push(' '),
+                        Some(next) => value.push(next),
+                        None => break,
+                    }
+                }
+                if value.ends_with('"') {
+                    value.pop();
+                }
+            }
+            if token.starts_with("-category:") {
+                // Keep negated category as text for now.
+                text.push_str(&token);
+                text.push(' ');
+            } else if !value.trim().is_empty() {
+                category = Some(value.trim().to_owned());
+            }
+        } else {
+            text.push_str(&token);
+            text.push(' ');
+        }
+    }
+    (text.trim().to_owned(), category)
+}
+
+fn conversation_hint(store: &Store, conversation_id: &str) -> (Option<String>, Option<String>) {
+    let items = store
+        .list_conversation_items(conversation_id)
+        .unwrap_or_default();
+    let newest = items
+        .iter()
+        .filter(|item| !item.is_draft)
+        .max_by_key(|item| item.received_at.or(item.sent_at).unwrap_or(i64::MIN));
+    let domain = newest
+        .and_then(|item| item.sender.as_ref())
+        .and_then(|sender| sender.address.split_once('@').map(|(_, domain)| domain))
+        .map(|domain| domain.trim().to_ascii_lowercase())
+        .filter(|domain| !domain.is_empty());
+    let subject = newest
+        .map(|item| item.subject.chars().take(60).collect::<String>())
+        .filter(|subject| !subject.trim().is_empty());
+    (domain, subject)
+}
+
 async fn refresh(state: &Mailbox) -> Result<(), String> {
     let mut client = state.client.lock().await;
+    let mut new_item_folders = vec![state.inbox_id.clone()];
+    if let Some(sent_id) = sent_folder_id(&state.store) {
+        new_item_folders.push(sent_id);
+    }
     let report = sync::SyncEngine::new(&mut client, &state.store)
         .with_new_mail_filter(state.inbox_id.as_str(), state.email.as_str())
+        .with_new_item_folders(new_item_folders)
         .sync_all()
         .await
         .map_err(|error| {
-            synclog::line(format_args!("connect: first sync failed: {}", sync::describe(&error)));
+            synclog::line(format_args!(
+                "connect: first sync failed: {}",
+                sync::describe(&error)
+            ));
             "Could not synchronize the mailbox"
         })?;
     for (folder, error) in report.failures() {
@@ -2497,27 +3814,34 @@ fn list_items(
 /// Keep the items that sit in a mail folder. A meeting's calendar entry shares
 /// its conversation id with the invitation, but it is not a message and has no
 /// sender. Items in a folder the store does not know are kept, not guessed away.
-pub(crate) fn mail_items_only(store: &Store, items: Vec<mail_agent_store::ItemRecord>) -> Vec<mail_agent_store::ItemRecord> {
+pub(crate) fn mail_items_only(
+    store: &Store,
+    items: Vec<mail_agent_store::ItemRecord>,
+) -> Vec<mail_agent_store::ItemRecord> {
     let mut mail_folder: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     items
         .into_iter()
         .filter(|item| {
-            *mail_folder.entry(item.folder_id.clone()).or_insert_with(|| {
-                store
-                    .get_folder(&item.folder_id)
-                    .ok()
-                    .flatten()
-                    .is_none_or(|folder| sync::is_mail_folder(folder.folder_class.as_deref()))
-            })
+            *mail_folder
+                .entry(item.folder_id.clone())
+                .or_insert_with(|| {
+                    store
+                        .get_folder(&item.folder_id)
+                        .ok()
+                        .flatten()
+                        .is_none_or(|folder| sync::is_mail_folder(folder.folder_class.as_deref()))
+                })
         })
         .collect()
 }
 
 fn flag_target(store: &Store, id: &str) -> Result<mail_agent_store::ItemRecord, String> {
-    let item = store.get_item(id)
+    let item = store
+        .get_item(id)
         .map_err(|_| "Could not read the local message")?
         .ok_or("Message not found; open the individual message to flag it")?;
-    let folder = store.get_folder(&item.folder_id)
+    let folder = store
+        .get_folder(&item.folder_id)
         .map_err(|_| "Could not read the message folder")?
         .ok_or("Message folder not found; sync and try again")?;
     if !sync::is_mail_folder(folder.folder_class.as_deref()) {
@@ -2558,15 +3882,26 @@ fn list_items_from_store(
                     .list_conversation_items(conversation)
                     .map_err(|_| "Could not read the conversation")?
                     .into_iter()
-                    .filter(|item| item.folder_id == hit.item.folder_id)
+                    .filter(|item| query.cross_folder || item.folder_id == hit.item.folder_id)
                     .collect();
-                let mut summary = presentation::conversation_summary_from_store_items(&thread, account_id)
-                    .unwrap_or_else(|| {
-                        presentation::conversation_summary_from_store_item(&hit.item, account_id)
-                    });
-                let flagged_id = store
-                    .latest_flagged_item_id(&hit.item.folder_id, conversation)
-                    .map_err(|_| "Could not read conversation flags")?;
+                let mut summary =
+                    presentation::conversation_summary_from_store_items(&thread, account_id)
+                        .unwrap_or_else(|| {
+                            presentation::conversation_summary_from_store_item(
+                                &hit.item, account_id,
+                            )
+                        });
+                let flagged_id = if query.cross_folder {
+                    thread
+                        .iter()
+                        .filter(|item| item.flagged == Some(true))
+                        .max_by_key(|item| item.received_at.or(item.sent_at).unwrap_or(i64::MIN))
+                        .map(|item| item.id.clone())
+                } else {
+                    store
+                        .latest_flagged_item_id(&hit.item.folder_id, conversation)
+                        .map_err(|_| "Could not read conversation flags")?
+                };
                 summary.flagged = flagged_id.is_some();
                 summary.flag_target_id = Some(flagged_id.unwrap_or_else(|| hit.item.id.clone()));
                 Some(summary)
@@ -2890,15 +4225,36 @@ mod tests {
     fn flag_command_needs_an_explicit_value_and_resolves_only_exact_mail_ids() {
         use mail_agent_store::{FolderRecord, ItemRecord, StoreKey};
         for value in [true, false] {
-            assert!(matches!(serde_json::from_value::<Request>(json!({"op":"toggle_flag","accountId":"a","ids":["i"],"value":value})).unwrap(), Request::ToggleFlag { value: parsed, .. } if parsed == value));
+            assert!(
+                matches!(serde_json::from_value::<Request>(json!({"op":"toggle_flag","accountId":"a","ids":["i"],"value":value})).unwrap(), Request::ToggleFlag { value: parsed, .. } if parsed == value)
+            );
         }
-        assert!(serde_json::from_value::<Request>(json!({"op":"toggle_flag","accountId":"a","ids":["i"]})).is_err());
-        let store = Store::open_in_memory(&StoreKey::from_passphrase("synthetic-flag-contract")).unwrap();
+        assert!(
+            serde_json::from_value::<Request>(
+                json!({"op":"toggle_flag","accountId":"a","ids":["i"]})
+            )
+            .is_err()
+        );
+        let store =
+            Store::open_in_memory(&StoreKey::from_passphrase("synthetic-flag-contract")).unwrap();
         for (folder, class) in [("inbox", "IPF.Note"), ("calendar", "IPF.Appointment")] {
-            store.upsert_folder(&FolderRecord { id: folder.into(), folder_class: Some(class.into()), ..Default::default() }).unwrap();
+            store
+                .upsert_folder(&FolderRecord {
+                    id: folder.into(),
+                    folder_class: Some(class.into()),
+                    ..Default::default()
+                })
+                .unwrap();
         }
         for (id, folder) in [("m1", "inbox"), ("m2", "calendar")] {
-            store.upsert_item(&ItemRecord { id: id.into(), folder_id: folder.into(), conversation_id: Some("thread".into()), ..Default::default() }).unwrap();
+            store
+                .upsert_item(&ItemRecord {
+                    id: id.into(),
+                    folder_id: folder.into(),
+                    conversation_id: Some("thread".into()),
+                    ..Default::default()
+                })
+                .unwrap();
         }
         assert_eq!(flag_target(&store, "m1").unwrap().id, "m1");
         assert!(flag_target(&store, "thread").is_err());
@@ -2950,7 +4306,11 @@ mod tests {
             .unwrap();
 
         let after = list_inbox(&runtime, &account_id, &inbox_id).await;
-        assert_eq!(after["total"], before_total + 3, "no delivered item may be missing");
+        assert_eq!(
+            after["total"],
+            before_total + 3,
+            "no delivered item may be missing"
+        );
         let subjects: Vec<&str> = after["items"]
             .as_array()
             .unwrap()
@@ -2959,7 +4319,11 @@ mod tests {
             .collect();
         assert_eq!(
             &subjects[..3],
-            ["Mail after the invite", "Invitation: sprint review", "Ordinary mail"],
+            [
+                "Mail after the invite",
+                "Invitation: sprint review",
+                "Ordinary mail"
+            ],
             "the invitation sits between the mail around it, by date"
         );
     }
@@ -3011,7 +4375,10 @@ mod tests {
             .dispatch(json!({"op":"get_conversation","accountId":account_id,"conversationId":conversation}))
             .await
             .expect("the invitation must open");
-        assert_eq!(opened["messages"][0]["from"]["email"], "organizer@example.test");
+        assert_eq!(
+            opened["messages"][0]["from"]["email"],
+            "organizer@example.test"
+        );
     }
 
     #[tokio::test]
@@ -3074,7 +4441,11 @@ mod tests {
             stray.sender = None;
             state.store.upsert_item(&stray).unwrap();
             assert_eq!(
-                state.store.list_conversation_items(conversation).unwrap().len(),
+                state
+                    .store
+                    .list_conversation_items(conversation)
+                    .unwrap()
+                    .len(),
                 2,
                 "the store really holds both rows"
             );
@@ -3090,15 +4461,37 @@ mod tests {
 
         // The calendar folder still appears as a calendar, not as a mail folder.
         let after = runtime.dispatch(json!({"op":"bootstrap"})).await.unwrap();
-        assert!(after["calendars"].as_array().unwrap().iter().any(|c| c["name"] == "Calendar"));
-        assert!(!after["folders"].as_array().unwrap().iter().any(|f| f["name"] == "Calendar"));
+        assert!(
+            after["calendars"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "Calendar")
+        );
+        assert!(
+            !after["folders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["name"] == "Calendar")
+        );
         for name in ["Contacts", "Tasks"] {
             assert!(
-                !after["folders"].as_array().unwrap().iter().any(|f| f["name"] == name),
+                !after["folders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f["name"] == name),
                 "{name} is not a mail folder"
             );
         }
-        assert!(after["folders"].as_array().unwrap().iter().any(|f| f["name"] == "Inbox"));
+        assert!(
+            after["folders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["name"] == "Inbox")
+        );
     }
 
     async fn connected_meeting_mailbox() -> (
@@ -3166,16 +4559,26 @@ mod tests {
         }
 
         // The server files the copy of an answer in Sent Items after the last sync.
-        server
-            .exchange()
-            .deliver_message("sentitems", "Accepted: Sprint review", "2026-12-09T11:00:00Z");
-        assert_eq!(count(&runtime, &account_id, &sent_id).await, 0, "not synced yet");
+        server.exchange().deliver_message(
+            "sentitems",
+            "Accepted: Sprint review",
+            "2026-12-09T11:00:00Z",
+        );
+        assert_eq!(
+            count(&runtime, &account_id, &sent_id).await,
+            0,
+            "not synced yet"
+        );
 
         runtime
             .dispatch(json!({"op":"sync_action","action":"folder","folderId":sent_id}))
             .await
             .unwrap();
-        assert_eq!(count(&runtime, &account_id, &sent_id).await, 1, "opening Sent pulls it");
+        assert_eq!(
+            count(&runtime, &account_id, &sent_id).await,
+            1,
+            "opening Sent pulls it"
+        );
 
         // The Inbox alias goes through the cheaper Inbox sync.
         runtime
@@ -3196,7 +4599,11 @@ mod tests {
     #[tokio::test]
     async fn an_invitation_opens_as_a_meeting_card_with_its_details() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let id = server.exchange().deliver_meeting_request("inbox", "Sprint review", "2026-12-09T10:00:00Z");
+        let id = server.exchange().deliver_meeting_request(
+            "inbox",
+            "Sprint review",
+            "2026-12-09T10:00:00Z",
+        );
         server.exchange().tune_meeting(
             &id,
             true,
@@ -3204,11 +4611,17 @@ mod tests {
             false,
             Some("<p>Join: https://teams.microsoft.com/l/meetup-join/abc123.</p>"),
         );
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
 
         let message = open_message(&runtime, &account_id, &id).await;
         let meeting = &message["meeting"];
-        assert!(meeting.is_object(), "an invitation must carry a meeting: {message}");
+        assert!(
+            meeting.is_object(),
+            "an invitation must carry a meeting: {message}"
+        );
         assert_eq!(meeting["kind"], "request");
         assert_eq!(meeting["title"], "Sprint review");
         assert_eq!(meeting["start"], "2026-12-17T09:00:00Z");
@@ -3218,7 +4631,10 @@ mod tests {
         assert_eq!(meeting["organizer"]["email"], "organizer@example.test");
         assert_eq!(meeting["myResponse"], "needs-action");
         assert_eq!(meeting["conflictCount"], 2);
-        assert_eq!(meeting["onlineUrl"], "https://teams.microsoft.com/l/meetup-join/abc123");
+        assert_eq!(
+            meeting["onlineUrl"],
+            "https://teams.microsoft.com/l/meetup-join/abc123"
+        );
         let invitees = meeting["invitees"].as_array().unwrap();
         assert_eq!(invitees.len(), 3, "two required and one optional");
         assert_eq!(invitees[2]["optional"], true);
@@ -3228,16 +4644,40 @@ mod tests {
     #[tokio::test]
     async fn a_reply_and_a_cancellation_say_what_they_are() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let accepted = server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Resp.Pos", "Accepted: Sprint review", "2026-12-09T11:00:00Z");
-        let tentative = server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Resp.Tent", "Tentative: Sprint review", "2026-12-09T11:30:00Z");
-        let cancelled = server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Canceled", "Canceled: Sprint review", "2026-12-09T12:00:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let accepted = server.exchange().deliver_meeting_message(
+            "inbox",
+            "IPM.Schedule.Meeting.Resp.Pos",
+            "Accepted: Sprint review",
+            "2026-12-09T11:00:00Z",
+        );
+        let tentative = server.exchange().deliver_meeting_message(
+            "inbox",
+            "IPM.Schedule.Meeting.Resp.Tent",
+            "Tentative: Sprint review",
+            "2026-12-09T11:30:00Z",
+        );
+        let cancelled = server.exchange().deliver_meeting_message(
+            "inbox",
+            "IPM.Schedule.Meeting.Canceled",
+            "Canceled: Sprint review",
+            "2026-12-09T12:00:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
 
         let reply = open_message(&runtime, &account_id, &accepted).await["meeting"].clone();
         assert_eq!(reply["kind"], "response");
         assert_eq!(reply["replier"]["response"], "accepted");
-        assert_eq!(reply["replier"]["contact"]["email"], "organizer@example.test");
-        assert_eq!(reply["myResponse"], "needs-action", "someone else's answer is not mine");
+        assert_eq!(
+            reply["replier"]["contact"]["email"],
+            "organizer@example.test"
+        );
+        assert_eq!(
+            reply["myResponse"], "needs-action",
+            "someone else's answer is not mine"
+        );
 
         let tent = open_message(&runtime, &account_id, &tentative).await["meeting"].clone();
         assert_eq!(tent["replier"]["response"], "tentative");
@@ -3245,14 +4685,22 @@ mod tests {
         let gone = open_message(&runtime, &account_id, &cancelled).await["meeting"].clone();
         assert_eq!(gone["kind"], "cancellation");
         assert!(gone["replier"].is_null());
-        assert_eq!(gone["start"], "2026-12-17T09:00:00Z", "a cancellation still says which meeting");
+        assert_eq!(
+            gone["start"], "2026-12-17T09:00:00Z",
+            "a cancellation still says which meeting"
+        );
     }
 
     #[tokio::test]
     async fn ordinary_mail_has_no_meeting_card() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let id = server.exchange().deliver_message("inbox", "Lunch?", "2026-12-09T10:00:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let id = server
+            .exchange()
+            .deliver_message("inbox", "Lunch?", "2026-12-09T10:00:00Z");
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
         let message = open_message(&runtime, &account_id, &id).await;
         assert!(message["meeting"].is_null(), "{message}");
     }
@@ -3260,8 +4708,15 @@ mod tests {
     #[tokio::test]
     async fn accepting_an_invitation_sends_the_right_request_and_the_card_shows_it() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let id = server.exchange().deliver_meeting_request("inbox", "Sprint review", "2026-12-09T10:00:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let id = server.exchange().deliver_meeting_request(
+            "inbox",
+            "Sprint review",
+            "2026-12-09T10:00:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
         assert!(server.exchange().meeting_answers().is_empty());
 
         let answered = runtime
@@ -3273,16 +4728,29 @@ mod tests {
         assert_eq!(sent[0].request_id, id);
         assert_eq!(sent[0].element, "AcceptItem");
         assert_eq!(sent[0].disposition, "SendAndSaveCopy");
-        assert!(sent[0].change_key.is_some(), "the revision the user saw is sent");
+        assert!(
+            sent[0].change_key.is_some(),
+            "the revision the user saw is sent"
+        );
         assert_eq!(answered["message"]["meeting"]["myResponse"], "accepted");
     }
 
     #[tokio::test]
     async fn tentative_and_decline_use_their_own_requests() {
-        for (response, element) in [("tentative", "TentativelyAcceptItem"), ("declined", "DeclineItem")] {
+        for (response, element) in [
+            ("tentative", "TentativelyAcceptItem"),
+            ("declined", "DeclineItem"),
+        ] {
             let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-            let id = server.exchange().deliver_meeting_request("inbox", "Standup", "2026-12-09T10:00:00Z");
-            runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+            let id = server.exchange().deliver_meeting_request(
+                "inbox",
+                "Standup",
+                "2026-12-09T10:00:00Z",
+            );
+            runtime
+                .dispatch(json!({"op":"sync_action","action":"now"}))
+                .await
+                .unwrap();
             runtime
                 .dispatch(json!({"op":"respond_to_meeting","accountId":account_id,"messageId":id,"response":response}))
                 .await
@@ -3294,14 +4762,38 @@ mod tests {
     #[tokio::test]
     async fn only_a_current_invitation_can_be_answered() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let reply = server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Resp.Pos", "Accepted: x", "2026-12-09T11:00:00Z");
-        let cancelled = server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Canceled", "Canceled: x", "2026-12-09T12:00:00Z");
-        let stale = server.exchange().deliver_meeting_request("inbox", "Old version", "2026-12-09T13:00:00Z");
+        let reply = server.exchange().deliver_meeting_message(
+            "inbox",
+            "IPM.Schedule.Meeting.Resp.Pos",
+            "Accepted: x",
+            "2026-12-09T11:00:00Z",
+        );
+        let cancelled = server.exchange().deliver_meeting_message(
+            "inbox",
+            "IPM.Schedule.Meeting.Canceled",
+            "Canceled: x",
+            "2026-12-09T12:00:00Z",
+        );
+        let stale = server.exchange().deliver_meeting_request(
+            "inbox",
+            "Old version",
+            "2026-12-09T13:00:00Z",
+        );
         server.exchange().tune_meeting(&stale, false, 0, true, None);
-        let mail = server.exchange().deliver_message("inbox", "Plain mail", "2026-12-09T14:00:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let mail = server
+            .exchange()
+            .deliver_message("inbox", "Plain mail", "2026-12-09T14:00:00Z");
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
 
-        for (id, why) in [(reply, "a reply"), (cancelled, "a cancellation"), (stale, "an outdated invitation"), (mail, "plain mail")] {
+        for (id, why) in [
+            (reply, "a reply"),
+            (cancelled, "a cancellation"),
+            (stale, "an outdated invitation"),
+            (mail, "plain mail"),
+        ] {
             let result = runtime
                 .dispatch(json!({"op":"respond_to_meeting","accountId":account_id,"messageId":id,"response":"accepted"}))
                 .await;
@@ -3311,7 +4803,10 @@ mod tests {
             .dispatch(json!({"op":"respond_to_meeting","accountId":account_id,"messageId":"missing","response":"accepted"}))
             .await;
         assert!(nothing.is_err());
-        assert!(server.exchange().meeting_answers().is_empty(), "nothing was sent for any of them");
+        assert!(
+            server.exchange().meeting_answers().is_empty(),
+            "nothing was sent for any of them"
+        );
     }
 
     /// M4: an invitation that was already opened (so its card is cached) must
@@ -3319,17 +4814,30 @@ mod tests {
     #[tokio::test]
     async fn an_opened_invitation_is_refreshed_when_a_newer_one_replaces_it() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let id = server.exchange().deliver_meeting_request("inbox", "Sprint review", "2026-12-09T10:00:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let id = server.exchange().deliver_meeting_request(
+            "inbox",
+            "Sprint review",
+            "2026-12-09T10:00:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
         let before = open_message(&runtime, &account_id, &id).await["meeting"].clone();
         assert_eq!(before["kind"], "request");
         assert!(before["outOfDate"].is_null(), "current at first: {before}");
 
         server.exchange().supersede_meeting(&id);
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
 
         let after = open_message(&runtime, &account_id, &id).await["meeting"].clone();
-        assert_eq!(after["outOfDate"], true, "the card must not stay on the cached copy");
+        assert_eq!(
+            after["outOfDate"], true,
+            "the card must not stay on the cached copy"
+        );
         let conversation = runtime
             .dispatch(json!({"op":"get_message","accountId":account_id,"messageId":id}))
             .await
@@ -3342,8 +4850,15 @@ mod tests {
     #[tokio::test]
     async fn a_stale_invitation_is_refused_even_before_the_update_has_synced() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let id = server.exchange().deliver_meeting_request("inbox", "Sprint review", "2026-12-09T10:00:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let id = server.exchange().deliver_meeting_request(
+            "inbox",
+            "Sprint review",
+            "2026-12-09T10:00:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
         assert!(open_message(&runtime, &account_id, &id).await["meeting"]["outOfDate"].is_null());
 
         server.exchange().supersede_meeting(&id);
@@ -3354,8 +4869,15 @@ mod tests {
             .unwrap_err();
 
         assert!(error.contains("replaced by a newer one"), "{error}");
-        assert!(server.exchange().meeting_answers().is_empty(), "nothing was sent");
-        assert_eq!(server.exchange().write_attempts(), writes, "no write of any kind");
+        assert!(
+            server.exchange().meeting_answers().is_empty(),
+            "nothing was sent"
+        );
+        assert_eq!(
+            server.exchange().write_attempts(),
+            writes,
+            "no write of any kind"
+        );
         let card = open_message(&runtime, &account_id, &id).await["meeting"].clone();
         assert_eq!(card["outOfDate"], true, "and the card now says so");
     }
@@ -3363,6 +4885,7 @@ mod tests {
     /// Deliver a request for the meeting `uid`, optionally for one occurrence,
     /// at the organizer's revision `sequence`. The server never marks the older
     /// request out of date, as in the live runs.
+    #[allow(clippy::too_many_arguments)]
     fn deliver_versioned_request(
         server: &mock_exchange::MockServer,
         subject: &str,
@@ -3373,8 +4896,12 @@ mod tests {
         start: &str,
         end: &str,
     ) -> String {
-        let id = server.exchange().deliver_meeting_request("inbox", subject, received);
-        server.exchange().set_meeting_identity(&id, uid, occurrence, sequence, received);
+        let id = server
+            .exchange()
+            .deliver_meeting_request("inbox", subject, received);
+        server
+            .exchange()
+            .set_meeting_identity(&id, uid, occurrence, sequence, received);
         server.exchange().set_meeting_time(&id, start, end);
         id
     }
@@ -3390,30 +4917,81 @@ mod tests {
     #[tokio::test]
     async fn a_time_update_replaces_the_older_request_even_when_the_server_does_not_flag_it() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let old = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:00:00Z", "uid-1", None, 0, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
-        assert!(open_message(&runtime, &account_id, &old).await["meeting"]["outOfDate"].is_null(), "alone, it is current");
+        let old = deliver_versioned_request(
+            &server,
+            "Weekly sync",
+            "2026-12-09T10:00:00Z",
+            "uid-1",
+            None,
+            0,
+            "2026-12-17T03:00:00Z",
+            "2026-12-17T03:30:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
+        assert!(
+            open_message(&runtime, &account_id, &old).await["meeting"]["outOfDate"].is_null(),
+            "alone, it is current"
+        );
 
-        let update = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:05:00Z", "uid-1", None, 1, "2026-12-17T04:00:00Z", "2026-12-17T04:30:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let update = deliver_versioned_request(
+            &server,
+            "Weekly sync",
+            "2026-12-09T10:05:00Z",
+            "uid-1",
+            None,
+            1,
+            "2026-12-17T04:00:00Z",
+            "2026-12-17T04:30:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
         // A second full sync and a fresh read change nothing.
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
 
         let old_card = open_message(&runtime, &account_id, &old).await["meeting"].clone();
-        assert_eq!(old_card["outOfDate"], true, "the older request hides its controls: {old_card}");
-        assert_eq!(old_card["start"], "2026-12-17T03:00:00Z", "and still shows its own time");
+        assert_eq!(
+            old_card["outOfDate"], true,
+            "the older request hides its controls: {old_card}"
+        );
+        assert_eq!(
+            old_card["start"], "2026-12-17T03:00:00Z",
+            "and still shows its own time"
+        );
         let new_card = open_message(&runtime, &account_id, &update).await["meeting"].clone();
-        assert!(new_card["outOfDate"].is_null(), "the newest request stays answerable: {new_card}");
+        assert!(
+            new_card["outOfDate"].is_null(),
+            "the newest request stays answerable: {new_card}"
+        );
         assert_eq!(new_card["start"], "2026-12-17T04:00:00Z");
-        assert_eq!(new_card["identityKey"], old_card["identityKey"], "same meeting");
+        assert_eq!(
+            new_card["identityKey"], old_card["identityKey"],
+            "same meeting"
+        );
 
         let writes = server.exchange().write_attempts();
         let error = answer(&runtime, &account_id, &old).await.unwrap_err();
         assert!(error.contains("replaced by a newer one"), "{error}");
-        assert!(server.exchange().meeting_answers().is_empty(), "nothing was sent for the old one");
-        assert_eq!(server.exchange().write_attempts(), writes, "no write of any kind");
+        assert!(
+            server.exchange().meeting_answers().is_empty(),
+            "nothing was sent for the old one"
+        );
+        assert_eq!(
+            server.exchange().write_attempts(),
+            writes,
+            "no write of any kind"
+        );
 
-        answer(&runtime, &account_id, &update).await.expect("the update can be answered");
+        answer(&runtime, &account_id, &update)
+            .await
+            .expect("the update can be answered");
         // Retrying the old one after the new one was answered still sends nothing.
         assert!(answer(&runtime, &account_id, &old).await.is_err());
         let sent = server.exchange().meeting_answers();
@@ -3426,10 +5004,31 @@ mod tests {
     #[tokio::test]
     async fn an_answer_to_the_old_request_is_refused_before_the_update_has_synced() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let old = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:00:00Z", "uid-1", None, 0, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let old = deliver_versioned_request(
+            &server,
+            "Weekly sync",
+            "2026-12-09T10:00:00Z",
+            "uid-1",
+            None,
+            0,
+            "2026-12-17T03:00:00Z",
+            "2026-12-17T03:30:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
         open_message(&runtime, &account_id, &old).await;
-        deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:05:00Z", "uid-1", None, 1, "2026-12-17T04:00:00Z", "2026-12-17T04:30:00Z");
+        deliver_versioned_request(
+            &server,
+            "Weekly sync",
+            "2026-12-09T10:05:00Z",
+            "uid-1",
+            None,
+            1,
+            "2026-12-17T04:00:00Z",
+            "2026-12-17T04:30:00Z",
+        );
 
         let writes = server.exchange().write_attempts();
         let error = answer(&runtime, &account_id, &old).await.unwrap_err();
@@ -3442,12 +5041,38 @@ mod tests {
     #[tokio::test]
     async fn the_organizers_revision_order_wins_over_arrival_order() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let newer = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:00:00Z", "uid-1", None, 3, "2026-12-17T04:00:00Z", "2026-12-17T04:30:00Z");
-        let late_older = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:10:00Z", "uid-1", None, 2, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let newer = deliver_versioned_request(
+            &server,
+            "Weekly sync",
+            "2026-12-09T10:00:00Z",
+            "uid-1",
+            None,
+            3,
+            "2026-12-17T04:00:00Z",
+            "2026-12-17T04:30:00Z",
+        );
+        let late_older = deliver_versioned_request(
+            &server,
+            "Weekly sync",
+            "2026-12-09T10:10:00Z",
+            "uid-1",
+            None,
+            2,
+            "2026-12-17T03:00:00Z",
+            "2026-12-17T03:30:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
 
-        assert!(open_message(&runtime, &account_id, &newer).await["meeting"]["outOfDate"].is_null());
-        assert_eq!(open_message(&runtime, &account_id, &late_older).await["meeting"]["outOfDate"], true);
+        assert!(
+            open_message(&runtime, &account_id, &newer).await["meeting"]["outOfDate"].is_null()
+        );
+        assert_eq!(
+            open_message(&runtime, &account_id, &late_older).await["meeting"]["outOfDate"],
+            true
+        );
     }
 
     /// Occurrences of one series are different meetings for this purpose: an
@@ -3455,16 +5080,58 @@ mod tests {
     #[tokio::test]
     async fn an_update_to_one_occurrence_leaves_the_other_occurrences_answerable() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let monday = deliver_versioned_request(&server, "Standup", "2026-12-09T10:00:00Z", "series-1", Some("2026-12-14T09:00:00Z"), 0, "2026-12-14T09:00:00Z", "2026-12-14T09:15:00Z");
-        let tuesday = deliver_versioned_request(&server, "Standup", "2026-12-09T10:01:00Z", "series-1", Some("2026-12-15T09:00:00Z"), 0, "2026-12-15T09:00:00Z", "2026-12-15T09:15:00Z");
-        let monday_update = deliver_versioned_request(&server, "Standup", "2026-12-09T10:20:00Z", "series-1", Some("2026-12-14T09:00:00Z"), 1, "2026-12-14T10:00:00Z", "2026-12-14T10:15:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let monday = deliver_versioned_request(
+            &server,
+            "Standup",
+            "2026-12-09T10:00:00Z",
+            "series-1",
+            Some("2026-12-14T09:00:00Z"),
+            0,
+            "2026-12-14T09:00:00Z",
+            "2026-12-14T09:15:00Z",
+        );
+        let tuesday = deliver_versioned_request(
+            &server,
+            "Standup",
+            "2026-12-09T10:01:00Z",
+            "series-1",
+            Some("2026-12-15T09:00:00Z"),
+            0,
+            "2026-12-15T09:00:00Z",
+            "2026-12-15T09:15:00Z",
+        );
+        let monday_update = deliver_versioned_request(
+            &server,
+            "Standup",
+            "2026-12-09T10:20:00Z",
+            "series-1",
+            Some("2026-12-14T09:00:00Z"),
+            1,
+            "2026-12-14T10:00:00Z",
+            "2026-12-14T10:15:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
 
-        assert_eq!(open_message(&runtime, &account_id, &monday).await["meeting"]["outOfDate"], true, "only the updated occurrence's old request is replaced");
-        assert!(open_message(&runtime, &account_id, &tuesday).await["meeting"]["outOfDate"].is_null(), "another occurrence is unaffected");
-        assert!(open_message(&runtime, &account_id, &monday_update).await["meeting"]["outOfDate"].is_null());
+        assert_eq!(
+            open_message(&runtime, &account_id, &monday).await["meeting"]["outOfDate"],
+            true,
+            "only the updated occurrence's old request is replaced"
+        );
+        assert!(
+            open_message(&runtime, &account_id, &tuesday).await["meeting"]["outOfDate"].is_null(),
+            "another occurrence is unaffected"
+        );
+        assert!(
+            open_message(&runtime, &account_id, &monday_update).await["meeting"]["outOfDate"]
+                .is_null()
+        );
 
-        answer(&runtime, &account_id, &tuesday).await.expect("Tuesday is still answerable");
+        answer(&runtime, &account_id, &tuesday)
+            .await
+            .expect("Tuesday is still answerable");
         assert!(answer(&runtime, &account_id, &monday).await.is_err());
         let sent = server.exchange().meeting_answers();
         assert_eq!(sent.len(), 1);
@@ -3477,20 +5144,54 @@ mod tests {
     #[tokio::test]
     async fn unrelated_meetings_and_messages_without_identity_are_never_matched() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let first = deliver_versioned_request(&server, "Budget", "2026-12-09T10:00:00Z", "uid-a", None, 0, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
-        let second = deliver_versioned_request(&server, "Budget", "2026-12-09T10:30:00Z", "uid-b", None, 5, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
+        let first = deliver_versioned_request(
+            &server,
+            "Budget",
+            "2026-12-09T10:00:00Z",
+            "uid-a",
+            None,
+            0,
+            "2026-12-17T03:00:00Z",
+            "2026-12-17T03:30:00Z",
+        );
+        let second = deliver_versioned_request(
+            &server,
+            "Budget",
+            "2026-12-09T10:30:00Z",
+            "uid-b",
+            None,
+            5,
+            "2026-12-17T03:00:00Z",
+            "2026-12-17T03:30:00Z",
+        );
         // No identity at all: same subject, same organizer, later arrival.
-        let anon_old = server.exchange().deliver_meeting_request("inbox", "Offsite", "2026-12-09T11:00:00Z");
-        let anon_new = server.exchange().deliver_meeting_request("inbox", "Offsite", "2026-12-09T11:30:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let anon_old =
+            server
+                .exchange()
+                .deliver_meeting_request("inbox", "Offsite", "2026-12-09T11:00:00Z");
+        let anon_new =
+            server
+                .exchange()
+                .deliver_meeting_request("inbox", "Offsite", "2026-12-09T11:30:00Z");
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
 
         for id in [&first, &second, &anon_old, &anon_new] {
             let card = open_message(&runtime, &account_id, id).await["meeting"].clone();
             assert!(card["outOfDate"].is_null(), "{id}: {card}");
         }
-        assert!(open_message(&runtime, &account_id, &anon_old).await["meeting"]["identityKey"].is_null());
-        answer(&runtime, &account_id, &first).await.expect("the first meeting is answerable");
-        answer(&runtime, &account_id, &anon_old).await.expect("a message without identity is not guessed at");
+        assert!(
+            open_message(&runtime, &account_id, &anon_old).await["meeting"]["identityKey"]
+                .is_null()
+        );
+        answer(&runtime, &account_id, &first)
+            .await
+            .expect("the first meeting is answerable");
+        answer(&runtime, &account_id, &anon_old)
+            .await
+            .expect("a message without identity is not guessed at");
         assert_eq!(server.exchange().meeting_answers().len(), 2);
     }
 
@@ -3499,17 +5200,54 @@ mod tests {
     #[tokio::test]
     async fn a_later_cancellation_of_the_same_meeting_replaces_the_older_request() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let request = deliver_versioned_request(&server, "Sprint review", "2026-12-09T10:00:00Z", "uid-1", None, 0, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
-        let cancel = server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Canceled", "Canceled: Sprint review", "2026-12-09T12:00:00Z");
-        server.exchange().set_meeting_identity(&cancel, "uid-1", None, 1, "2026-12-09T12:00:00Z");
-        let other = deliver_versioned_request(&server, "Sprint review", "2026-12-09T13:00:00Z", "uid-2", None, 0, "2026-12-18T03:00:00Z", "2026-12-18T03:30:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let request = deliver_versioned_request(
+            &server,
+            "Sprint review",
+            "2026-12-09T10:00:00Z",
+            "uid-1",
+            None,
+            0,
+            "2026-12-17T03:00:00Z",
+            "2026-12-17T03:30:00Z",
+        );
+        let cancel = server.exchange().deliver_meeting_message(
+            "inbox",
+            "IPM.Schedule.Meeting.Canceled",
+            "Canceled: Sprint review",
+            "2026-12-09T12:00:00Z",
+        );
+        server
+            .exchange()
+            .set_meeting_identity(&cancel, "uid-1", None, 1, "2026-12-09T12:00:00Z");
+        let other = deliver_versioned_request(
+            &server,
+            "Sprint review",
+            "2026-12-09T13:00:00Z",
+            "uid-2",
+            None,
+            0,
+            "2026-12-18T03:00:00Z",
+            "2026-12-18T03:30:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
 
-        assert_eq!(open_message(&runtime, &account_id, &request).await["meeting"]["outOfDate"], true);
+        assert_eq!(
+            open_message(&runtime, &account_id, &request).await["meeting"]["outOfDate"],
+            true
+        );
         let card = open_message(&runtime, &account_id, &cancel).await["meeting"].clone();
         assert_eq!(card["kind"], "cancellation");
-        assert!(card["outOfDate"].is_null(), "a cancellation is not a replaced invitation");
-        assert!(open_message(&runtime, &account_id, &other).await["meeting"]["outOfDate"].is_null(), "another meeting keeps its controls");
+        assert!(
+            card["outOfDate"].is_null(),
+            "a cancellation is not a replaced invitation"
+        );
+        assert!(
+            open_message(&runtime, &account_id, &other).await["meeting"]["outOfDate"].is_null(),
+            "another meeting keeps its controls"
+        );
         assert!(answer(&runtime, &account_id, &request).await.is_err());
         assert!(server.exchange().meeting_answers().is_empty());
     }
@@ -3521,20 +5259,59 @@ mod tests {
     async fn a_server_that_refuses_the_identity_properties_still_syncs_without_guessing() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
         server.exchange().refuse_meeting_identity(true);
-        let old = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:00:00Z", "uid-1", None, 0, "2026-12-17T03:00:00Z", "2026-12-17T03:30:00Z");
-        let update = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:05:00Z", "uid-1", None, 1, "2026-12-17T04:00:00Z", "2026-12-17T04:30:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.expect("sync still works");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let old = deliver_versioned_request(
+            &server,
+            "Weekly sync",
+            "2026-12-09T10:00:00Z",
+            "uid-1",
+            None,
+            0,
+            "2026-12-17T03:00:00Z",
+            "2026-12-17T03:30:00Z",
+        );
+        let update = deliver_versioned_request(
+            &server,
+            "Weekly sync",
+            "2026-12-09T10:05:00Z",
+            "uid-1",
+            None,
+            1,
+            "2026-12-17T04:00:00Z",
+            "2026-12-17T04:30:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .expect("sync still works");
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
 
         let old_card = open_message(&runtime, &account_id, &old).await["meeting"].clone();
         assert_eq!(old_card["kind"], "request");
-        assert!(old_card["identityKey"].is_null(), "no identity was offered, so none is invented");
-        assert!(old_card["outOfDate"].is_null(), "and the old request is not guessed to be replaced");
-        assert!(open_message(&runtime, &account_id, &update).await["meeting"]["outOfDate"].is_null());
+        assert!(
+            old_card["identityKey"].is_null(),
+            "no identity was offered, so none is invented"
+        );
+        assert!(
+            old_card["outOfDate"].is_null(),
+            "and the old request is not guessed to be replaced"
+        );
+        assert!(
+            open_message(&runtime, &account_id, &update).await["meeting"]["outOfDate"].is_null()
+        );
         assert!(server.exchange().identity_refusals() >= 1);
         let refusals = server.exchange().identity_refusals();
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
-        assert_eq!(server.exchange().identity_refusals(), refusals, "the client stops asking once refused");
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            server.exchange().identity_refusals(),
+            refusals,
+            "the client stops asking once refused"
+        );
 
         // The server's own flag still protects the answer.
         server.exchange().supersede_meeting(&old);
@@ -3548,14 +5325,44 @@ mod tests {
     #[tokio::test]
     async fn two_copies_of_one_version_leave_exactly_one_answerable() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let first = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:00:00Z", "uid-1", None, 1, "2026-12-17T04:00:00Z", "2026-12-17T04:30:00Z");
-        let second = deliver_versioned_request(&server, "Weekly sync", "2026-12-09T10:00:05Z", "uid-1", None, 1, "2026-12-17T04:00:00Z", "2026-12-17T04:30:00Z");
-        server.exchange().set_meeting_identity(&second, "uid-1", None, 1, "2026-12-09T10:00:00Z");
-        server.exchange().set_meeting_identity(&first, "uid-1", None, 1, "2026-12-09T10:00:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let first = deliver_versioned_request(
+            &server,
+            "Weekly sync",
+            "2026-12-09T10:00:00Z",
+            "uid-1",
+            None,
+            1,
+            "2026-12-17T04:00:00Z",
+            "2026-12-17T04:30:00Z",
+        );
+        let second = deliver_versioned_request(
+            &server,
+            "Weekly sync",
+            "2026-12-09T10:00:05Z",
+            "uid-1",
+            None,
+            1,
+            "2026-12-17T04:00:00Z",
+            "2026-12-17T04:30:00Z",
+        );
+        server
+            .exchange()
+            .set_meeting_identity(&second, "uid-1", None, 1, "2026-12-09T10:00:00Z");
+        server
+            .exchange()
+            .set_meeting_identity(&first, "uid-1", None, 1, "2026-12-09T10:00:00Z");
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
 
-        assert_eq!(open_message(&runtime, &account_id, &first).await["meeting"]["outOfDate"], true);
-        assert!(open_message(&runtime, &account_id, &second).await["meeting"]["outOfDate"].is_null());
+        assert_eq!(
+            open_message(&runtime, &account_id, &first).await["meeting"]["outOfDate"],
+            true
+        );
+        assert!(
+            open_message(&runtime, &account_id, &second).await["meeting"]["outOfDate"].is_null()
+        );
         assert!(answer(&runtime, &account_id, &first).await.is_err());
         answer(&runtime, &account_id, &second).await.unwrap();
         assert_eq!(server.exchange().meeting_answers().len(), 1);
@@ -3564,8 +5371,15 @@ mod tests {
     #[tokio::test]
     async fn needs_action_is_not_an_answer() {
         let (server, _dir, runtime, account_id, _inbox) = connected_meeting_mailbox().await;
-        let id = server.exchange().deliver_meeting_request("inbox", "Sprint review", "2026-12-09T10:00:00Z");
-        runtime.dispatch(json!({"op":"sync_action","action":"now"})).await.unwrap();
+        let id = server.exchange().deliver_meeting_request(
+            "inbox",
+            "Sprint review",
+            "2026-12-09T10:00:00Z",
+        );
+        runtime
+            .dispatch(json!({"op":"sync_action","action":"now"}))
+            .await
+            .unwrap();
         let result = runtime
             .dispatch(json!({"op":"respond_to_meeting","accountId":account_id,"messageId":id,"response":"needs-action"}))
             .await;
@@ -3794,11 +5608,21 @@ mod tests {
             .dispatch(json!({"op":"send_message","draft":ui_contract_draft("send-with-attachment.json", &account_id)}))
             .await.unwrap();
         assert_eq!(error["status"], "rejected");
-        assert!(error["error"].as_str().unwrap().contains("Attachments aren't supported"));
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("Attachments aren't supported")
+        );
         let invalid_target = runtime
             .dispatch(json!({"op":"send_message","draft":ui_contract_draft("reply-ui-shape.json", &account_id)}))
             .await.unwrap();
-        assert!(invalid_target["error"].as_str().unwrap().contains("This item could not be verified"));
+        assert!(
+            invalid_target["error"]
+                .as_str()
+                .unwrap()
+                .contains("This item could not be verified")
+        );
         assert_eq!(invalid_target["status"], "rejected");
         assert_eq!(server.exchange().write_attempts(), before);
     }
@@ -3871,7 +5695,11 @@ mod tests {
             .dispatch(json!({"op":"save_draft","draft":draft.clone()}))
             .await
             .unwrap();
-        assert_eq!(server.exchange().item_count("drafts"), drafts_before + 1, "no second draft");
+        assert_eq!(
+            server.exchange().item_count("drafts"),
+            drafts_before + 1,
+            "no second draft"
+        );
 
         // An ambiguous failure on the send step is reported and not retried.
         let writes = server.exchange().write_attempts();
@@ -3884,21 +5712,33 @@ mod tests {
             server.exchange().write_attempts() <= writes + 1,
             "the failed write was attempted once and not repeated"
         );
-        assert_eq!(server.exchange().item_count("sentitems"), sent_before, "nothing was sent");
-        assert_eq!(server.exchange().item_count("drafts"), drafts_before + 1, "the draft is kept");
+        assert_eq!(
+            server.exchange().item_count("sentitems"),
+            sent_before,
+            "nothing was sent"
+        );
+        assert_eq!(
+            server.exchange().item_count("drafts"),
+            drafts_before + 1,
+            "the draft is kept"
+        );
 
         server.exchange().fail_next_writes(0);
         let after_failure = server.exchange().write_attempts();
         let blocked = runtime
             .dispatch(json!({"op":"send_message","draft":draft.clone()}))
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(blocked["status"], "blocked");
         assert_eq!(server.exchange().write_attempts(), after_failure);
 
         // A separate synthetic draft remains sendable without clearing the guard.
         draft.as_object_mut().unwrap().remove("id");
         draft["subject"] = json!("A separate message to save then send");
-        let saved = runtime.dispatch(json!({"op":"save_draft","draft":draft.clone()})).await.unwrap();
+        let saved = runtime
+            .dispatch(json!({"op":"save_draft","draft":draft.clone()}))
+            .await
+            .unwrap();
         draft["id"] = saved["draftId"].clone();
         let sent = runtime
             .dispatch(json!({"op":"send_message","draft":draft}))
@@ -3907,7 +5747,11 @@ mod tests {
         assert_eq!(sent["status"], "confirmed");
         assert_eq!(sent["needsReconcile"], false);
         assert_eq!(server.exchange().item_count("sentitems"), sent_before + 1);
-        assert_eq!(server.exchange().item_count("drafts"), drafts_before + 1, "only the unresolved draft stays");
+        assert_eq!(
+            server.exchange().item_count("drafts"),
+            drafts_before + 1,
+            "only the unresolved draft stays"
+        );
     }
 
     /// W2/W3: the item-change request must carry only values the EWS schema
@@ -3921,7 +5765,11 @@ mod tests {
         let conversation_id = item["id"].as_str().unwrap().to_owned();
         let was_unread = item["unreadCount"].as_u64().unwrap_or(0) > 0;
 
-        let op = if was_unread { "mark_read" } else { "mark_unread" };
+        let op = if was_unread {
+            "mark_read"
+        } else {
+            "mark_unread"
+        };
         let writes = server.exchange().write_attempts();
         let result = runtime
             .dispatch(json!({"op":op,"accountId":account_id,"ids":[conversation_id]}))
@@ -3936,7 +5784,11 @@ mod tests {
             .iter()
             .find(|candidate| candidate["id"] == conversation_id.as_str())
             .map(|candidate| candidate["unreadCount"].as_u64().unwrap_or(0) > 0);
-        assert_eq!(now_unread, Some(!was_unread), "the change reaches the server and syncs back");
+        assert_eq!(
+            now_unread,
+            Some(!was_unread),
+            "the change reaches the server and syncs back"
+        );
 
         runtime
             .dispatch(json!({"op":"categorize_messages","accountId":account_id,"ids":[conversation_id],"add":["red"],"remove":[]}))

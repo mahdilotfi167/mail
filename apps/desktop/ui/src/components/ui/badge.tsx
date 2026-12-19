@@ -1,7 +1,9 @@
 import type { ReactNode } from 'react';
+import { Check, Sparkles, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { CategoryColor } from '@/api/types';
 import { categoryClasses } from '@/lib/category-colors';
+import { useI18n } from '@/i18n/i18n';
 
 type Tone = 'neutral' | 'brand' | 'positive' | 'negative' | 'warning' | 'special' | 'ai';
 
@@ -49,14 +51,70 @@ export function Badge({
 export function CategoryChip({
   name,
   color,
+  variant = 'applied',
   className,
+  onAccept,
+  onDismiss,
+  title,
 }: {
   name: string;
   color: CategoryColor;
+  variant?: 'applied' | 'suggested' | 'uncatalogued';
   className?: string;
+  onAccept?: () => void;
+  onDismiss?: () => void;
+  title?: string;
 }) {
+  const { t } = useI18n();
+  if (variant === 'suggested') {
+    return (
+      <span
+        className={cn(
+          'inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-dashed border-border-ai bg-transparent px-2 text-2xs font-medium text-content-ai-primary',
+          className,
+        )}
+      >
+        <Sparkles className="size-2.5 shrink-0" aria-hidden="true" />
+        <bdi className="truncate">{name}</bdi>
+        {onAccept ? (
+          <button
+            type="button"
+            aria-label={t('Accept {name}', { name })}
+            onClick={onAccept}
+            className="ms-0.5 flex size-6 shrink-0 items-center justify-center rounded-full hover:bg-surface-ai-secondary"
+          >
+            <Check className="size-3" />
+          </button>
+        ) : null}
+        {onDismiss ? (
+          <button
+            type="button"
+            aria-label={t('Dismiss {name}', { name })}
+            onClick={onDismiss}
+            className="flex size-6 shrink-0 items-center justify-center rounded-full hover:bg-surface-ai-secondary"
+          >
+            <X className="size-3" />
+          </button>
+        ) : null}
+      </span>
+    );
+  }
+  if (variant === 'uncatalogued') {
+    return (
+      <span
+        title={title ?? t('Not in your category list')}
+        className={cn(
+          'inline-flex h-5 shrink-0 items-center gap-1.5 rounded-full border border-dotted border-border-default-primary bg-surface-default-secondary px-2 text-2xs font-medium text-content-default-secondary',
+          className,
+        )}
+      >
+        <bdi className="truncate">{name}</bdi>
+      </span>
+    );
+  }
   return (
     <span
+      title={title}
       className={cn(
         'inline-flex h-5 shrink-0 items-center gap-1.5 rounded-full px-2 text-2xs font-medium',
         categoryClasses[color].tint,
@@ -65,7 +123,7 @@ export function CategoryChip({
       )}
     >
       <span className={cn('size-1.5 rounded-full', categoryClasses[color].solid)} aria-hidden="true" />
-      {name}
+      <bdi className="truncate">{name}</bdi>
     </span>
   );
 }

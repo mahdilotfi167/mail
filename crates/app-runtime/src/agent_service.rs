@@ -72,10 +72,10 @@ use std::{
 
 use agent_api::{
     AccountId, AgentEngine, AgentEvent, AgentEventKind, ApprovalId, ApprovalStore, AuditSink,
-    ChatModel, ChatRequest, Clock, ContextPolicy, Conversation, ConversationStore, FinishReason,
-    Gate, LlmError, ModelEvent, ModelInfo, Part, PendingApproval, Role, RunContext, RunId,
-    RunLimits, StoreError, ThreadId, TimestampMs, ToolCall, ToolCallId, ToolOutcome, ToolScope,
-    ToolStatus, TurnInput,
+    ChatModel, ChatRequest, Clock, ContextKind, ContextOrigin, ContextPart, ContextPolicy,
+    Conversation, ConversationStore, FinishReason, Gate, LlmError, ModelEvent, ModelInfo, Part,
+    PendingApproval, RefTable, Role, RunContext, RunId, RunLimits, StoreError, ThreadId,
+    TimestampMs, ToolCall, ToolCallId, ToolOutcome, ToolScope, ToolStatus, TurnInput,
 };
 use async_trait::async_trait;
 use futures::{StreamExt, stream::BoxStream};
@@ -91,7 +91,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent_bridge::{
     self, ApprovalDecisionRequest, ApprovalDecisionResultView, DRAFT_TOOL, DraftReviewSource,
-    DraftSink, DraftWriteExecutor, PendingApprovalsView, UiApproval, UiDecisionStatus,
+    DraftSink, DraftWriteExecutor, EVENT_TOOL, EventReviewSource, EventSink, PendingApprovalsView,
+    RULE_TOOL, ReviewRegistry, RuleBackend, RuleReviewSource, UiApproval, UiDecisionStatus,
 };
 
 /// A single user turn larger than this is rejected before the engine starts.
@@ -252,6 +253,21 @@ pub struct ToolLine {
     pub error: Option<String>,
 }
 
+/// One attached context chip stored on a user message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextChip {
+    #[serde(rename = "ref")]
+    pub ref_id: String,
+    pub kind: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sublabel: Option<String>,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+}
+
 /// The desktop `AgentPart` union.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -264,6 +280,7 @@ pub enum AgentPart {
     Reasoning { text: String, duration_ms: u64 },
     Tool { tool: ToolLine },
     Approval { approval_id: String },
+    Context { items: Vec<ContextChip> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +301,8 @@ pub struct AgentThread {
     pub title: String,
     pub updated_at: String,
     pub messages: Vec<AgentMessage>,
+    #[serde(default)]
+    pub refs: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ThreadUsage>,
 }
@@ -404,11 +423,52 @@ pub struct AgentThreadResponse {
     pub thread: AgentThread,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentContextRef {
+    pub kind: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSendOrigin {
+    #[serde(rename = "type")]
+    pub origin_type: String,
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub action_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentSendContext {
+    /// Legacy alias kept while the UI migrates to `items`.
     #[serde(default)]
     pub message_ids: Vec<String>,
+    #[serde(default)]
+    pub items: Vec<AgentContextRef>,
+    #[serde(default)]
+    pub origin: Option<AgentSendOrigin>,
+}
+
+/// Resolves attached context refs into a stored, budgeted snapshot. The runtime
+/// implements this over the local store, EWS bodies, calendar and people.
+#[async_trait]
+pub trait ContextResolver: Send + Sync {
+    async fn resolve(
+        &self,
+        items: &[AgentContextRef],
+        origin: Option<&AgentSendOrigin>,
+        existing_refs: &BTreeMap<String, Value>,
+    ) -> ContextPart;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -547,6 +607,9 @@ pub struct AgentServiceConfig {
     pub approval_actor_label: String,
     pub redaction_stats: Option<Arc<RedactionStats>>,
     pub live: Option<Arc<LiveRelay>>,
+    pub context_resolver: Option<Arc<dyn ContextResolver>>,
+    pub event_sink: Option<Arc<dyn EventSink>>,
+    pub rule_backend: Option<Arc<dyn RuleBackend>>,
 }
 
 impl AgentServiceConfig {
@@ -580,6 +643,9 @@ impl AgentServiceConfig {
             approval_actor_label: "approval-window".to_owned(),
             redaction_stats: None,
             live: None,
+            context_resolver: None,
+            event_sink: None,
+            rule_backend: None,
         }
     }
 }
@@ -633,6 +699,7 @@ pub struct AgentService {
     approval_actor_label: String,
     redaction_stats: Option<Arc<RedactionStats>>,
     live: Arc<LiveRelay>,
+    context_resolver: Option<Arc<dyn ContextResolver>>,
     /// Tokens in the last model request and answer, per thread.
     context_used: Mutex<HashMap<ThreadId, u64>>,
     active: Mutex<HashMap<ThreadId, ActiveRunState>>,
@@ -658,13 +725,36 @@ impl AgentService {
             approval_actor_label,
             redaction_stats,
             live,
+            context_resolver,
+            event_sink,
+            rule_backend,
         } = config;
 
-        let reviews: Arc<dyn agent_api::ReviewSource> =
-            Arc::new(DraftReviewSource::new(account_email));
-        let specs = read_tool_specs()
-            .into_iter()
-            .chain(agent_bridge::draft_write_specs());
+        let mut reviews = ReviewRegistry::new().with(
+            DRAFT_TOOL,
+            Arc::new(DraftReviewSource::new(account_email.clone()))
+                as Arc<dyn agent_api::ReviewSource>,
+        );
+        reviews = reviews.with(
+            EVENT_TOOL,
+            Arc::new(EventReviewSource::new(account_email)) as Arc<dyn agent_api::ReviewSource>,
+        );
+        if let Some(backend) = rule_backend.clone() {
+            reviews = reviews.with(
+                RULE_TOOL,
+                Arc::new(RuleReviewSource::new(backend)) as Arc<dyn agent_api::ReviewSource>,
+            );
+        }
+        let reviews: Arc<dyn agent_api::ReviewSource> = Arc::new(reviews);
+        let mut writer = DraftWriteExecutor::new(account.clone(), draft_sink);
+        if let Some(sink) = event_sink {
+            writer = writer.with_event_sink(sink);
+        }
+        if let Some(backend) = rule_backend {
+            writer = writer.with_rule_backend(backend);
+        }
+        let writer = Arc::new(writer);
+        let specs = read_tool_specs().into_iter().chain(writer.specs());
         let gate = Arc::new(AuthorizationService::new(
             approvals.clone(),
             reviews,
@@ -673,7 +763,6 @@ impl AgentService {
             audit.clone(),
             clock.clone(),
         ));
-        let writer = Arc::new(DraftWriteExecutor::new(account.clone(), draft_sink));
 
         Self {
             engine,
@@ -692,6 +781,7 @@ impl AgentService {
             approval_actor_label,
             redaction_stats,
             live: live.unwrap_or_default(),
+            context_resolver,
             context_used: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
             demo_models: Mutex::new(HashMap::new()),
@@ -752,6 +842,7 @@ impl AgentService {
                 title: "New chat".to_owned(),
                 updated_at: iso(now),
                 messages: Vec::new(),
+                refs: BTreeMap::new(),
                 usage: self.usage_for(&thread, &Conversation::new(thread.clone())),
             },
         })
@@ -855,13 +946,64 @@ impl AgentService {
         }
 
         let mut metadata = BTreeMap::new();
-        if let Some(context) = context
+        if let Some(context) = context.as_ref()
             && !context.message_ids.is_empty()
         {
             metadata.insert(
                 "context.messageIds".to_owned(),
                 context.message_ids.join(","),
             );
+        }
+
+        // Resolve attached context into a stored snapshot before the run.
+        let mut seed_refs = self.thread_refs(&thread).await;
+        let mut context_part = None;
+        if let Some(context) = context {
+            let mut items = context.items;
+            for id in context.message_ids {
+                if !items.iter().any(|item| item.id == id) {
+                    items.push(AgentContextRef {
+                        kind: "conversation".to_owned(),
+                        id,
+                        origin: None,
+                    });
+                }
+            }
+            if let Some(origin) = context.origin.as_ref()
+                && !origin.conversation_id.trim().is_empty()
+                && !items
+                    .iter()
+                    .any(|item| item.kind == "conversation" && item.id == origin.conversation_id)
+            {
+                items.push(AgentContextRef {
+                    kind: "conversation".to_owned(),
+                    id: origin.conversation_id.clone(),
+                    origin: Some("triage".to_owned()),
+                });
+            }
+            if !items.is_empty() || context.origin.is_some() {
+                if let Some(resolver) = &self.context_resolver {
+                    let part = resolver
+                        .resolve(&items, context.origin.as_ref(), &seed_refs)
+                        .await;
+                    for (key, value) in &part.refs {
+                        seed_refs.insert(key.clone(), value.clone());
+                    }
+                    context_part = Some(part);
+                } else if let Some(origin) = context.origin.as_ref() {
+                    context_part = Some(ContextPart {
+                        items: Vec::new(),
+                        rendered: "No context resolver is configured.".to_owned(),
+                        origin: Some(ContextOrigin {
+                            kind: origin.origin_type.clone(),
+                            conversation_id: origin.conversation_id.clone(),
+                            action_kind: origin.kind.clone(),
+                            hint: origin.hint.clone(),
+                        }),
+                        refs: BTreeMap::new(),
+                    });
+                }
+            }
         }
 
         if let Some(stats) = &self.redaction_stats {
@@ -873,7 +1015,8 @@ impl AgentService {
         } else {
             self.clear_demo_model(&thread);
         }
-        let ctx = self.run_context(&thread, run.token(), model);
+        let ref_table = RefTable::from_refs(seed_refs.keys().map(String::as_str));
+        let ctx = self.run_context(&thread, run.token(), model, ref_table);
         let events = self
             .forward(
                 &thread,
@@ -882,6 +1025,7 @@ impl AgentService {
                     TurnInput {
                         text: text.to_owned(),
                         metadata,
+                        context: context_part,
                     },
                 ),
             )
@@ -1012,7 +1156,9 @@ impl AgentService {
             Err(AgentServiceError::Busy) => return self.stale_result().await,
             Err(error) => return Err(error),
         };
-        let ctx = self.run_context(&thread, run.token(), self.model_for(&thread)?);
+        let seed_refs = self.thread_refs(&thread).await;
+        let ref_table = RefTable::from_refs(seed_refs.keys().map(String::as_str));
+        let ctx = self.run_context(&thread, run.token(), self.model_for(&thread)?, ref_table);
         let events = self
             .forward(&thread, self.engine.resume(ctx, run_id, vec![decision]))
             .await;
@@ -1180,21 +1326,30 @@ impl AgentService {
         })
     }
 
+    async fn thread_refs(&self, thread: &ThreadId) -> BTreeMap<String, Value> {
+        match self.store.load(thread).await {
+            Ok(conversation) => thread_refs(&conversation),
+            Err(_) => BTreeMap::new(),
+        }
+    }
+
     fn run_context(
         &self,
         thread: &ThreadId,
         cancel: CancellationToken,
         model: Arc<dyn ChatModel>,
+        refs: RefTable,
     ) -> RunContext {
         let scope = ToolScope::new(self.account.clone(), thread.clone());
         let permits: Arc<dyn agent_api::PermitVerifier> = self.gate.clone();
         let writer: Arc<dyn WriteExecutor> = self.writer.clone();
-        let tools = Arc::new(agent_bridge::build_registry(
+        let tools = Arc::new(agent_bridge::build_registry_with_refs(
             scope.clone(),
             self.reads.clone(),
             Some(writer),
             permits,
             self.audit.clone(),
+            refs,
         ));
         let gate: Arc<dyn Gate> = self.gate.clone();
         RunContext {
@@ -1252,6 +1407,7 @@ fn estimate_tokens(conversation: &Conversation) -> u64 {
                 Part::Text { text } => text.chars().count(),
                 Part::ToolCall(call) => call.arguments.to_string().chars().count(),
                 Part::ToolResult { outcome, .. } => outcome.content.chars().count(),
+                Part::Context(context) => context.rendered.chars().count(),
                 _ => 0,
             };
         }
@@ -1475,8 +1631,74 @@ fn thread_view(
         title: thread_title(conversation),
         updated_at: iso(updated),
         messages,
+        refs: thread_refs(conversation),
         usage: None,
     }
+}
+
+fn context_kind_name(kind: ContextKind) -> &'static str {
+    match kind {
+        ContextKind::Conversation => "conversation",
+        ContextKind::Message => "message",
+        ContextKind::Person => "person",
+        ContextKind::Event => "event",
+        ContextKind::Attachment => "attachment",
+    }
+}
+
+/// Display-safe refs carried by stored tool results and context parts.
+pub(crate) fn thread_refs(conversation: &Conversation) -> BTreeMap<String, Value> {
+    let mut refs = BTreeMap::new();
+    let mut collect = |value: &Value| match value {
+        Value::Object(map) => {
+            for (key, info) in map {
+                if key.len() > 1
+                    && key.starts_with(['m', 'p', 'e', 'd'])
+                    && key[1..].chars().all(|c| c.is_ascii_digit())
+                {
+                    refs.insert(key.clone(), info.clone());
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(ref_id) = item.get("ref").and_then(Value::as_str) {
+                    let mut info = item.clone();
+                    if let Some(object) = info.as_object_mut() {
+                        object.remove("ref");
+                    }
+                    refs.insert(ref_id.to_owned(), info);
+                }
+            }
+        }
+        _ => {}
+    };
+    for message in &conversation.messages {
+        for part in &message.parts {
+            match part {
+                Part::Context(context) => {
+                    if !context.refs.is_empty() {
+                        collect(&Value::Object(
+                            context
+                                .refs
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect(),
+                        ));
+                    }
+                }
+                Part::ToolResult { outcome, .. } => {
+                    if let Some(structured) = &outcome.structured
+                        && let Some(value) = structured.get("refs")
+                    {
+                        collect(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    refs
 }
 
 fn conversation_to_messages(
@@ -1506,11 +1728,30 @@ fn conversation_to_messages(
         match message.role {
             Role::User => {
                 let text = message.text();
-                let parts = if text.is_empty() {
+                let mut parts = if text.is_empty() {
                     Vec::new()
                 } else {
                     vec![AgentPart::Text { text: text.clone() }]
                 };
+                for part in &message.parts {
+                    if let Part::Context(context) = part {
+                        let chips = context
+                            .items
+                            .iter()
+                            .map(|item| ContextChip {
+                                ref_id: item.ref_id.clone(),
+                                kind: context_kind_name(item.kind).to_owned(),
+                                label: item.label.clone(),
+                                sublabel: None,
+                                state: item.state.clone(),
+                                tokens: item.tokens,
+                            })
+                            .collect::<Vec<_>>();
+                        if !chips.is_empty() {
+                            parts.push(AgentPart::Context { items: chips });
+                        }
+                    }
+                }
                 messages.push(AgentMessage {
                     id: message.id.to_string(),
                     role: AgentRole::User,
@@ -1677,6 +1918,10 @@ fn status_label(status: &ToolStatus) -> &'static str {
 
 fn tool_label(name: &str) -> &str {
     match name {
+        "list_calendar_events" => "List calendar events",
+        "find_people" => "Find people",
+        "create_event" => "Create calendar event",
+        "create_inbox_rule" => "Create inbox rule",
         "list_folders" => "List folders",
         "list_messages" => "List messages",
         "search_mail" => "Search mail",

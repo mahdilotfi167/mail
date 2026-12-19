@@ -60,8 +60,37 @@ interface Account { id: Id; displayName: string; email: string; color: string;
 interface Folder { id: Id; accountId: Id; parentId: Id|null; name: string;
   kind: 'inbox'|'drafts'|'sent'|'archive'|'deleted'|'junk'|'outbox'|'custom';
   unread: number; total: number; pinned?: boolean }
-interface Category { id: Id; name: string; color: CategoryColor }
+interface CategoryDef {
+  name: string; color: CategoryColor; description: string; aiEnabled: boolean;
+  count: number; source: 'exchange' | 'local'
+}
+interface UncataloguedCategory { name: string; count: number }
+interface CategoryTag { name: string; color: CategoryColor }
 type CategoryColor = 'red'|'orange'|'yellow'|'green'|'teal'|'blue'|'purple'|'pink'|'gray'|'brown';
+
+type TriageLabel = 'needs-reply'|'waiting-reply'|'needs-action'|'fyi'|'newsletter'|'notification'|'done'|'vip';
+type TriageActionKind = 'draft_reply'|'draft_followup'|'create_event'|'summarize'|'translate'|'ask_about_attachment'|'find_related'|'create_rule';
+interface TriageCategory { name: string; color: CategoryColor; state: 'suggested'|'applied' }
+interface TriageAction { id: string; kind: TriageActionKind; hint?: string }
+interface TriageResult {
+  conversationId: Id;
+  status: 'ready' | 'pending' | 'stale' | 'failed' | 'off';
+  view?: TriageLabel; viewSource?: 'ai' | 'user';
+  reason?: string; summary?: string; summaryState?: 'present'|'skipped'|'missing';
+  actionNeeded?: string; categories: TriageCategory[]; actions: TriageAction[];
+  overdue?: boolean; waitingDays?: number; done?: boolean;
+  updatedAt?: Iso; model?: string; errorKind?: 'auth'|'rate'|'timeout'|'invalid'|'other';
+}
+interface TriageStatus {
+  state: 'off' | 'on' | 'unavailable';
+  model?: { provider: string; model: string; host?: string; local: boolean };
+  unavailableReason?: 'provider-removed' | 'signed-out' | 'model-missing';
+  paused: boolean; queued: number; running: boolean;
+  today: { calls: number; failures: number; inputTokens: number; outputTokens: number; costMicros?: number; cap: number };
+  lastError?: string; capReachedUntil?: Iso;
+}
+interface InboxRuleSummary { id: Id; displayName: string; priority?: number; enabled: boolean;
+  conditionsSummary?: string; actionsSummary?: string }
 
 interface Contact { id?: Id; name: string; email: string; title?: string;
   company?: string; external?: boolean; directory?: boolean }
@@ -72,15 +101,17 @@ interface Attachment { id: Id; name: string; size: number; mime: string;
 interface ConversationSummary { id: Id; accountId: Id; folderId: Id; subject: string;
   participants: Contact[]; preview: string; receivedAt: Iso;
   unreadCount: number; messageCount: number; hasAttachments: boolean;
-  flagged: boolean; categories: CategoryColor[]; importance: 'normal'|'high'|'low';
-  draft?: boolean; meeting?: boolean; aiTriage?: 'needs-reply'|'fyi'|'newsletter'|'notification'|'vip' }
+  flagged: boolean; categories: CategoryColor[]; categoryTags?: CategoryTag[];
+  importance: 'normal'|'high'|'low';
+  draft?: boolean; meeting?: boolean; aiTriage?: TriageLabel; aiSummary?: string }
 
 interface MailBody { mode: 'text'|'adaptive'|'paper'; text?: string; html?: string }
 
 interface MailMessage { id: Id; conversationId: Id; accountId: Id; folderId: Id;
   from: Contact; to: Contact[]; cc: Contact[]; bcc: Contact[];
   subject: string; preview: string; receivedAt: Iso; unread: boolean;
-  flagged: boolean; categories: CategoryColor[]; importance: 'normal'|'high'|'low';
+  flagged: boolean; categories: CategoryColor[]; categoryTags?: CategoryTag[];
+  importance: 'normal'|'high'|'low';
   body: MailBody; attachments: Attachment[]; externalSender: boolean;
   remoteContent: boolean; draft?: boolean; meeting?: Meeting }
 
@@ -104,20 +135,43 @@ interface Settings { theme: 'light'|'dark'|'system'; language: 'en'|'fa';
   density: 'comfortable'|'compact'; readingPane: 'right'|'bottom'|'off';
   conversationView: boolean; richMailInDark: boolean; markRead: 'immediate'|'after'|'never';
   undoSeconds: number; warnExternal: boolean; notifications: boolean; notificationPreview: boolean;
-  agentInstructions: string; triage: boolean; aiMode: 'local'|'cloud-redacted'|'cloud';
+  agentInstructions: string; triage: boolean;
+  triageSummaryLanguage?: 'ui'|'thread'; triageApplyCategories?: 'suggest'|'auto';
+  triageWaitingDays?: number; triageMaxAgeDays?: number; triageDailyCap?: number;
+  triageRowSummary?: boolean; triagePaused?: boolean; triageShowAllLabels?: boolean;
+  agentAutoContext?: 'open-and-selected'|'open'|'off';
+  triageModel?: { provider: string; model: string; contextWindow?: number; consentHost: string } | null;
   providers: Provider[]; defaultModel?: string }
 
 interface Provider { id: Id; name: string; kind: 'local'|'openai'|'openrouter'|'anthropic'|'codex';
   model?: string; configured: boolean }
 
-interface AgentThread { id: Id; title: string; updatedAt: Iso; messages: AgentMessage[] }
+interface AgentThread { id: Id; title: string; updatedAt: Iso; messages: AgentMessage[];
+  refs?: Record<string, RefInfo>; usage?: { used: number; window?: number; estimated: boolean } }
 interface AgentMessage { id: Id; role: 'user'|'assistant'; createdAt: Iso; text?: string;
   parts: AgentPart[] }
 type AgentPart =
   | { type: 'text'; text: string }
   | { type: 'reasoning'; text: string; durationMs: number }
   | { type: 'tool'; tool: ToolLine }
-  | { type: 'approval'; approvalId: Id };
+  | { type: 'approval'; approvalId: Id }
+  | { type: 'context'; items: ContextChip[] };
+
+type ContextKind = 'conversation'|'message'|'person'|'event'|'attachment';
+interface ContextRef { kind: ContextKind; id: string; origin?: 'auto-open'|'auto-selection'|'manual'|'triage' }
+interface AgentSendContext {
+  items: ContextRef[];
+  origin?: { type: 'triage'; conversationId: string; actionId: string; kind: TriageActionKind; hint?: string };
+  /** Legacy alias accepted while the UI migrates. */
+  messageIds?: Id[];
+}
+interface ContextChip { ref: string; kind: ContextKind; label: string; sublabel?: string;
+  state: 'attached'|'truncated'|'unavailable'; tokens?: number }
+type RefInfo =
+  | { kind:'mail'; conversationId: Id; itemId?: Id; subject: string; from: Contact; receivedAt: Iso }
+  | { kind:'person'; name: string; email: string; title?: string; company?: string }
+  | { kind:'event'; eventId: Id; calendarId: Id; title: string; start: Iso; end: Iso; location?: string }
+  | { kind:'draft'; itemId: Id; subject: string };
 interface ToolLine { id: Id; name: string; label: string; summary: string;
   status: 'running'|'completed'|'error'; input: { label: string; value: string }[];
   output: { label: string; value: string }[]; error?: string }
@@ -141,16 +195,33 @@ Each response is `{ ...fields }`; the UI ignores unknown fields.
 | `op` | Request fields | Response |
 |---|---|---|
 | `ping` | — | `{status:'ok'}` |
-| `bootstrap` | `accountId?` | `{accounts, folders, categories, calendars, settings, sync, onboarding:{complete:boolean,step:1..5}, agent:{threads,activeThread?,approval?}, tasks, banners}` |
-| `list_conversations` | `accountId, folderId, offset=0, limit=50, filter?, sort?, query?, focused?` | `{items: ConversationSummary[], total, hasMore}` |
-| `get_conversation` | `accountId, conversationId` | `{summary, messages: MailMessage[]}` |
+| `bootstrap` | `accountId?` | `{accounts, folders, categories: CategoryDef[], smartViewCounts?, triageStatus?, calendars, settings, sync, onboarding:{complete:boolean,step:1..5}, agent:{threads,activeThread?,approval?}, tasks, banners}` |
+| `list_conversations` | `accountId, folderId?, offset=0, limit=50, filter?, sort?, query?, focused?: 'focused'\|'other'\|boolean, smartView?, category?` (with `smartView` or `category` the list is cross-folder) | `{items: ConversationSummary[], total, hasMore}` |
+| `get_conversation` | `accountId, conversationId` | `{summary, messages: MailMessage[], triage?: TriageResult}` |
 | `get_message` | `accountId, messageId` | `{message: MailMessage}` |
 | `mark_read` / `mark_unread` | `accountId, ids[]` | `{updated:number, undoToken?}` |
 | `toggle_flag` | `accountId, ids[], value?` | `{updated:number, flagged:boolean, undoToken?}` |
 | `archive_messages` / `delete_messages` | `accountId, ids[]` | `{updated:number, undoToken?}` |
 | `move_messages` | `accountId, ids[], folderId` | `{updated:number, undoToken?}` |
-| `categorize_messages` | `accountId, ids[], add?: CategoryColor[], remove?: CategoryColor[]` | `{updated:number, undoToken?}` |
-| `search` | `accountId, query, limit=50, server?: boolean` | `{items: ConversationSummary[], total, serverSearched:boolean}` |
+| `categorize_messages` | `accountId, ids[], add?: string[], remove?: string[], source?: 'user'\|'triage-accept'` (category **names**) | `{updated:number, needsReconcile?, partial?, undoToken?}` |
+| `list_categories` | `accountId` | `{categories: CategoryDef[], uncatalogued: UncataloguedCategory[], source:'exchange'\|'local'}` |
+| `save_category` | `accountId, name, color, description?, aiEnabled?` | `{category: CategoryDef}` |
+| `delete_category` | `accountId, name` | `{deleted:true}` |
+| `triage_status` | — | `TriageStatus` |
+| `triage_set_model` | `provider: string\|null, model?, contextWindow?, consentHost?` | `{status: TriageStatus}` (refused unless consent covers the computed host) |
+| `triage_run` | `accountId, conversationId, forceSummary?: boolean` | `{queued:true}` or error `triage_off` / `triage_unavailable` |
+| `triage_set_view` | `conversationId, view: TriageLabel\|null` | `{triage: TriageResult}` |
+| `triage_mark_done` | `conversationId, done: boolean` | `{triage: TriageResult}` |
+| `triage_category` | `conversationId, name, decision:'accept'\|'dismiss'` | `{triage: TriageResult, updated?: number}` |
+| `triage_backfill_estimate` | `days: 3\|14` | `{conversations: number}` |
+| `triage_backfill` | `days: 3\|14` | `{queued: number}` |
+| `triage_clear` | `accountId` | `{cleared: number}` |
+| `resolve_refs` | `accountId, refs: {kind: ContextKind, id: string}[]` | `{items: {kind, id, exists, folderId?, conversationId?, label}[]}` |
+| `list_inbox_rules` | `accountId` | `{rules: InboxRuleSummary[]}` |
+| `create_inbox_rule` | `accountId, rule:{displayName, priority, fromContains?, moveToFolder?, markAsRead?}` | `{updated, rules?, needsReconcile}` |
+| `set_inbox_rule_enabled` | `accountId, id, enabled` | `{updated, rules?, needsReconcile}` |
+| `delete_inbox_rule` | `accountId, id` | `{updated, rules?, needsReconcile}` |
+| `search` | `accountId, query, limit=50, server?: boolean` (supports `category:` filter) | `{items: ConversationSummary[], total, serverSearched:boolean}` |
 | `resolve_recipients` | `query` | `{contacts: Contact[]}` |
 | `list_people` / `search_people` | `query?` | `{people: Contact[]}` |
 | `list_calendar_events` | `accountId, start, end` | `{events: CalendarEvent[]}` |
@@ -161,13 +232,13 @@ Each response is `{ ...fields }`; the UI ignores unknown fields.
 | `save_task` / `toggle_task` | `task` / `id, done` | `{task: Task}` |
 | `agent_threads` | — | `{threads: AgentThread[]}` |
 | `agent_thread` | `threadId` | `{thread: AgentThread}` |
-| `agent_send` | `threadId?, text, context?: {messageIds?: Id[]}` | `{thread: AgentThread, pendingApproval?: Approval}` |
+| `agent_send` | `threadId?, text, context?: AgentSendContext` (`messageIds` accepted as alias) | `{thread: AgentThread, pendingApproval?: Approval, redactions?}` |
 | `agent_new_thread` | — | `{thread: AgentThread}` |
 | `agent_stop` | `threadId` | `{stopped:true}` |
 | `activity_list` | `filter?` | `{entries: ActivityEntry[]}` |
 | `list_automations` | — | `{automations: Automation[]}` |
 | `set_automation_enabled` | `id, enabled` | `{automation: Automation}` |
-| `update_settings` | `patch: Partial<Settings>` | `{settings: Settings}` |
+| `update_settings` | `patch: Partial<Settings>` (rejects `triageModel`; validates triage/context keys from §9.4) | `{settings: Settings}` |
 | `save_draft` | `draft:{accountId, id?, to, cc, bcc, subject, body, attachments, replyTo?}` | `{draftId, savedAt}` |
 | `send_message` | `draft` | `{messageId, undoToken, undoSeconds}` |
 | `sync_action` | `action:'now'|'pause'|'resume'` | `{sync: SyncState}` |
@@ -175,7 +246,7 @@ Each response is `{ ...fields }`; the UI ignores unknown fields.
 | `connect_mock` | `endpoint` | `{status:'ok', inboxId, encrypted, serverVersion}` — demo path for a local Exchange mock (default `http://127.0.0.1:8080/EWS/Exchange.asmx`, mock server `--none`) |
 | `connect_exchange` | `endpoint, username, domain?, mailbox?` — non-secret fields only; no password | `{status:'ok', accountId, inboxId, encrypted, serverVersion, account: Account, sync: SyncState}` |
 | `onboarding_complete` | `aiMode?, provider?` | `{onboarding:{complete:true}}` |
-| `simulate` (mock/dev only) | `state` | `{sync?, banners?}` |
+| `simulate` (mock/dev only) | `state: {offline?, banners?, sync?, triage?: 'off'\|'on'\|'unavailable'\|'cap', categorySource?: 'exchange'\|'local'}` | `{sync, banners}` |
 
 `Automation` (list contract): `{id, name, trigger, actions: string[], policy, lastRunAt,
 lastStatus:'ok'|'error'|'never', enabled}`.
@@ -195,6 +266,10 @@ lastStatus:'ok'|'error'|'never', enabled}`.
   PAC) when configured. No per-account proxy field is part of D4.
 - The local demo path is still `connect_mock` with a loopback endpoint; it is
   chosen explicitly in onboarding and is unchanged.
+
+## Events
+
+- `mailagent://triage` — `{changedConversations: string[], status: TriageStatus}`. Emitted when a triage result, queue or model status changes; contains no mail text or summaries. In browser mock mode `api/triage-live.ts` emits the same payload.
 
 ## Behaviour the UI assumes
 

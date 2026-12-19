@@ -26,6 +26,7 @@ pub enum Operation {
     GetInboxRules,
     UpdateInboxRules,
     GetUserConfiguration,
+    UpdateUserConfiguration,
     GetRooms,
     GetRoomLists,
     Subscribe,
@@ -60,6 +61,7 @@ impl Operation {
             Self::GetInboxRules => "GetInboxRules",
             Self::UpdateInboxRules => "UpdateInboxRules",
             Self::GetUserConfiguration => "GetUserConfiguration",
+            Self::UpdateUserConfiguration => "UpdateUserConfiguration",
             Self::GetRooms => "GetRooms",
             Self::GetRoomLists => "GetRoomLists",
             Self::Subscribe => "Subscribe",
@@ -92,6 +94,7 @@ impl Operation {
                 | Self::MoveFolder
                 | Self::SetUserOofSettings
                 | Self::UpdateInboxRules
+                | Self::UpdateUserConfiguration
         )
     }
 }

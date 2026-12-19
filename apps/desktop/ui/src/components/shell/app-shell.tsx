@@ -29,6 +29,7 @@ import { cn } from '@/lib/utils';
 import { AGENT_MIN_WIDTH, LIST_DEFAULT_WIDTH, LIST_MIN_WIDTH, agentPanelMax, clampAgentWidth, messageListMax, useViewportWidth } from '@/lib/panel-limits';
 import { openMessageWindow } from '@/api/windows';
 import { isTauri } from '@/api/native';
+import { subscribeTriage } from '@/api/triage-live';
 import { mailCommand } from '@/api/client';
 import type { SyncState } from '@/api/types';
 import { useBootstrap } from '@/data/hooks';
@@ -115,6 +116,16 @@ export function AppShell() {
     });
     return () => unlisten?.();
   }, [applySync, openConversationId, queryClient, t]);
+
+  useEffect(() => {
+    const dispose = subscribeTriage(() => {
+      void queryClient.invalidateQueries({ queryKey: ['conversations'] });
+      void queryClient.invalidateQueries({ queryKey: ['conversation'] });
+      void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+      void queryClient.invalidateQueries({ queryKey: ['triage-status'] });
+    });
+    return dispose;
+  }, [queryClient]);
 
   useEffect(() => {
     if (!isTauri()) return;

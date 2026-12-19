@@ -81,6 +81,14 @@ impl FolderKind {
     }
 }
 
+/// A category name with the color resolved from the master list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryTag {
+    pub name: String,
+    pub color: CategoryColor,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CategoryColor {
@@ -127,9 +135,12 @@ pub enum Importance {
 #[serde(rename_all = "kebab-case")]
 pub enum TriageLabel {
     NeedsReply,
+    WaitingReply,
+    NeedsAction,
     Fyi,
     Newsletter,
     Notification,
+    Done,
     Vip,
 }
 
@@ -215,7 +226,11 @@ pub struct ConversationSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meeting: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_tags: Option<Vec<CategoryTag>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ai_triage: Option<TriageLabel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,6 +395,8 @@ pub struct MailMessage {
     pub unread: bool,
     pub flagged: bool,
     pub categories: Vec<CategoryColor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_tags: Option<Vec<CategoryTag>>,
     pub importance: Importance,
     pub body: MailBody,
     /// The reader's unique content plus quoted history.
@@ -643,10 +660,12 @@ pub fn conversation_summary_from_store_item(
         flagged: item.flagged == Some(true),
         flag_target_id: Some(item.id.clone()),
         categories: category_colors(&item.categories),
+        category_tags: Some(category_tags_from_strings(&item.categories)),
         importance: importance_from_label(item.importance.as_deref()),
         draft: Some(item.is_draft),
         meeting: None,
         ai_triage: None,
+        ai_summary: None,
     }
 }
 
@@ -698,10 +717,12 @@ pub fn conversation_summary_from_store_items(
         flagged: latest_flagged.is_some(),
         flag_target_id: Some(latest_flagged.unwrap_or(latest).id.clone()),
         categories: category_colors_from_store_items(items),
+        category_tags: Some(category_tags_from_store_items(items)),
         importance: max_importance(items.iter().map(|item| item.importance.as_deref())),
         draft: Some(items.iter().any(|item| item.is_draft)),
         meeting: None,
         ai_triage: None,
+        ai_summary: None,
     })
 }
 
@@ -728,10 +749,12 @@ pub fn conversation_summary_from_ews_item(
         flagged: item.flag_status == Some(ews::FlagStatus::Flagged),
         flag_target_id: Some(item.id.id.clone()),
         categories: category_colors(&item.categories),
+        category_tags: Some(category_tags_from_strings(&item.categories)),
         importance: importance_from_label(item.importance.as_deref()),
         draft: None,
         meeting: None,
         ai_triage: None,
+        ai_summary: None,
     }
 }
 
@@ -800,17 +823,27 @@ pub fn conversation_summary_from_ews_items(
         has_attachments: items
             .iter()
             .any(|item| item.has_attachments.unwrap_or(false)),
-        flagged: items.iter().any(|item| item.flag_status == Some(ews::FlagStatus::Flagged)),
-        flag_target_id: items.iter()
+        flagged: items
+            .iter()
+            .any(|item| item.flag_status == Some(ews::FlagStatus::Flagged)),
+        flag_target_id: items
+            .iter()
             .filter(|item| item.flag_status == Some(ews::FlagStatus::Flagged))
-            .max_by_key(|item| item.received_at.as_deref().or(item.sent_at.as_deref()).unwrap_or_default())
+            .max_by_key(|item| {
+                item.received_at
+                    .as_deref()
+                    .or(item.sent_at.as_deref())
+                    .unwrap_or_default()
+            })
             .or(Some(latest))
             .map(|item| item.id.id.clone()),
         categories: category_colors_from_ews_items(items),
+        category_tags: Some(category_tags_from_ews_items(items)),
         importance: max_importance(items.iter().map(|item| item.importance.as_deref())),
         draft: None,
         meeting: None,
         ai_triage: None,
+        ai_summary: None,
     })
 }
 
@@ -928,7 +961,10 @@ pub(crate) fn stored_meeting(item: &ews::Item) -> Option<StoredMeeting> {
         end: item.end.clone(),
         all_day: item.is_all_day.unwrap_or(false),
         time_zone: info.time_zone.clone(),
-        location: item.location.clone().filter(|value| !value.trim().is_empty()),
+        location: item
+            .location
+            .clone()
+            .filter(|value| !value.trim().is_empty()),
         organizer: info.organizer.as_ref().map(stored_person),
         required: attendees(&info.required),
         optional: attendees(&info.optional),
@@ -1181,7 +1217,9 @@ fn text_similarity(left: &str, right: &str) -> f64 {
 
 fn meeting_response_from_label(label: Option<&str>) -> MeetingResponse {
     match label.map(str::trim) {
-        Some(value) if value.eq_ignore_ascii_case("Accept") || value.eq_ignore_ascii_case("Organizer") => {
+        Some(value)
+            if value.eq_ignore_ascii_case("Accept") || value.eq_ignore_ascii_case("Organizer") =>
+        {
             MeetingResponse::Accepted
         }
         Some(value) if value.eq_ignore_ascii_case("Tentative") => MeetingResponse::Tentative,
@@ -1212,16 +1250,20 @@ fn online_meeting_url(body: Option<&store::MessageBody>) -> Option<String> {
         .as_deref()
         .or(body.text.as_deref())
         .unwrap_or_default();
-    text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']'))
-        .filter(|word| word.starts_with("https://"))
-        .map(|word| word.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?')))
-        .find(|url| {
-            let host = url[8..].split(['/', '?', '#']).next().unwrap_or_default();
-            let host = host.rsplit('@').next().unwrap_or(host);
-            let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
-            HOSTS.iter().any(|known| host == *known || host.ends_with(&format!(".{known}")))
-        })
-        .map(str::to_owned)
+    text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']')
+    })
+    .filter(|word| word.starts_with("https://"))
+    .map(|word| word.trim_end_matches(['.', ',', ';', ':', '!', '?']))
+    .find(|url| {
+        let host = url[8..].split(['/', '?', '#']).next().unwrap_or_default();
+        let host = host.rsplit('@').next().unwrap_or(host);
+        let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+        HOSTS
+            .iter()
+            .any(|known| host == *known || host.ends_with(&format!(".{known}")))
+    })
+    .map(str::to_owned)
 }
 
 /// Build the meeting card of a message from what was stored with its body.
@@ -1279,7 +1321,10 @@ pub(crate) fn meeting_from_store(
         // On a reply the answer belongs to whoever sent it, not to the reader.
         MeetingKind::Response => (
             MeetingResponse::NeedsAction,
-            Some(MeetingReplier { contact: from.clone(), response: answer }),
+            Some(MeetingReplier {
+                contact: from.clone(),
+                response: answer,
+            }),
         ),
         MeetingKind::Cancellation => (MeetingResponse::NeedsAction, None),
     };
@@ -1291,7 +1336,10 @@ pub(crate) fn meeting_from_store(
         time_zone: stored.time_zone.clone().unwrap_or_default(),
         location: stored.location.clone(),
         organizer,
-        attendees: invitees.iter().map(|invitee| invitee.contact.clone()).collect(),
+        attendees: invitees
+            .iter()
+            .map(|invitee| invitee.contact.clone())
+            .collect(),
         my_response,
         // The server only says how many meetings overlap, not which ones.
         conflicts: None,
@@ -1301,7 +1349,10 @@ pub(crate) fn meeting_from_store(
         all_day: stored.all_day.then_some(true),
         recurring: stored.recurring.then_some(true),
         out_of_date: stored.out_of_date.then_some(true),
-        identity_key: item.meeting.as_ref().and_then(|identity| identity.key.clone()),
+        identity_key: item
+            .meeting
+            .as_ref()
+            .and_then(|identity| identity.key.clone()),
         sequence: item.meeting.as_ref().and_then(|identity| identity.sequence),
         stamp: item.meeting.as_ref().and_then(|identity| identity.stamp),
         replier,
@@ -1360,6 +1411,7 @@ pub fn message_from_store(
         unread: !item.is_read,
         flagged: item.flagged == Some(true),
         categories: category_colors(&item.categories),
+        category_tags: Some(category_tags_from_strings(&item.categories)),
         importance: importance_from_label(item.importance.as_deref()),
         body: full_body.clone(),
         content,
@@ -1429,6 +1481,7 @@ pub fn message_from_ews(
         unread: item.is_read == Some(false),
         flagged: item.flag_status == Some(ews::FlagStatus::Flagged),
         categories: category_colors(&item.categories),
+        category_tags: Some(category_tags_from_strings(&item.categories)),
         importance: importance_from_label(item.importance.as_deref()),
         body: body.clone(),
         content,
@@ -1696,6 +1749,69 @@ pub fn category_colors(categories: &[String]) -> Vec<CategoryColor> {
         }
     }
     colors
+}
+
+/// Resolve preset index 0..24 (Microsoft's Outlook category table) onto the
+/// 10-color design palette.
+pub fn color_from_preset(preset: u8) -> CategoryColor {
+    match preset {
+        0 | 15 => CategoryColor::Red,
+        1 | 16 => CategoryColor::Orange,
+        2 | 17 => CategoryColor::Brown,
+        3 | 18 => CategoryColor::Yellow,
+        4 | 19 => CategoryColor::Green,
+        5 | 20 => CategoryColor::Teal,
+        6 | 21 => CategoryColor::Green,
+        7 | 22 => CategoryColor::Blue,
+        8 | 23 => CategoryColor::Purple,
+        9 | 24 => CategoryColor::Pink,
+        10..=14 => CategoryColor::Gray,
+        _ => CategoryColor::Gray,
+    }
+}
+
+pub fn category_tags_from_strings(names: &[String]) -> Vec<CategoryTag> {
+    let mut tags = Vec::new();
+    let mut seen = HashSet::new();
+    for name in names {
+        let key = mail_agent_store::normalize_for_search(name);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        tags.push(CategoryTag {
+            name: name.trim().to_owned(),
+            color: category_color(name),
+        });
+    }
+    tags
+}
+
+fn category_tags_from_store_items(items: &[store::ItemRecord]) -> Vec<CategoryTag> {
+    let mut tags = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        for tag in category_tags_from_strings(&item.categories) {
+            let key = mail_agent_store::normalize_for_search(&tag.name);
+            if seen.insert(key) {
+                tags.push(tag);
+            }
+        }
+    }
+    tags
+}
+
+fn category_tags_from_ews_items(items: &[ews::Item]) -> Vec<CategoryTag> {
+    let mut tags = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        for tag in category_tags_from_strings(&item.categories) {
+            let key = mail_agent_store::normalize_for_search(&tag.name);
+            if seen.insert(key) {
+                tags.push(tag);
+            }
+        }
+    }
+    tags
 }
 
 fn category_colors_from_store_items(items: &[store::ItemRecord]) -> Vec<CategoryColor> {
@@ -2038,7 +2154,8 @@ mod tests {
         let mut new = item("thread", "newest");
         new.received_at = old.received_at.map(|time| time + 1);
         new.flagged = Some(false);
-        let summary = conversation_summary_from_store_items(&[old.clone(), new.clone()], "acct").unwrap();
+        let summary =
+            conversation_summary_from_store_items(&[old.clone(), new.clone()], "acct").unwrap();
         assert_eq!(summary.id, "thread");
         assert!(summary.flagged);
         assert_eq!(summary.flag_target_id.as_deref(), Some("older"));

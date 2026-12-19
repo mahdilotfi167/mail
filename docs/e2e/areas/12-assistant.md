@@ -8,6 +8,8 @@ The assistant panel, provider setup, streaming, tool calls and approvals, mailbo
 
 ## Read first
 
+Triage, probable actions, rules, context chips and citations live in [area 16](16-triage-categories.md).
+
 [safety](../runbooks/safety.md) (AI section) · [app-control](../runbooks/app-control.md) · [reporting](../runbooks/reporting.md)
 
 ## Rules for this area
@@ -25,7 +27,7 @@ The assistant panel, provider setup, streaming, tool calls and approvals, mailbo
 |---|---|
 | AI-01 | Open and close by button, shortcut and "Ask AI about this message"; width, resize, persistence; the panel does not cover required controls |
 | AI-02 | New thread, thread list and history, rename or delete, reopen an old thread, empty history state |
-| AI-03 | Context chip for the current message or folder: correct item, removable, updates when selection changes |
+| AI-03 | Real context tray: auto chip for the open message or selection, manual chips from `＋`/`@`/drag/Ask AI, pin, limit 8, in-chat state, frozen chips on the sent message; citations and Sources footer (see area 16) |
 | AI-04 | Input: multi-line, send by keyboard, stop, retry, disabled states, long input, paste, attachments if offered |
 | AI-05 | Context meter: estimate moves with the conversation; limit warnings; behaves after model switch |
 
@@ -81,4 +83,4 @@ The assistant panel, provider setup, streaming, tool calls and approvals, mailbo
 
 ## Out of scope
 
-AI-assisted triage and automations (08, scenario ST-33).
+AI-assisted triage, probable actions, rules, context chips and citations are covered in [area 16](16-triage-categories.md). Automations remain in area 08 (scenario ST-33).

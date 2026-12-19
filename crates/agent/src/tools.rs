@@ -4,11 +4,11 @@
 //! local-first store and EWS. Writes go through [`WriteExecutor`] and require
 //! a consumed permit. Nothing in this module talks to Exchange directly.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use agent_api::{
     AccountId, AuditKind, AuditRecord, AuditSink, ConsumedPermit, Egress, Permit, PermitVerifier,
-    ToolCall, ToolClass, ToolHost, ToolOutcome, ToolScope, ToolSpec, ToolStatus,
+    RefTable, ToolCall, ToolClass, ToolHost, ToolOutcome, ToolScope, ToolSpec, ToolStatus,
     tool_call_input_hash,
 };
 use async_trait::async_trait;
@@ -115,6 +115,35 @@ pub struct SearchResult {
     pub total: u32,
 }
 
+/// One calendar event summary for the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarEventSummary {
+    pub id: String,
+    pub calendar_id: String,
+    pub title: String,
+    pub start: String,
+    pub end: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attendees: Option<Vec<String>>,
+}
+
+/// One person summary (local or directory).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersonSummary {
+    pub name: String,
+    pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub company: Option<String>,
+    #[serde(default)]
+    pub directory: bool,
+}
+
 /// A read tool failed.
 #[derive(Debug, Error, Clone, Eq, PartialEq)]
 pub enum ReadError {
@@ -143,6 +172,22 @@ pub trait MailReadProvider: Send + Sync {
     async fn read_message(&self, id: &str) -> Result<Option<MailBody>, ReadError>;
 
     async fn read_conversation(&self, id: &str) -> Result<Vec<MailBody>, ReadError>;
+
+    async fn list_calendar_events(
+        &self,
+        _start: &str,
+        _end: &str,
+    ) -> Result<Vec<CalendarEventSummary>, ReadError> {
+        Err(ReadError::Unsupported)
+    }
+
+    async fn find_people(
+        &self,
+        _query: &str,
+        _limit: u32,
+    ) -> Result<Vec<PersonSummary>, ReadError> {
+        Err(ReadError::Unsupported)
+    }
 }
 
 /// D4 write tools, implemented by the mailbox service.
@@ -237,11 +282,42 @@ pub fn read_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read_conversation".into(),
-            description: "Read only the latest items in a conversation by conversation ID.".into(),
+            description: "Read a conversation by conversation ID using unique message text within a token budget.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": { "id": { "type": "string" } },
                 "required": ["id"],
+                "additionalProperties": false
+            }),
+            class: ToolClass::Read,
+            egress: Egress::None,
+            untrusted_output: true,
+        },
+        ToolSpec {
+            name: "list_calendar_events".into(),
+            description: "List calendar events between two ISO 8601 timestamps.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "start": { "type": "string" },
+                    "end": { "type": "string" }
+                },
+                "required": ["start", "end"],
+                "additionalProperties": false
+            }),
+            class: ToolClass::Read,
+            egress: Egress::None,
+            untrusted_output: true,
+        },
+        ToolSpec {
+            name: "find_people".into(),
+            description: "Search people and directory contacts by name or email address.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" }
+                },
+                "required": ["query"],
                 "additionalProperties": false
             }),
             class: ToolClass::Read,
@@ -259,6 +335,7 @@ pub struct ToolRegistry {
     permits: Arc<dyn PermitVerifier>,
     audit: Arc<dyn AuditSink>,
     max_result_bytes: usize,
+    refs: Mutex<RefTable>,
 }
 
 impl ToolRegistry {
@@ -275,7 +352,15 @@ impl ToolRegistry {
             permits,
             audit,
             max_result_bytes: 256 * 1024,
+            refs: Mutex::new(RefTable::default()),
         }
+    }
+
+    /// Seed the host-assigned citation refs from the stored chat so new refs
+    /// continue the counters after a restart.
+    pub fn with_ref_table(mut self, table: RefTable) -> Self {
+        self.refs = Mutex::new(table);
+        self
     }
 
     pub fn with_writer(mut self, writer: Arc<dyn WriteExecutor>) -> Self {
@@ -457,11 +542,54 @@ impl ToolRegistry {
                     )
                 })
             }
+            "list_calendar_events" => {
+                let start = call
+                    .arguments
+                    .get("start")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let end = call
+                    .arguments
+                    .get("end")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if start.trim().is_empty() || end.trim().is_empty() {
+                    Err(ReadError::Failed(
+                        "start and end timestamps are required".to_owned(),
+                    ))
+                } else {
+                    self.reader
+                        .list_calendar_events(start, end)
+                        .await
+                        .map(|events| {
+                            let count = events.len();
+                            (
+                                json!({ "events": events, "count": count }),
+                                format!("Listed {count} calendar events"),
+                            )
+                        })
+                }
+            }
+            "find_people" => {
+                let query = call
+                    .arguments
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                self.reader.find_people(query, 10).await.map(|people| {
+                    let count = people.len();
+                    (
+                        json!({ "people": people, "count": count }),
+                        format!("Found {count} people"),
+                    )
+                })
+            }
             _ => Err(ReadError::Unsupported),
         };
 
         match result {
-            Ok((structured, display)) => {
+            Ok((mut structured, display)) => {
+                self.assign_read_refs(&call.name, &mut structured);
                 let content =
                     serde_json::to_string_pretty(&structured).unwrap_or_else(|_| "{}".to_owned());
                 let mut outcome = ToolOutcome::ok(call, account, content, Some(structured), true);
@@ -491,6 +619,276 @@ impl ToolRegistry {
             ),
         }
     }
+}
+
+impl ToolRegistry {
+    fn assign_read_refs(&self, name: &str, structured: &mut Value) {
+        let mut table = lock_refs(&self.refs);
+        let mut refs = Vec::new();
+        match name {
+            "list_messages" | "read_conversation" => {
+                if let Some(messages) = structured.get_mut("messages").and_then(Value::as_array_mut)
+                {
+                    for message in messages.iter_mut() {
+                        let id = message
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let conversation = message
+                            .get("conversation_id")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.trim().is_empty())
+                            .unwrap_or(&id)
+                            .to_owned();
+                        let subject = message
+                            .get("subject")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let from = contact_json(
+                            message
+                                .get("from")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default(),
+                        );
+                        let received = iso_from_millis(
+                            message
+                                .get("received_at_ms")
+                                .and_then(Value::as_i64)
+                                .unwrap_or_default(),
+                        );
+                        let ref_id = table.next('m');
+                        if let Some(object) = message.as_object_mut() {
+                            object.insert("ref".to_owned(), json!(ref_id));
+                        }
+                        refs.push(json!({
+                            "ref": ref_id,
+                            "kind": "mail",
+                            "conversationId": conversation,
+                            "itemId": id,
+                            "subject": subject,
+                            "from": from,
+                            "receivedAt": received,
+                        }));
+                    }
+                }
+            }
+            "read_message" => {
+                if let Some(message) = structured.get_mut("message").and_then(Value::as_object_mut)
+                {
+                    let id = message
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let conversation = message
+                        .get("conversation_id")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or(&id)
+                        .to_owned();
+                    let subject = message
+                        .get("subject")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let from = contact_json(
+                        message
+                            .get("from")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    );
+                    let received = iso_from_millis(
+                        message
+                            .get("received_at_ms")
+                            .and_then(Value::as_i64)
+                            .unwrap_or_default(),
+                    );
+                    let ref_id = table.next('m');
+                    message.insert("ref".to_owned(), json!(ref_id));
+                    refs.push(json!({
+                        "ref": ref_id,
+                        "kind": "mail",
+                        "conversationId": conversation,
+                        "itemId": id,
+                        "subject": subject,
+                        "from": from,
+                        "receivedAt": received,
+                    }));
+                }
+            }
+            "search_mail" => {
+                if let Some(hits) = structured.get_mut("hits").and_then(Value::as_array_mut) {
+                    for hit in hits.iter_mut() {
+                        let item_id = hit
+                            .get("item_ids")
+                            .and_then(Value::as_array)
+                            .and_then(|items| items.first())
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let conversation = hit
+                            .get("conversation_id")
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.trim().is_empty())
+                            .unwrap_or(&item_id)
+                            .to_owned();
+                        let subject = hit
+                            .get("subject")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        let from = contact_json(
+                            hit.get("from").and_then(Value::as_str).unwrap_or_default(),
+                        );
+                        let received = iso_from_millis(
+                            hit.get("received_at_ms")
+                                .and_then(Value::as_i64)
+                                .unwrap_or_default(),
+                        );
+                        let ref_id = table.next('m');
+                        if let Some(object) = hit.as_object_mut() {
+                            object.insert("ref".to_owned(), json!(ref_id));
+                        }
+                        refs.push(json!({
+                            "ref": ref_id,
+                            "kind": "mail",
+                            "conversationId": conversation,
+                            "itemId": item_id,
+                            "subject": subject,
+                            "from": from,
+                            "receivedAt": received,
+                        }));
+                    }
+                }
+            }
+            "find_people" => {
+                if let Some(people) = structured.get_mut("people").and_then(Value::as_array_mut) {
+                    for person in people.iter_mut() {
+                        let ref_id = table.next('p');
+                        if let Some(object) = person.as_object_mut() {
+                            object.insert("ref".to_owned(), json!(ref_id));
+                        }
+                        let mut info = json!({
+                            "ref": ref_id,
+                            "kind": "person",
+                            "name": person.get("name").and_then(Value::as_str).unwrap_or_default(),
+                            "email": person.get("email").and_then(Value::as_str).unwrap_or_default(),
+                        });
+                        if let Some(title) = person.get("title").and_then(Value::as_str) {
+                            info["title"] = json!(title);
+                        }
+                        if let Some(company) = person.get("company").and_then(Value::as_str) {
+                            info["company"] = json!(company);
+                        }
+                        refs.push(info);
+                    }
+                }
+            }
+            "list_calendar_events" => {
+                if let Some(events) = structured.get_mut("events").and_then(Value::as_array_mut) {
+                    for event in events.iter_mut() {
+                        let ref_id = table.next('e');
+                        if let Some(object) = event.as_object_mut() {
+                            object.insert("ref".to_owned(), json!(ref_id));
+                        }
+                        let mut info = json!({
+                            "ref": ref_id,
+                            "kind": "event",
+                            "eventId": event.get("id").and_then(Value::as_str).unwrap_or_default(),
+                            "calendarId": event.get("calendarId").and_then(Value::as_str).unwrap_or_default(),
+                            "title": event.get("title").and_then(Value::as_str).unwrap_or_default(),
+                            "start": event.get("start").and_then(Value::as_str).unwrap_or_default(),
+                            "end": event.get("end").and_then(Value::as_str).unwrap_or_default(),
+                        });
+                        if let Some(location) = event.get("location").and_then(Value::as_str) {
+                            info["location"] = json!(location);
+                        }
+                        refs.push(info);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !refs.is_empty() {
+            structured["refs"] = Value::Array(refs);
+        }
+    }
+
+    fn assign_write_refs(&self, call: &ToolCall, outcome: &mut ToolOutcome) {
+        if call.name != "save_draft" || outcome.status != ToolStatus::Ok {
+            return;
+        }
+        let Some(structured) = outcome.structured.as_mut() else {
+            return;
+        };
+        let Some(draft_id) = structured
+            .get("draftId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let subject = structured
+            .get("subject")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut table = lock_refs(&self.refs);
+        let ref_id = table.next('d');
+        structured["ref"] = json!(ref_id);
+        structured["refs"] = json!([{
+            "ref": ref_id,
+            "kind": "draft",
+            "itemId": draft_id,
+            "subject": subject,
+        }]);
+        outcome.content.push_str(&format!("\nRef: [[{ref_id}]]"));
+    }
+}
+
+fn lock_refs(refs: &Mutex<RefTable>) -> std::sync::MutexGuard<'_, RefTable> {
+    match refs.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn contact_json(raw: &str) -> Value {
+    let raw = raw.trim();
+    if let Some((name, rest)) = raw.split_once('<') {
+        let email = rest.trim_end_matches('>').trim();
+        json!({ "name": name.trim(), "email": email })
+    } else if raw.contains('@') {
+        json!({ "name": raw, "email": raw })
+    } else {
+        json!({ "name": raw, "email": "" })
+    }
+}
+
+fn iso_from_millis(millis: i64) -> String {
+    let seconds = millis.div_euclid(1_000);
+    let millis_part = millis.rem_euclid(1_000);
+    let days = seconds.div_euclid(86_400);
+    let time = seconds.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis_part:03}Z",
+        time / 3_600,
+        (time % 3_600) / 60,
+        time % 60
+    )
 }
 
 #[async_trait]
@@ -558,7 +956,8 @@ impl ToolHost for ToolRegistry {
                     Ok(consumed) => consumed,
                     Err(outcome) => return *outcome,
                 };
-                let outcome = writer.execute(call, &consumed, cancel).await;
+                let mut outcome = writer.execute(call, &consumed, cancel).await;
+                self.assign_write_refs(call, &mut outcome);
                 self.finish(call, &spec, outcome)
             }
             ToolClass::Read if spec.egress == Egress::External => {

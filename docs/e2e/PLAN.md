@@ -56,7 +56,7 @@ Class: **R** read-only, parallel with anything. **W** writer: sends mail or chan
 
 ### Suggested order for a first full pass
 
-15 (map the gap list first) → 01 → 10 and 11 in parallel with 12 → 03 → 04 → 05 → 02 → 06 → 07 → 08 → 09 → 13 → 14.
+15 (map the gap list first) → 01 → 10 and 11 in parallel with 12 → 03 → 04 → 05 → 02 → 16 → 06 → 07 → 08 → 09 → 13 → 14.
 
 ## Shared runbooks
 

@@ -26,6 +26,7 @@ import { useI18n } from '@/i18n/i18n';
 import { detectDirection } from '@/i18n/direction';
 import { navigate } from '@/router';
 import { useConversation, useMessageActions } from '@/data/hooks';
+import { mailCommand } from '@/api/client';
 import { isTrustedImageSender, setTrustedImageSender } from '@/api/attachments';
 import { selectionTextInside } from '@/lib/keymap';
 import { cn } from '@/lib/utils';
@@ -37,6 +38,8 @@ import { Skeleton } from '@/components/ui/misc';
 import { Tooltip } from '@/components/ui/tooltip';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Dialog, DialogContent, DialogHeader } from '@/components/ui/dialog';
+import { TriageCard } from '@/components/ai/triage-card';
+import { CategoryPicker } from './category-picker';
 import { EmptyState } from '@/components/states/empty-state';
 import { MailBodyFrame } from './mail-body-frame';
 import { MessageCard } from './message-card';
@@ -56,7 +59,6 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
     activeAccountId,
     accounts,
     folders,
-    categories,
     openComposer,
     composer,
     setAgentOpen,
@@ -70,6 +72,7 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
   const [allowedRemote, setAllowedRemote] = useState<Set<string>>(new Set());
   const [originalColors, setOriginalColors] = useState<Set<string>>(new Set());
   const [zoom, setZoom] = useState(1);
+  const [categorizeOpen, setCategorizeOpen] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
   const [originalMessage, setOriginalMessage] = useState<MailMessage | null>(null);
   const [scrolled, setScrolled] = useState(false);
@@ -272,11 +275,6 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
     toast(t('Moved'));
   };
 
-  const categorize = (color: string) => {
-    void actions.categorize.mutateAsync({ accountId: activeAccountId, ids: [summary.id], add: [color] });
-    toast(t('Categorized'));
-  };
-
   const attachmentCount = messages.reduce((count, message) => count + message.attachments.filter((attachment) => !attachment.inline).length, 0);
 
   const allowRemote = (message: MailMessage) => {
@@ -342,15 +340,18 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
           </DropdownMenuContent>
         </DropdownMenu>
         <Tooltip content={flagLabel}><IconButton label={flagLabel} disabled={actions.toggleFlag.isPending} onClick={() => void flag()} tone={latest.flagged ? 'negative' : 'default'}><Flag className={cn(latest.flagged && 'fill-content-negative-primary')} /></IconButton></Tooltip>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild><IconButton label={t('Categorize')}><Tag /></IconButton></DropdownMenuTrigger>
-          <DropdownMenuContent>
-            <DropdownMenuLabel>{t('Categorize')}</DropdownMenuLabel>
-            {categories.map((category) => (
-              <DropdownMenuItem key={category.id} onSelect={() => categorize(category.color)}>{category.name}</DropdownMenuItem>
-            ))}
-          </DropdownMenuContent>
-        </DropdownMenu>
+        <CategoryPicker
+          accountId={activeAccountId}
+          ids={[summary.id]}
+          summaries={[summary]}
+          open={categorizeOpen}
+          onOpenChange={setCategorizeOpen}
+          trigger={
+            <IconButton label={t('Categorize')}>
+              <Tag />
+            </IconButton>
+          }
+        />
         <Tooltip content={t('Mark unread')}><IconButton label={t('Mark unread')} onClick={() => void runAction('mark-unread', 'reader')}><MailOpen /></IconButton></Tooltip>
         <DropdownMenu>
           <DropdownMenuTrigger asChild><IconButton label={t('More')}><MoreHorizontal /></IconButton></DropdownMenuTrigger>
@@ -388,7 +389,9 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
             </div>
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-1.5">
-            {summary.categories.map((color) => <CategoryChip key={color} name={t(categoryNames[color] ?? 'Category')} color={color} />)}
+            {(summary.categoryTags ?? summary.categories.map((color) => ({ name: t(categoryNames[color] ?? 'Category'), color }))).map((tag) => (
+              <CategoryChip key={tag.name} name={tag.name} color={tag.color} />
+            ))}
             <span className="text-2xs text-content-default-secondary">{number(messages.length)} {t('messages')}</span>
             {participants.length ? (
               <span className="flex items-center gap-1">
@@ -416,6 +419,17 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
             {folder ? <span className="ms-auto text-2xs text-content-default-secondary">{folder.name}</span> : null}
           </div>
         </header>
+
+        {query.data?.triage ? (
+          <div className="px-6 pt-3">
+            <TriageCard
+              accountId={activeAccountId}
+              conversationId={summary.id}
+              triage={query.data.triage}
+              subject={summary.subject}
+            />
+          </div>
+        ) : null}
 
         <div className="mx-auto w-full max-w-[980px] px-6 pb-10 pt-3">
           <div className="space-y-2">
@@ -522,6 +536,8 @@ export function Reader({ conversationId, folderId }: { conversationId?: string; 
         replyAll={() => replyDraft('reply-all', responseMessage ?? latest)}
         forward={() => replyDraft('forward', responseMessage ?? latest)}
         askAi={askAi}
+        categorize={() => { setCategorizeOpen(true); return true; }}
+        markDone={() => { void mailCommand('triage_mark_done', { conversationId: summary.id, done: true }).then(() => toast(t('Marked as done')), (error) => toast(error instanceof Error ? error.message : t('Something went wrong.'), { tone: 'negative' })); return true; }}
         zoomIn={() => zoomBy(0.1)}
         zoomOut={() => zoomBy(-0.1)}
         zoomReset={zoomReset}
@@ -545,6 +561,8 @@ function ReaderKeyboardActions({
   replyAll,
   forward,
   askAi,
+  categorize,
+  markDone,
   zoomIn,
   zoomOut,
   zoomReset,
@@ -563,6 +581,8 @@ function ReaderKeyboardActions({
   replyAll: () => void;
   forward: () => void;
   askAi: () => boolean;
+  categorize: () => boolean;
+  markDone: () => boolean;
   zoomIn: () => void;
   zoomOut: () => void;
   zoomReset: () => void;
@@ -583,6 +603,8 @@ function ReaderKeyboardActions({
   useAction('reply-all', () => { replyAll(); return true; }, { when: ['reader'] });
   useAction('forward', () => { forward(); return true; }, { when: ['reader'] });
   useAction('ask-ai', askAi, { when: ['reader'] });
+  useAction('categorize', categorize, { when: ['reader'] });
+  useAction('mark-done', markDone, { when: ['reader'] });
   useAction('zoom-in', () => { zoomIn(); return true; }, { when: ['reader'] });
   useAction('zoom-out', () => { zoomOut(); return true; }, { when: ['reader'] });
   useAction('zoom-reset', () => { zoomReset(); return true; }, { when: ['reader'] });

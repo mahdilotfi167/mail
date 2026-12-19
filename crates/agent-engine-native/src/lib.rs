@@ -194,7 +194,11 @@ async fn drive(
         Start::Fresh(input) => {
             let now = ctx.clock.now_ms();
             let state = RunState::new(run_id.clone(), ctx.thread.clone(), now);
-            let message = Message::user_text(input.text, now);
+            let mut parts = vec![agent_api::Part::text(input.text)];
+            if let Some(context) = input.context {
+                parts.push(agent_api::Part::Context(context));
+            }
+            let message = Message::new(agent_api::Role::User, parts, now);
             if let Err(error) = ctx
                 .store
                 .apply(

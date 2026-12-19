@@ -33,6 +33,22 @@ pub struct SearchQuery {
     /// applies to listings without `text`; `total` then counts conversations.
     #[serde(default)]
     pub group_by_conversation: bool,
+    /// Group by conversation across all folders instead of within one folder.
+    /// Used by smart views and category filters (D2).
+    #[serde(default)]
+    pub cross_folder: bool,
+    /// Folder ids never returned (Deleted Items, Junk, Drafts for cross-folder).
+    #[serde(default)]
+    pub exclude_folders: Vec<String>,
+    /// Normalized category key; matches a conversation when any item carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Effective triage view label (user override wins) from `triage_results`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_view: Option<String>,
+    /// Focused (`true`) or Other (`false`). Unclassified mail is Focused (D3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused: Option<bool>,
     #[serde(default = "default_limit")]
     pub limit: u32,
     #[serde(default)]
@@ -54,6 +70,11 @@ impl Default for SearchQuery {
             received_after: None,
             received_before: None,
             group_by_conversation: false,
+            cross_folder: false,
+            exclude_folders: Vec::new(),
+            category: None,
+            triage_view: None,
+            focused: None,
             limit: DEFAULT_SEARCH_LIMIT,
             offset: 0,
         }

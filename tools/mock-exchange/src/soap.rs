@@ -93,10 +93,9 @@ fn html_to_text(html: &str) -> String {
         } else if matches!(
             name.as_str(),
             "br" | "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3"
-        ) {
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
+        ) && !out.ends_with('\n')
+        {
+            out.push('\n');
         }
     }
     out.push_str(rest);
@@ -176,13 +175,14 @@ fn render_item(
         ));
     }
     if let Some((name, address)) = &item.from {
-        let wrapper = if item.kind == "CalendarItem" || (meeting_feed && element == "MeetingRequest") {
-            Some("Organizer")
-        } else if meeting_feed {
-            None
-        } else {
-            Some("From")
-        };
+        let wrapper =
+            if item.kind == "CalendarItem" || (meeting_feed && element == "MeetingRequest") {
+                Some("Organizer")
+            } else if meeting_feed {
+                None
+            } else {
+                Some("From")
+            };
         if let Some(wrapper) = wrapper {
             xml.push_str(&mailbox_wrapper(wrapper, name.as_deref(), address));
         }
@@ -209,7 +209,9 @@ fn render_item(
     xml.push_str(&format!("<t:IsRead>{}</t:IsRead>", item.is_read));
     if include_body {
         let is_draft = item.folder == "drafts";
-        xml.push_str(&format!("<t:IsSubmitted>false</t:IsSubmitted><t:IsDraft>{is_draft}</t:IsDraft>"));
+        xml.push_str(&format!(
+            "<t:IsSubmitted>false</t:IsSubmitted><t:IsDraft>{is_draft}</t:IsDraft>"
+        ));
     }
     xml.push_str(&format!(
         "<t:HasAttachments>{}</t:HasAttachments>",
@@ -251,11 +253,20 @@ fn render_item(
     if let Some(location) = &item.location {
         xml.push_str(&format!("<t:Location>{}</t:Location>", escape(location)));
     }
-    xml.push_str(&attendees_xml("RequiredAttendees", &item.required_attendees));
-    xml.push_str(&attendees_xml("OptionalAttendees", &item.optional_attendees));
+    xml.push_str(&attendees_xml(
+        "RequiredAttendees",
+        &item.required_attendees,
+    ));
+    xml.push_str(&attendees_xml(
+        "OptionalAttendees",
+        &item.optional_attendees,
+    ));
     if element.starts_with("Meeting") {
         if let Some(response) = &item.meeting_response {
-            xml.push_str(&format!("<t:ResponseType>{}</t:ResponseType>", escape(response)));
+            xml.push_str(&format!(
+                "<t:ResponseType>{}</t:ResponseType>",
+                escape(response)
+            ));
         }
         xml.push_str(&format!(
             "<t:IsOutOfDate>{}</t:IsOutOfDate><t:HasBeenProcessed>true</t:HasBeenProcessed><t:IsCancelled>{}</t:IsCancelled><t:IsRecurring>false</t:IsRecurring><t:IsOnlineMeeting>{}</t:IsOnlineMeeting><t:ConflictingMeetingCount>{}</t:ConflictingMeetingCount><t:AdjacentMeetingCount>0</t:AdjacentMeetingCount>",
@@ -271,7 +282,10 @@ fn render_item(
             xml.push_str(&format!("<t:TimeZone>{}</t:TimeZone>", escape(zone)));
         }
         if let Some(kind) = &item.meeting_calendar_item_type {
-            xml.push_str(&format!("<t:CalendarItemType>{}</t:CalendarItemType>", escape(kind)));
+            xml.push_str(&format!(
+                "<t:CalendarItemType>{}</t:CalendarItemType>",
+                escape(kind)
+            ));
         }
         if let Some(sequence) = item.meeting_sequence {
             xml.push_str(&format!(
@@ -282,10 +296,16 @@ fn render_item(
             xml.push_str(&format!("<t:UID>{}</t:UID>", escape(uid)));
         }
         if let Some(recurrence_id) = &item.meeting_recurrence_id {
-            xml.push_str(&format!("<t:RecurrenceId>{}</t:RecurrenceId>", escape(recurrence_id)));
+            xml.push_str(&format!(
+                "<t:RecurrenceId>{}</t:RecurrenceId>",
+                escape(recurrence_id)
+            ));
         }
         if let Some(stamp) = &item.meeting_stamp {
-            xml.push_str(&format!("<t:DateTimeStamp>{}</t:DateTimeStamp>", escape(stamp)));
+            xml.push_str(&format!(
+                "<t:DateTimeStamp>{}</t:DateTimeStamp>",
+                escape(stamp)
+            ));
         }
     }
     if let Some(minutes) = item.reminder_minutes {

@@ -51,7 +51,7 @@ Create from C a batch of marked mails for each scenario that mutates (one fixtur
 | MA-20 | Add a category from A, remove it; colors and names match Outlook's master list | B |
 | MA-21 | Category added in B shows in A with the right color | A |
 | MA-22 | Multiple categories, category on a conversation, category with a Persian name | B |
-| MA-23 | Create, rename, recolor and delete a category, if offered | B |
+| MA-23 | Create, recolor and delete a category (rename is explicitly `not-supported`); rows MA-20 to MA-23 now apply to the master-list category manager in area 16 | B |
 
 ### Move, archive, delete
 

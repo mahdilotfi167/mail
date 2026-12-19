@@ -69,6 +69,14 @@ export function GlobalActions() {
   );
 
   useAction(
+    'agent-add-context',
+    () => {
+      document.dispatchEvent(new Event('mailagent:add-context-shortcut'));
+    },
+    { when: ['agent'] },
+  );
+
+  useAction(
     'ask-ai',
     () => {
       setAgentOpen(true);
@@ -125,6 +133,8 @@ export function GlobalActions() {
   );
 
   useAction('go-inbox', () => navigate('/mail/f-inbox'), { when: ['global', 'list', 'reader'] });
+  useAction('go-needs-reply', () => navigate('/mail/smart/needs-reply'), { when: ['global', 'list', 'reader'] });
+  useAction('go-waiting-reply', () => navigate('/mail/smart/waiting-reply'), { when: ['global', 'list', 'reader'] });
   useAction('go-drafts', () => navigate('/mail/f-drafts'), { when: ['global', 'list', 'reader'] });
   useAction('go-sent', () => navigate('/mail/f-sent'), { when: ['global', 'list', 'reader'] });
   useAction('go-calendar', () => navigate('/calendar/week'), { when: ['global', 'list', 'reader'] });

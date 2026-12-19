@@ -137,6 +137,13 @@ pub struct InboxRuleRecord {
     pub mark_as_read: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CategoryRecord {
+    pub name: String,
+    pub color: u8,
+    pub guid: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct OofRecord {
     pub state: String,
@@ -167,7 +174,8 @@ pub struct Mailbox {
     pub folder_journal: Vec<FolderJournalEntry>,
     pub rules: Vec<InboxRuleRecord>,
     pub oof: OofRecord,
-    pub oof_categories: Vec<String>,
+    pub categories: Vec<CategoryRecord>,
+    pub category_change_key: String,
     pub rooms: Vec<RoomRecord>,
     pub room_lists: Vec<RoomListRecord>,
     next_item: u64,
@@ -199,7 +207,29 @@ impl Mailbox {
                 internal_reply: String::new(),
                 external_reply: String::new(),
             },
-            oof_categories: vec!["Work".to_owned(), "Personal".to_owned()],
+            categories: vec![
+                CategoryRecord {
+                    name: "Work".into(),
+                    color: 7,
+                    guid: "{11111111-1111-1111-1111-111111111111}".into(),
+                },
+                CategoryRecord {
+                    name: "Personal".into(),
+                    color: 4,
+                    guid: "{22222222-2222-2222-2222-222222222222}".into(),
+                },
+                CategoryRecord {
+                    name: "Newsletter".into(),
+                    color: 12,
+                    guid: "{33333333-3333-3333-3333-333333333333}".into(),
+                },
+                CategoryRecord {
+                    name: "Notification".into(),
+                    color: 2,
+                    guid: "{44444444-4444-4444-4444-444444444444}".into(),
+                },
+            ],
+            category_change_key: "catlist-ck-0".to_owned(),
             rooms: Vec::new(),
             room_lists: Vec::new(),
             next_item: 1,
@@ -470,6 +500,22 @@ impl Mailbox {
             mark_as_read: false,
         });
         mailbox
+    }
+
+    pub fn update_category_list(
+        &mut self,
+        categories: Vec<CategoryRecord>,
+        expected_change_key: Option<&str>,
+    ) -> Result<String, ModelError> {
+        if let Some(expected) = expected_change_key.filter(|key| !key.is_empty())
+            && expected != self.category_change_key
+        {
+            return Err(ModelError::conflict("stale ChangeKey"));
+        }
+        self.categories = categories;
+        let revision = self.next_revision();
+        self.category_change_key = format!("catlist-ck-{revision}");
+        Ok(self.category_change_key.clone())
     }
 
     fn next_revision(&mut self) -> u64 {

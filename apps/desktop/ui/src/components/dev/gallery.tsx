@@ -13,10 +13,45 @@ import { ToolLine } from '@/components/ai/tool-line';
 import { AttachmentTile } from '@/components/mail/attachment-tile';
 import { attachments, agentMessages, pendingApproval } from '@/api/mock-data';
 import { ApprovalSheet } from '@/components/approval/approval-sheet';
+import { SmartViewPill } from '@/components/mail/smart-view-pill';
+import { CitationChip, UnknownCitation } from '@/components/ai/citation-chip';
+import { TriageCard } from '@/components/ai/triage-card';
+import { AgentContextTray } from '@/components/ai/agent-context-tray';
+import { useApp } from '@/app/app-context';
+import type { RefInfo, TriageResult } from '@/api/types';
 import { navigate } from '@/router';
+
+const galleryRefs: Record<string, RefInfo> = {
+  m1: { kind: 'mail', conversationId: 'c-budget', itemId: 'm-budget-3', subject: 'Q4 budget review', from: { name: 'Sara Ahmadi', email: 'sara@bluteam.ir' }, receivedAt: '2026-12-09T07:42:00.000Z' },
+  p1: { kind: 'person', name: 'Sara Ahmadi', email: 'sara@bluteam.ir', title: 'Product lead', company: 'Bluteam' },
+  e1: { kind: 'event', eventId: 'ev-atlas', calendarId: 'cal-work', title: 'Atlas launch review', start: '2026-12-11T09:30:00.000Z', end: '2026-12-11T10:30:00.000Z', location: 'Room 2' },
+  d1: { kind: 'draft', itemId: 'm-draft-1', subject: 'Re: Q4 budget review' },
+};
+
+const galleryTriage: TriageResult = {
+  conversationId: 'c-budget',
+  status: 'ready',
+  view: 'needs-reply',
+  viewSource: 'ai',
+  reason: 'Sara asks two questions about the Q4 budget.',
+  summary: 'Sara asks two questions about the Q4 budget and needs an answer by Thursday.',
+  summaryState: 'present',
+  actionNeeded: 'Confirm the headcount line.',
+  categories: [
+    { name: 'Finance', color: 'red', state: 'applied' },
+    { name: 'Project', color: 'blue', state: 'suggested' },
+  ],
+  actions: [
+    { id: 'a1', kind: 'draft_reply' },
+    { id: 'a2', kind: 'create_event', hint: 'Add Thursday sign-off to the calendar' },
+  ],
+  updatedAt: '2026-12-09T10:33:00.000Z',
+  model: 'qwen3:4b',
+};
 
 export function GalleryView() {
   const { t } = useI18n();
+  const { activeAccountId } = useApp();
   const tool = agentMessages[1]?.parts.find((part) => part.type === 'tool');
   return (
     <div className="min-h-0 flex-1 overflow-y-auto bg-surface-default-primary p-6">
@@ -66,6 +101,46 @@ export function GalleryView() {
             <CategoryChip name={t('Finance')} color="red" />
             <CategoryChip name={t('Project')} color="blue" />
             <CategoryChip name={t('Travel')} color="teal" />
+            <CategoryChip name={t('Invoices')} color="red" variant="suggested" onAccept={() => undefined} onDismiss={() => undefined} />
+            <CategoryChip name="red" color="gray" variant="uncatalogued" />
+          </div>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {(['needs-reply', 'waiting-reply', 'needs-action', 'fyi', 'newsletter', 'notification', 'done'] as const).map((view) => (
+              <SmartViewPill key={view} view={view} reason="Sara asks a question" showAllLabels />
+            ))}
+            <SmartViewPill view="waiting-reply" overdue waitingDays={4} showAllLabels />
+          </div>
+        </Section>
+
+        <Section title="AI triage">
+          <div className="grid gap-3">
+            <TriageCard accountId={activeAccountId} conversationId="gallery-ready" triage={galleryTriage} subject="Q4 budget review" />
+            <TriageCard accountId={activeAccountId} conversationId="gallery-skipped" triage={{ conversationId: 'gallery-skipped', status: 'ready', view: 'fyi', viewSource: 'ai', reason: 'Short informational note.', summaryState: 'skipped', categories: [], actions: [{ id: 'a1', kind: 'summarize' }] }} />
+            <TriageCard accountId={activeAccountId} conversationId="gallery-pending" triage={{ conversationId: 'gallery-pending', status: 'pending', categories: [], actions: [] }} />
+            <TriageCard accountId={activeAccountId} conversationId="gallery-failed" triage={{ conversationId: 'gallery-failed', status: 'failed', errorKind: 'timeout', categories: [], actions: [] }} />
+            <TriageCard accountId={activeAccountId} conversationId="gallery-off" triage={{ conversationId: 'gallery-off', status: 'off', categories: [], actions: [] }} />
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <CitationChip refId="m1" info={galleryRefs.m1!} />
+              <CitationChip refId="p1" info={galleryRefs.p1!} />
+              <CitationChip refId="e1" info={galleryRefs.e1!} />
+              <CitationChip refId="d1" info={galleryRefs.d1!} />
+              <UnknownCitation refId="m9" />
+            </div>
+            <AgentContextTray
+              accountId={activeAccountId}
+              items={[
+                { id: 'auto', kind: 'conversation', targetIds: ['c-budget'], label: t('This email'), sublabel: 'Q4 budget review', origin: 'auto-open', state: 'ready', tokens: 640 },
+                { id: 'manual', kind: 'person', targetIds: ['sara@bluteam.ir'], label: 'Sara Ahmadi', origin: 'manual', state: 'ready', tokens: 24 },
+                { id: 'chat', kind: 'conversation', targetIds: ['c-atlas'], label: 'Atlas launch review', origin: 'auto-open', state: 'in-chat', tokens: 640 },
+              ]}
+              pickerOpen={false}
+              onPickerOpenChange={() => undefined}
+              pickerQuery=""
+              onPickerQueryChange={() => undefined}
+              onRemove={() => undefined}
+              onPin={() => undefined}
+              onPick={() => undefined}
+            />
           </div>
         </Section>
 

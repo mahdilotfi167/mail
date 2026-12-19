@@ -10,24 +10,18 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useMemo } from 'react';
-import type { ConversationSummary } from '@/api/types';
+import type { CategoryTag, ConversationSummary, TriageLabel } from '@/api/types';
+import { useSettings } from '@/app/settings-context';
 import { useI18n } from '@/i18n/i18n';
 import { detectDirection } from '@/i18n/direction';
 import { cn } from '@/lib/utils';
 import { Avatar } from '@/components/ui/avatar';
-import { Badge } from '@/components/ui/badge';
+import { CategoryChip } from '@/components/ui/badge';
 import { Checkbox } from '@/components/ui/checkbox';
 import { IconButton } from '@/components/ui/icon-button';
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuSub, ContextMenuSubContent, ContextMenuSubTrigger, ContextMenuTrigger } from '@/components/ui/context-menu';
 import { Tooltip } from '@/components/ui/tooltip';
-
-const triageLabels: Record<NonNullable<ConversationSummary['aiTriage']>, string> = {
-  'needs-reply': 'Needs reply',
-  fyi: 'FYI',
-  newsletter: 'Newsletter',
-  notification: 'Notification',
-  vip: 'VIP',
-};
+import { SmartViewPill, smartViewMeta } from './smart-view-pill';
 
 export function MessageRow({
   item,
@@ -45,6 +39,8 @@ export function MessageRow({
   onCategorize,
   onMove,
   onAskAi,
+  onChangeLabel,
+  onMarkDone,
   allIds,
 }: {
   item: ConversationSummary;
@@ -62,19 +58,29 @@ export function MessageRow({
   onCategorize?: () => void;
   onMove?: () => void;
   onAskAi?: () => void;
+  onChangeLabel?: (view: TriageLabel | null) => void;
+  onMarkDone?: () => void;
   allIds?: string[];
 }) {
   const { t, listTime, list, number, bdi } = useI18n();
+  const { settings } = useSettings();
   const sender = item.participants[0];
   const unread = item.unreadCount > 0;
   const flagLabel = item.messageCount > 1
     ? t(item.flagged ? 'Clear newest flagged message' : 'Flag latest message')
     : t(item.flagged ? 'Clear flag' : 'Flag');
   const senderLabel = sender?.name ?? '';
-  const categories = item.categories;
-  const visibleCategories = categories.slice(0, 2);
-  const extra = categories.length - visibleCategories.length;
   const categoryNames: Record<string, string> = { red: 'Finance', blue: 'Project', teal: 'Travel', purple: 'HR', gray: 'Newsletter', green: 'Personal', orange: 'Travel', yellow: 'FYI', pink: 'Family', brown: 'Work' };
+  const allTags: CategoryTag[] = item.categoryTags ?? item.categories.map((color) => ({ name: t(categoryNames[color] ?? 'Category'), color }));
+  const tags: CategoryTag[] = [];
+  const seenTags = new Set<string>();
+  for (const tag of allTags) {
+    if (seenTags.has(tag.name)) continue;
+    seenTags.add(tag.name);
+    tags.push(tag);
+  }
+  const visibleTags = tags.slice(0, 2);
+  const extra = tags.length - visibleTags.length;
 
   const time = useMemo(() => listTime(item.receivedAt), [item.receivedAt, listTime]);
 
@@ -152,7 +158,7 @@ export function MessageRow({
                 <span className="text-content-default-secondary" dir={detectDirection(item.preview)}> — {bdi(item.preview)}</span>
               </div>
               <div className="flex items-center justify-end">
-                <RowIcons item={item} time={time} compact className="group-hover/row:hidden group-focus-within/row:hidden" />
+                <RowIcons item={item} time={time} compact showAllLabels={settings.triageShowAllLabels} className="group-hover/row:hidden group-focus-within/row:hidden" />
                 {actions(true)}
               </div>
             </div>
@@ -180,15 +186,24 @@ export function MessageRow({
                 </div>
                 <div className="flex h-4 min-w-0 items-center gap-1.5">
                   <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                    <span className="min-w-0 flex-1 truncate text-xs text-content-default-secondary" dir={detectDirection(item.preview)}>{bdi(item.preview)}</span>
-                    {visibleCategories.map((color) => (
-                      <span key={color} className="inline-flex h-4 shrink-0 items-center gap-1 rounded-full px-1.5 text-2xs font-medium" style={{ background: `var(--cat-${color}-tint)`, color: `var(--cat-${color}-text)` }}>
-                        <span className="size-1 rounded-full" style={{ background: `var(--cat-${color}-solid)` }} aria-hidden="true" />
-                        {t(categoryNames[color] ?? 'Category')}
+                    {settings.triageRowSummary && item.aiSummary ? (
+                      <span className="flex min-w-0 flex-1 items-center gap-1 truncate text-xs text-content-default-secondary" dir={detectDirection(item.aiSummary)}>
+                        <Sparkles className="size-3 shrink-0 text-content-ai-primary" aria-hidden="true" />
+                        <bdi className="min-w-0 truncate">{item.aiSummary}</bdi>
                       </span>
+                    ) : (
+                      <span className="min-w-0 flex-1 truncate text-xs text-content-default-secondary" dir={detectDirection(item.preview)}>{bdi(item.preview)}</span>
+                    )}
+                    {visibleTags.map((tag) => (
+                      <CategoryChip key={tag.name} name={tag.name} color={tag.color} className="h-4 px-1.5" />
                     ))}
                     {extra > 0 ? <span className="shrink-0 text-2xs text-content-default-secondary">+{extra}</span> : null}
-                    {item.aiTriage ? <Badge tone="ai" icon={<Sparkles className="size-2.5" />} className="h-4 px-1 text-2xs">{t(triageLabels[item.aiTriage])}</Badge> : null}
+                    {item.aiTriage ? (
+                      <SmartViewPill
+                        view={item.aiTriage}
+                        showAllLabels={settings.triageShowAllLabels}
+                      />
+                    ) : null}
                   </div>
                   {actions(false)}
                 </div>
@@ -205,12 +220,22 @@ export function MessageRow({
         <ContextMenuSeparator />
         <ContextMenuItem icon={unread ? <MailOpen /> : <Mail />} onSelect={onToggleRead}>{unread ? t('Mark as read') : t('Mark as unread')}</ContextMenuItem>
         {onFlag ? <ContextMenuItem icon={<Flag />} onSelect={onFlag}>{flagLabel}</ContextMenuItem> : null}
-        <ContextMenuSub>
-          <ContextMenuSubTrigger>{t('Categorize')}</ContextMenuSubTrigger>
-          <ContextMenuSubContent>
-            {['Finance', 'Project', 'Travel', 'HR'].map((name) => <ContextMenuItem key={name} onSelect={onCategorize} icon={<Tag />}>{t(name)}</ContextMenuItem>)}
-          </ContextMenuSubContent>
-        </ContextMenuSub>
+        <ContextMenuItem icon={<Tag />} onSelect={onCategorize}>{t('Categorize')}</ContextMenuItem>
+        {onChangeLabel ? (
+          <ContextMenuSub>
+            <ContextMenuSubTrigger>{t('Change label')}</ContextMenuSubTrigger>
+            <ContextMenuSubContent>
+              {(['needs-reply', 'waiting-reply', 'needs-action', 'fyi', 'newsletter', 'notification', 'done'] as TriageLabel[]).map((view) => (
+                <ContextMenuItem key={view} onSelect={() => onChangeLabel(view)}>{t(smartViewMeta[view].label)}</ContextMenuItem>
+              ))}
+              <ContextMenuSeparator />
+              <ContextMenuItem onSelect={() => onChangeLabel(null)}>{t("Use the AI's label")}</ContextMenuItem>
+            </ContextMenuSubContent>
+          </ContextMenuSub>
+        ) : null}
+        {onMarkDone ? (
+          <ContextMenuItem icon={<Sparkles />} onSelect={onMarkDone}>{t('Mark as done')}</ContextMenuItem>
+        ) : null}
         <ContextMenuItem icon={<Archive />} onSelect={onArchive}>{t('Archive')}</ContextMenuItem>
         <ContextMenuItem icon={<Trash2 />} destructive onSelect={onDelete}>{t('Delete')}</ContextMenuItem>
         <ContextMenuSeparator />
@@ -241,12 +266,12 @@ function SelectCell({ unread, selected, onSelect }: { unread: boolean; selected:
   );
 }
 
-function RowIcons({ item, time, compact, className }: { item: ConversationSummary; time: string; compact?: boolean; className?: string }) {
+function RowIcons({ item, time, compact, showAllLabels, className }: { item: ConversationSummary; time: string; compact?: boolean; showAllLabels?: boolean; className?: string }) {
   return (
     <span className={cn('flex shrink-0 items-center gap-1.5', className)}>
       {item.hasAttachments ? <Paperclip className="size-3.5 text-content-default-secondary" /> : null}
       {item.flagged ? <Flag className="size-3.5 fill-content-negative-primary text-content-negative-primary" /> : null}
-      {item.aiTriage ? <Sparkles className="size-3.5 text-content-ai-primary" /> : null}
+      {item.aiTriage ? <SmartViewPill view={item.aiTriage} compact={compact} showAllLabels={showAllLabels} /> : null}
       <span className={cn('text-xs text-content-default-secondary tabular', compact ? 'w-10 text-end' : '')}>{time}</span>
     </span>
   );

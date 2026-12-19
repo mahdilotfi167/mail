@@ -286,7 +286,11 @@ impl ItemShape {
 
     fn add_meeting_identity(&mut self) {
         for property in MEETING_IDENTITY_PROPERTIES {
-            if !self.additional_properties.iter().any(|known| known == property) {
+            if !self
+                .additional_properties
+                .iter()
+                .any(|known| known == property)
+            {
                 self.additional_properties.push((*property).to_owned());
             }
         }
@@ -869,18 +873,35 @@ pub struct ComposeMessage {
 
 impl ComposeMessage {
     pub fn has_thread_reference(&self) -> bool {
-        self.conversation_index.as_deref().is_some_and(valid_conversation_index)
-            || self.internet_message_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+        self.conversation_index
+            .as_deref()
+            .is_some_and(valid_conversation_index)
+            || self
+                .internet_message_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
     }
 
     /// Require a native link to the original. A matching subject or a
     /// conversation id derived from the subject alone is not proof of a link.
     pub fn responds_to(&self, original: &Self) -> bool {
-        let child_index = self.conversation_index.as_deref().zip(original.conversation_index.as_deref())
-            .is_some_and(|(child, parent)| valid_conversation_index(child) && valid_conversation_index(parent)
-                && child.len() > parent.len() && child.starts_with(parent));
-        let direct_reply = self.in_reply_to.as_deref().zip(original.internet_message_id.as_deref())
-            .is_some_and(|(reference, original_id)| reference == original_id && !original_id.trim().is_empty());
+        let child_index = self
+            .conversation_index
+            .as_deref()
+            .zip(original.conversation_index.as_deref())
+            .is_some_and(|(child, parent)| {
+                valid_conversation_index(child)
+                    && valid_conversation_index(parent)
+                    && child.len() > parent.len()
+                    && child.starts_with(parent)
+            });
+        let direct_reply = self
+            .in_reply_to
+            .as_deref()
+            .zip(original.internet_message_id.as_deref())
+            .is_some_and(|(reference, original_id)| {
+                reference == original_id && !original_id.trim().is_empty()
+            });
         child_index || direct_reply
     }
 }
@@ -974,8 +995,35 @@ pub struct UserConfigurationName<'a> {
 #[derive(Debug, Clone, Default)]
 pub struct UserConfiguration {
     pub id: Option<String>,
+    pub change_key: Option<String>,
     pub dictionary: Vec<(String, Vec<String>)>,
     pub xml_data: Option<String>,
+}
+
+/// One entry of Exchange's master category list (`CategoryList` XmlData).
+///
+/// `name` and `color` (0-24 preset) are typed; every other attribute (including
+/// `guid`) is kept untouched in `attributes` so a write preserves fields the
+/// app does not use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MasterCategory {
+    pub name: String,
+    pub color: u8,
+    pub attributes: std::collections::BTreeMap<String, String>,
+}
+
+impl MasterCategory {
+    pub fn new(name: impl Into<String>, color: u8) -> Self {
+        Self {
+            name: name.into(),
+            color,
+            attributes: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn guid(&self) -> Option<&str> {
+        self.attributes.get("guid").map(String::as_str)
+    }
 }
 
 #[derive(Debug, Clone, Default)]

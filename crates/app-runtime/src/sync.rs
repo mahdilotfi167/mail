@@ -38,7 +38,8 @@ use mail_agent_ews::{
 };
 use mail_agent_store::{
     AttachmentRecord, CURRENT_BODY_VERSION, FolderRecord, ItemRecord, MeetingIdentity, MessageBody,
-    NewMailRef, Participant, Store, StoreError, SyncBatch, SyncChange, SyncOutcome, SyncScope, now_millis,
+    NewMailRef, Participant, Store, StoreError, SyncBatch, SyncChange, SyncOutcome, SyncScope,
+    now_millis,
 };
 
 use crate::presentation;
@@ -66,6 +67,9 @@ pub struct SyncEngine<'a> {
     /// When set, only this folder may produce `new_unread`, and mail from the
     /// account's own address is ignored. The runtime sets the Inbox here.
     new_mail_filter: Option<(String, String)>,
+    /// Folders whose genuinely new non-draft items (any read state) are
+    /// reported in `new_items`. The runtime sets Inbox and Sent Items.
+    new_item_folders: Vec<String>,
 }
 
 impl<'a> SyncEngine<'a> {
@@ -74,6 +78,7 @@ impl<'a> SyncEngine<'a> {
             client,
             store,
             new_mail_filter: None,
+            new_item_folders: Vec::new(),
         }
     }
 
@@ -85,6 +90,13 @@ impl<'a> SyncEngine<'a> {
         own_address: impl Into<String>,
     ) -> Self {
         self.new_mail_filter = Some((folder_id.into(), own_address.into()));
+        self
+    }
+
+    /// Report genuinely new non-draft items in these folders, regardless of
+    /// read state (Inbox and Sent Items for triage).
+    pub fn with_new_item_folders(mut self, folders: impl IntoIterator<Item = String>) -> Self {
+        self.new_item_folders = folders.into_iter().collect();
         self
     }
 
@@ -119,7 +131,9 @@ impl<'a> SyncEngine<'a> {
                 summary.deleted_folders,
                 summary.restarted_from_invalid_state
             )),
-            Err(error) => crate::synclog::line(format_args!("hierarchy: failed: {}", describe(error))),
+            Err(error) => {
+                crate::synclog::line(format_args!("hierarchy: failed: {}", describe(error)))
+            }
         }
         result
     }
@@ -163,6 +177,7 @@ impl<'a> SyncEngine<'a> {
                 next_state: next_state.clone(),
                 changes,
                 report_new_unread: false,
+                report_new_items_in: Vec::new(),
             };
             summary.absorb(self.store.apply_sync_batch(&batch)?);
 
@@ -321,6 +336,11 @@ impl<'a> SyncEngine<'a> {
                 next_state: next_state.clone(),
                 changes,
                 report_new_unread: used.is_some() && !suppress_new_unread,
+                report_new_items_in: if suppress_new_unread {
+                    Vec::new()
+                } else {
+                    self.new_item_folders.clone()
+                },
             };
             summary.absorb(self.store.apply_sync_batch(&batch)?);
 
@@ -351,6 +371,7 @@ impl<'a> SyncEngine<'a> {
         }
         if summary.restarted_from_invalid_state {
             summary.new_unread.clear();
+            summary.new_items.clear();
         }
 
         Ok(summary)
@@ -364,7 +385,10 @@ impl<'a> SyncEngine<'a> {
         &mut self,
         folder_id: &str,
     ) -> Result<SyncSummary, SyncError> {
-        if self.store.has_marker(&Self::rescan_marker(folder_id.trim()))? {
+        if self
+            .store
+            .has_marker(&Self::rescan_marker(folder_id.trim()))?
+        {
             return self.sync_folder(folder_id).await;
         }
         match self.rescan_once(folder_id).await? {
@@ -488,7 +512,9 @@ impl<'a> SyncEngine<'a> {
 
     fn forget_non_mail_folder(&self, folder_id: &str) -> Result<(), SyncError> {
         let removed = self.store.delete_folder_items(folder_id)?;
-        let had_cursor = self.store.clear_sync_cursor(&SyncScope::folder(folder_id))?;
+        let had_cursor = self
+            .store
+            .clear_sync_cursor(&SyncScope::folder(folder_id))?;
         if removed > 0 || had_cursor {
             crate::synclog::line(format_args!(
                 "non-mail folder {}: dropped {removed} stored items",
@@ -825,6 +851,9 @@ pub struct SyncSummary {
     /// enabled. Empty for the first sync of a scope.
     #[serde(default)]
     pub new_unread: Vec<NewMailRef>,
+    /// Genuinely new non-draft items in the named folders (any read state).
+    #[serde(default)]
+    pub new_items: Vec<NewMailRef>,
 }
 
 impl SyncSummary {
@@ -839,6 +868,7 @@ impl SyncSummary {
             next_state: String::new(),
             restarted_from_invalid_state: false,
             new_unread: Vec::new(),
+            new_items: Vec::new(),
         }
     }
 
@@ -848,6 +878,7 @@ impl SyncSummary {
         self.upserted_folders += outcome.upserted_folders;
         self.deleted_folders += outcome.deleted_folders;
         self.new_unread.extend(outcome.new_unread);
+        self.new_items.extend(outcome.new_items);
     }
 
     pub fn total_changes(&self) -> u32 {
@@ -1019,13 +1050,20 @@ fn is_drafts_folder(folder: Option<&FolderRecord>, folder_id: &str) -> bool {
         || folder_id.eq_ignore_ascii_case("drafts")
 }
 
-pub(crate) fn folder_record(folder: &Folder, existing: Option<&FolderRecord>, now: i64) -> FolderRecord {
+pub(crate) fn folder_record(
+    folder: &Folder,
+    existing: Option<&FolderRecord>,
+    now: i64,
+) -> FolderRecord {
     FolderRecord {
         id: folder.id.0.clone(),
         parent_id: folder.parent_id.as_ref().map(|id| id.0.clone()),
         display_name: folder.display_name.clone().unwrap_or_default(),
         folder_class: folder.folder_class.clone(),
-        change_key: folder.change_key.as_ref().map(|key| key.0.clone())
+        change_key: folder
+            .change_key
+            .as_ref()
+            .map(|key| key.0.clone())
             .or_else(|| existing.and_then(|folder| folder.change_key.clone())),
         unread_count: folder.unread_count.map(i64::from).unwrap_or(0),
         total_count: folder.total_count.map(i64::from).unwrap_or(0),
@@ -1048,7 +1086,9 @@ fn item_record(item: &Item, folder_id: &str, is_drafts: bool) -> ItemRecord {
         received_at: item.received_at.as_deref().and_then(parse_ews_timestamp),
         sent_at: item.sent_at.as_deref().and_then(parse_ews_timestamp),
         is_read: item.is_read.unwrap_or(false),
-        flagged: item.flag_status.map(|status| status == mail_agent_ews::FlagStatus::Flagged),
+        flagged: item
+            .flag_status
+            .map(|status| status == mail_agent_ews::FlagStatus::Flagged),
         is_draft: is_drafts,
         has_attachments: item.has_attachments.unwrap_or(false),
         importance: item.importance.clone(),
@@ -1361,8 +1401,8 @@ mod tests {
               <t:UID>review-123</t:UID><t:AppointmentSequenceNumber>3</t:AppointmentSequenceNumber>
             </t:MeetingResponse></m:Items>
           </m:GetItemResponseMessage>"#;
-        let parsed = mail_agent_ews::xml::parse_response(xml, mail_agent_ews::MAX_RESPONSE_BYTES)
-            .unwrap();
+        let parsed =
+            mail_agent_ews::xml::parse_response(xml, mail_agent_ews::MAX_RESPONSE_BYTES).unwrap();
         let items = mail_agent_ews::response::parse_get_item(&parsed.root).unwrap();
         let item = &items[0];
         let details = prepare_details("reply-1", item, None).unwrap();
@@ -1398,10 +1438,25 @@ mod tests {
         let engine = SyncEngine::new(&mut client, &store);
         let scope = SyncScope::folder("inbox");
         let mut cursor = None;
-        for (index, (status, flagged)) in [("Flagged", true), ("NotFlagged", false), ("Flagged", true), ("Complete", false)].into_iter().enumerate() {
+        for (index, (status, flagged)) in [
+            ("Flagged", true),
+            ("NotFlagged", false),
+            ("Flagged", true),
+            ("Complete", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let next = format!("page-{index}");
-            let xml = format!(r#"<m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{next}</m:SyncState><m:Changes><t:Update><t:Message><t:ItemId Id="m1" ChangeKey="{next}"/><t:Subject>Keep subject</t:Subject><t:IsRead>true</t:IsRead><t:Categories><t:String>Blue</t:String></t:Categories><t:Flag><t:FlagStatus>{status}</t:FlagStatus></t:Flag></t:Message></t:Update></m:Changes></m:SyncFolderItemsResponseMessage>"#);
-            let root = mail_agent_ews::xml::parse_response(xml.as_bytes(), mail_agent_ews::MAX_RESPONSE_BYTES).unwrap().root;
+            let xml = format!(
+                r#"<m:SyncFolderItemsResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode><m:SyncState>{next}</m:SyncState><m:Changes><t:Update><t:Message><t:ItemId Id="m1" ChangeKey="{next}"/><t:Subject>Keep subject</t:Subject><t:IsRead>true</t:IsRead><t:Categories><t:String>Blue</t:String></t:Categories><t:Flag><t:FlagStatus>{status}</t:FlagStatus></t:Flag></t:Message></t:Update></m:Changes></m:SyncFolderItemsResponseMessage>"#
+            );
+            let root = mail_agent_ews::xml::parse_response(
+                xml.as_bytes(),
+                mail_agent_ews::MAX_RESPONSE_BYTES,
+            )
+            .unwrap()
+            .root;
             let delta = mail_agent_ews::response::parse_sync_items(&root).unwrap();
             let changes = engine.item_changes("inbox", false, &delta).unwrap();
             let mut batch = SyncBatch::new(scope.clone(), cursor, next.clone());
@@ -1696,14 +1751,21 @@ mod tests {
             let mut sync = SyncEngine::new(&mut client, &store);
             sync.sync_folder("inbox").await.expect("inbox delta")
         };
-        assert_eq!(summary.upserted_folders, 1, "a changed count reloads the folder list");
+        assert_eq!(
+            summary.upserted_folders, 1,
+            "a changed count reloads the folder list"
+        );
         let after = store.get_folder("inbox").unwrap().expect("inbox row");
         assert_eq!((after.total_count, after.unread_count), (5, 4));
         let stored = store.list_items_in_folder("inbox", 50, 0).unwrap();
         assert_eq!(after.total_count as usize, stored.len());
 
         // Reading a message lowers only the unread count.
-        let unread = stored.iter().find(|item| !item.is_read).expect("unread item").clone();
+        let unread = stored
+            .iter()
+            .find(|item| !item.is_read)
+            .expect("unread item")
+            .clone();
         let mut change = ItemChange::new(
             ItemKind::Message,
             ItemId::with_change_key(&unread.id, unread.change_key.clone().expect("change key")),
@@ -1753,7 +1815,10 @@ mod tests {
             sync.sync_folder("inbox").await.expect("delta");
         }
         let row = store.get_folder("inbox").unwrap().expect("inbox row");
-        assert_eq!(row.total_count as usize, store.list_items_in_folder("inbox", 50, 0).unwrap().len());
+        assert_eq!(
+            row.total_count as usize,
+            store.list_items_in_folder("inbox", 50, 0).unwrap().len()
+        );
     }
 
     #[tokio::test]
@@ -1826,7 +1891,9 @@ mod tests {
         // that arrived since was never stored.
         {
             let mut sync = SyncEngine::new(&mut client, &store);
-            sync.sync_distinguished_folder("inbox").await.expect("first sync");
+            sync.sync_distinguished_folder("inbox")
+                .await
+                .expect("first sync");
         }
         let before = store.list_items_in_folder(&inbox_id, 100, 0).unwrap().len();
         let invite = server.exchange().deliver_meeting_request(
@@ -1872,7 +1939,9 @@ mod tests {
             .deliver_message("inbox", "After the rescan", "2026-12-09T12:00:00Z");
         let delta = {
             let mut sync = SyncEngine::new(&mut client, &store);
-            sync.sync_folder(&inbox_id).await.expect("delta after rescan")
+            sync.sync_folder(&inbox_id)
+                .await
+                .expect("delta after rescan")
         };
         assert_eq!(delta.upserted_items, 1);
     }
@@ -1906,7 +1975,11 @@ mod tests {
         }
         .expect("the body must load, not be rejected as changed")
         .expect("a body");
-        assert!(body.html.as_deref().is_some_and(|html| html.contains("invited")));
+        assert!(
+            body.html
+                .as_deref()
+                .is_some_and(|html| html.contains("invited"))
+        );
         let healed = store.get_item(&id).unwrap().unwrap();
         assert_eq!(
             healed.sender.as_ref().map(|sender| sender.address.as_str()),
@@ -1917,7 +1990,14 @@ mod tests {
 
     #[test]
     fn only_mail_folders_are_mail() {
-        for class in [None, Some(""), Some("IPF.Note"), Some("ipf.note"), Some("IPF.Note.Custom"), Some("IPF")] {
+        for class in [
+            None,
+            Some(""),
+            Some("IPF.Note"),
+            Some("ipf.note"),
+            Some("IPF.Note.Custom"),
+            Some("IPF"),
+        ] {
             assert!(is_mail_folder(class), "{class:?} must count as mail");
         }
         for class in [
@@ -1944,9 +2024,21 @@ mod tests {
             .expect("inbox folder");
         let inbox_id = inbox.id.as_str().to_owned();
         let ids = [
-            server.exchange().deliver_meeting_request("inbox", "Invite", "2026-12-09T10:00:00Z"),
-            server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Canceled", "Canceled: Invite", "2026-12-09T11:00:00Z"),
-            server.exchange().deliver_meeting_message("inbox", "IPM.Schedule.Meeting.Resp.Pos", "Accepted: Invite", "2026-12-09T12:00:00Z"),
+            server
+                .exchange()
+                .deliver_meeting_request("inbox", "Invite", "2026-12-09T10:00:00Z"),
+            server.exchange().deliver_meeting_message(
+                "inbox",
+                "IPM.Schedule.Meeting.Canceled",
+                "Canceled: Invite",
+                "2026-12-09T11:00:00Z",
+            ),
+            server.exchange().deliver_meeting_message(
+                "inbox",
+                "IPM.Schedule.Meeting.Resp.Pos",
+                "Accepted: Invite",
+                "2026-12-09T12:00:00Z",
+            ),
         ];
         {
             let mut sync = SyncEngine::new(&mut client, &store);
@@ -1972,8 +2064,13 @@ mod tests {
             .await
             .expect("inbox folder");
         let inbox_id = inbox.id.as_str().to_owned();
-        let invite = server.exchange().deliver_meeting_request("inbox", "Invite", "2026-12-09T10:00:00Z");
-        server.exchange().deliver_calendar_entry_for(&invite, "Invite");
+        let invite =
+            server
+                .exchange()
+                .deliver_meeting_request("inbox", "Invite", "2026-12-09T10:00:00Z");
+        server
+            .exchange()
+            .deliver_calendar_entry_for(&invite, "Invite");
 
         let report = {
             let mut sync = SyncEngine::new(&mut client, &store)
@@ -1987,7 +2084,11 @@ mod tests {
                 .unwrap()
                 .len();
             if !is_mail_folder(class_of(&folder.id).as_deref()) {
-                assert_eq!(count, 0, "{} is not mail but holds {count} rows", folder.display_name);
+                assert_eq!(
+                    count, 0,
+                    "{} is not mail but holds {count} rows",
+                    folder.display_name
+                );
                 assert!(
                     report.folders.iter().all(|r| r.folder_id != folder.id),
                     "{} must not be synced",
@@ -1995,15 +2096,36 @@ mod tests {
                 );
             }
         }
-        assert!(store.list_items_in_folder(&inbox_id, 100, 0).unwrap().iter().any(|i| i.id == invite));
-        let thread = store.list_conversation_items(
-            store.get_item(&invite).unwrap().unwrap().conversation_id.as_deref().unwrap(),
-        ).unwrap();
-        assert_eq!(thread.len(), 1, "only the invitation, not its calendar entry");
+        assert!(
+            store
+                .list_items_in_folder(&inbox_id, 100, 0)
+                .unwrap()
+                .iter()
+                .any(|i| i.id == invite)
+        );
+        let thread = store
+            .list_conversation_items(
+                store
+                    .get_item(&invite)
+                    .unwrap()
+                    .unwrap()
+                    .conversation_id
+                    .as_deref()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            thread.len(),
+            1,
+            "only the invitation, not its calendar entry"
+        );
 
         // A build that stored calendar rows leaves them behind; the next sync
         // clears them without touching mail.
-        let calendar = store.list_folders().unwrap().into_iter()
+        let calendar = store
+            .list_folders()
+            .unwrap()
+            .into_iter()
             .find(|f| !is_mail_folder(f.folder_class.as_deref()) && f.display_name == "Calendar")
             .expect("calendar folder");
         let mut stray = store.get_item(&invite).unwrap().unwrap();
@@ -2011,14 +2133,28 @@ mod tests {
         stray.folder_id = calendar.id.clone();
         stray.sender = None;
         store.upsert_item(&stray).unwrap();
-        assert_eq!(store.list_items_in_folder(&calendar.id, 10, 0).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_items_in_folder(&calendar.id, 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
         {
             let mut sync = SyncEngine::new(&mut client, &store)
                 .with_new_mail_filter(inbox_id.as_str(), "me@example.test");
             sync.sync_all().await.expect("second sync_all");
         }
-        assert!(store.list_items_in_folder(&calendar.id, 10, 0).unwrap().is_empty());
-        assert!(store.get_item(&invite).unwrap().is_some(), "mail is untouched");
+        assert!(
+            store
+                .list_items_in_folder(&calendar.id, 10, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store.get_item(&invite).unwrap().is_some(),
+            "mail is untouched"
+        );
     }
 
     #[tokio::test]
@@ -2063,7 +2199,9 @@ mod tests {
         let inbox_id = inbox.id.as_str().to_owned();
         {
             let mut sync = SyncEngine::new(&mut client, &store);
-            sync.sync_distinguished_folder("inbox").await.expect("first sync");
+            sync.sync_distinguished_folder("inbox")
+                .await
+                .expect("first sync");
         }
         drop(server);
         let failed = {
@@ -2098,7 +2236,10 @@ mod tests {
             .into_iter()
             .filter(|folder| is_mail_folder(folder.folder_class.as_deref()))
             .collect();
-        assert!(mail_folders.len() < store.list_folders().unwrap().len(), "the mock has non-mail folders");
+        assert!(
+            mail_folders.len() < store.list_folders().unwrap().len(),
+            "the mock has non-mail folders"
+        );
         assert_eq!(
             all.folders.len(),
             mail_folders.len(),
@@ -2106,7 +2247,9 @@ mod tests {
         );
         for folder in &mail_folders {
             assert!(
-                store.has_marker(&SyncEngine::rescan_marker(&folder.id)).unwrap(),
+                store
+                    .has_marker(&SyncEngine::rescan_marker(&folder.id))
+                    .unwrap(),
                 "{} was not marked",
                 folder.display_name
             );
@@ -2114,7 +2257,9 @@ mod tests {
         for folder in store.list_folders().unwrap() {
             if !is_mail_folder(folder.folder_class.as_deref()) {
                 assert!(
-                    !store.has_marker(&SyncEngine::rescan_marker(&folder.id)).unwrap(),
+                    !store
+                        .has_marker(&SyncEngine::rescan_marker(&folder.id))
+                        .unwrap(),
                     "{} is not mail and is never read",
                     folder.display_name
                 );
@@ -2162,9 +2307,14 @@ mod tests {
         // An account last synced by an older build: no markers, and invitations
         // that the cursor moved past are missing from several folders.
         let mut lost = Vec::new();
-        for (folder, subject) in [("inbox", "Invite in inbox"), ("sentitems", "Invite in sent")] {
+        for (folder, subject) in [
+            ("inbox", "Invite in inbox"),
+            ("sentitems", "Invite in sent"),
+        ] {
             lost.push((
-                server.exchange().deliver_meeting_request(folder, subject, "2026-12-09T10:00:00Z"),
+                server
+                    .exchange()
+                    .deliver_meeting_request(folder, subject, "2026-12-09T10:00:00Z"),
                 subject,
             ));
         }
@@ -2178,9 +2328,14 @@ mod tests {
         }
         for folder in store.list_folders().unwrap() {
             // Drop the markers the way an older build never wrote them.
-            store.clear_marker(&SyncEngine::rescan_marker(&folder.id)).unwrap();
+            store
+                .clear_marker(&SyncEngine::rescan_marker(&folder.id))
+                .unwrap();
         }
-        assert!(lost.iter().all(|(id, _)| store.get_item(id).unwrap().is_none()));
+        assert!(
+            lost.iter()
+                .all(|(id, _)| store.get_item(id).unwrap().is_none())
+        );
 
         let recovered = {
             let mut sync = SyncEngine::new(&mut client, &store)

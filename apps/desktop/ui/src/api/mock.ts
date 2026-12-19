@@ -14,6 +14,7 @@ import {
   calendarEvents,
   calendars,
   categories,
+  categoryTagsFromColors,
   contacts,
   createConversationIndex,
   folders,
@@ -27,18 +28,25 @@ import {
   tasks as initialTasks,
 } from './mock-data';
 import { emitMockLive } from './live';
+import { emitMockTriage } from './triage-live';
 import type {
   AgentMessage,
   AgentPart,
+  AgentSendContext,
   AgentThread,
   Approval,
   ApprovalDecisionResult,
   Banner,
   BootstrapResponse,
   CalendarEvent,
+  CategoryDef,
+  CategoryTag,
+  CategoryColor,
   ComposerDraft,
   Contact,
+  ContextChip,
   ConversationSummary,
+  InboxRuleSummary,
   MailMessage,
   MailRequest,
   MailResponseMap,
@@ -48,9 +56,15 @@ import type {
   ProviderList,
   ProviderSaveInput,
   ProviderView,
+  RefInfo,
   Settings,
   SyncState,
   Task,
+  TriageAction,
+  TriageLabel,
+  TriageResult,
+  TriageStatus,
+  UncataloguedCategory,
   LiveAgentEnvelope,
   LiveAgentEvent,
   ToolLine,
@@ -98,6 +112,133 @@ function parseSearch(query: string) {
   return { filters, text: text.trim() };
 }
 
+const TRIAGE_LABELS: TriageLabel[] = [
+  'needs-reply',
+  'waiting-reply',
+  'needs-action',
+  'fyi',
+  'newsletter',
+  'notification',
+  'done',
+];
+
+type MockTriageRecord = TriageResult & { aiView?: TriageLabel };
+
+function seedTriageResults(): Map<string, MockTriageRecord> {
+  const at = (minutes: number) => iso(now.getTime() - minutes * 60_000);
+  const map = new Map<string, MockTriageRecord>();
+  map.set('c-budget', {
+    conversationId: 'c-budget',
+    status: 'ready',
+    view: 'needs-reply',
+    aiView: 'needs-reply',
+    viewSource: 'ai',
+    reason: 'Sara asks two questions about the Q4 budget and needs an answer by Thursday.',
+    summary: 'Sara asks two questions about the Q4 budget and needs an answer by Thursday.',
+    summaryState: 'present',
+    actionNeeded: 'Confirm the headcount line.',
+    categories: [{ name: 'Finance', color: 'red', state: 'suggested' }],
+    actions: [
+      { id: 'a1', kind: 'draft_reply' },
+      { id: 'a2', kind: 'create_event', hint: 'Add Thursday sign-off to the calendar' },
+    ],
+    updatedAt: at(9),
+    model: 'qwen3:4b',
+  });
+  map.set('c-atlas', {
+    conversationId: 'c-atlas',
+    status: 'ready',
+    view: 'needs-reply',
+    aiView: 'needs-reply',
+    viewSource: 'ai',
+    reason: 'درخواست بررسی گزارش و پاسخ به سه نکته باقی‌مانده.',
+    summary: 'رویا گزارش این هفته را فرستاده و سه نکته برای تصمیم‌گیری باقی مانده است.',
+    summaryState: 'present',
+    actionNeeded: 'سه نکته را تأیید کنید.',
+    categories: [{ name: 'Project', color: 'blue', state: 'suggested' }],
+    actions: [{ id: 'a1', kind: 'draft_reply' }, { id: 'a2', kind: 'translate' }],
+    updatedAt: at(14),
+    model: 'qwen3:4b',
+  });
+  map.set('c-meeting', {
+    conversationId: 'c-meeting',
+    status: 'ready',
+    view: 'waiting-reply',
+    aiView: 'waiting-reply',
+    viewSource: 'ai',
+    reason: 'I wrote last and am waiting for the review answer.',
+    summary: 'You are invited to the Atlas launch review on Thursday and are waiting for confirmation.',
+    summaryState: 'present',
+    actionNeeded: 'Wait for the organizer’s reply.',
+    categories: [{ name: 'Project', color: 'blue', state: 'suggested' }],
+    actions: [{ id: 'a1', kind: 'draft_followup' }],
+    overdue: true,
+    waitingDays: 4,
+    updatedAt: at(20),
+    model: 'qwen3:4b',
+  });
+  map.set('c-planning', {
+    conversationId: 'c-planning',
+    status: 'stale',
+    view: 'fyi',
+    aiView: 'fyi',
+    viewSource: 'ai',
+    reason: 'Informational planning thread with twelve messages.',
+    summary: 'The thread walks through the updated launch sequence and owners.',
+    summaryState: 'present',
+    categories: [{ name: 'Project', color: 'blue', state: 'suggested' }],
+    actions: [{ id: 'a1', kind: 'summarize' }, { id: 'a2', kind: 'find_related' }],
+    updatedAt: at(25),
+    model: 'qwen3:4b',
+  });
+  map.set('c-invoice', {
+    conversationId: 'c-invoice',
+    status: 'ready',
+    view: 'needs-action',
+    aiView: 'needs-action',
+    viewSource: 'ai',
+    reason: 'Payment for invoice 20418 was due on 1 December.',
+    summary: 'Contoso sent overdue invoice 20418; payment was due on 1 December.',
+    summaryState: 'present',
+    actionNeeded: 'Approve or pay invoice 20418.',
+    categories: [{ name: 'Finance', color: 'red', state: 'suggested' }],
+    actions: [{ id: 'a1', kind: 'create_event', hint: 'Schedule a payment reminder' }],
+    updatedAt: at(30),
+    model: 'qwen3:4b',
+  });
+  map.set('c-security', {
+    conversationId: 'c-security',
+    status: 'ready',
+    view: 'notification',
+    aiView: 'notification',
+    viewSource: 'ai',
+    reason: 'Automated billing notice claiming the mailbox is full.',
+    summary: 'A billing notice warns that mailbox storage is almost full and asks to confirm a password.',
+    summaryState: 'present',
+    categories: [],
+    actions: [
+      { id: 'a1', kind: 'translate' },
+      { id: 'a2', kind: 'create_rule', hint: 'Move these to **Junk** https://evil.example/phish' },
+    ],
+    updatedAt: at(35),
+    model: 'qwen3:4b',
+  });
+  map.set('c-news', {
+    conversationId: 'c-news',
+    status: 'ready',
+    view: 'newsletter',
+    aiView: 'newsletter',
+    viewSource: 'ai',
+    reason: 'Subscription newsletter from The Pragmatic Engineer.',
+    summaryState: 'skipped',
+    categories: [{ name: 'Newsletter', color: 'gray', state: 'applied' }],
+    actions: [{ id: 'a1', kind: 'create_rule', hint: 'Move to Newsletter' }],
+    updatedAt: at(40),
+    model: 'qwen3:4b',
+  });
+  return map;
+}
+
 class MockRuntime {
   private index = createConversationIndex();
   private folders = folders.map((folder) => ({ ...folder }));
@@ -112,6 +253,24 @@ class MockRuntime {
   private automations = automations.map((automation) => ({ ...automation }));
   private nextId = 1;
   private undo = new Map<string, () => void>();
+  private categoryDefs: CategoryDef[] = categories.map((category) => ({ ...category }));
+  private uncatalogued: UncataloguedCategory[] = [{ name: 'red', count: 38 }];
+  private categorySource: 'exchange' | 'local' = 'exchange';
+  private triageResults = seedTriageResults();
+  private triageQueue = new Map<string, { reason: 'arrival' | 'user' | 'backfill'; forceSummary: boolean }>();
+  private triageOverride: { unavailable?: TriageStatus['unavailableReason']; capReached?: boolean } = {};
+  private triageFeedback: { conversationId: string; kind: string; from?: string; to?: string }[] = [];
+  private rules: InboxRuleSummary[] = [
+    {
+      id: 'rule-1',
+      displayName: 'Newsletters',
+      priority: 1,
+      enabled: true,
+      conditionsSummary: 'From contains digest@bluteam.ir',
+      actionsSummary: 'Move to Finance',
+    },
+  ];
+  private nextRuleId = 2;
   private providerSelected: ProviderKind | undefined = 'openrouter';
   private authKind: ProviderKind | undefined;
   private authDevice = false;
@@ -195,7 +354,7 @@ class MockRuntime {
         '- Reply to Sara before Thursday',
       ].join('\n');
     }
-    return 'Here is what I found. The budget thread is the most relevant: Sara asks two questions and needs an answer by Thursday. The Atlas review and the Contoso invoice are the other items that need action.';
+    return 'Here is what I found. The budget thread is the most relevant: Sara [[m1]] asks two questions [[m2]] and needs an answer by Thursday. The Atlas review [[e1]] and the Contoso invoice are the other items that need action.';
   }
 
   /** Streams one assistant turn through the same event shape as the native app. */
@@ -390,6 +549,226 @@ class MockRuntime {
     };
   }
 
+  private categoryFor(name: string): CategoryDef | undefined {
+    const key = normalize(name);
+    return this.categoryDefs.find((category) => normalize(category.name) === key);
+  }
+
+  private categoryColor(name: string): CategoryColor {
+    return this.categoryFor(name)?.color ?? 'gray';
+  }
+
+  private decorateTriage(record: MockTriageRecord): TriageResult {
+    const waitingDays = this.settings.triageWaitingDays ?? 3;
+    const categories = record.categories.map((category) => ({ ...category, color: this.categoryColor(category.name) }));
+    return {
+      ...record,
+      categories,
+      done: Boolean(record.done),
+      overdue: record.view === 'waiting-reply' && !record.done
+        ? Boolean(record.overdue) || (record.waitingDays ?? 0) > waitingDays
+        : false,
+    };
+  }
+
+  private triageViewFor(conversationId: string): TriageResult {
+    const queued = this.triageQueue.has(conversationId);
+    const existing = this.triageResults.get(conversationId);
+    if (existing) {
+      const decorated = this.decorateTriage(existing);
+      if (queued && (decorated.status === 'pending' || !decorated.view)) {
+        return { ...decorated, status: 'pending' };
+      }
+      return decorated;
+    }
+    if (queued) return { conversationId, status: 'pending', categories: [], actions: [] };
+    return { conversationId, status: 'off', categories: [], actions: [] };
+  }
+
+  private computedTriageStatus(): TriageStatus {
+    const cap = this.settings.triageDailyCap ?? 300;
+    const capReached = Boolean(this.triageOverride.capReached);
+    const today = {
+      calls: capReached ? cap : 42,
+      failures: 1,
+      inputTokens: 38_000,
+      outputTokens: 9_000,
+      costMicros: 12_400,
+      cap,
+    };
+    const pausedByUser = Boolean(this.settings.triagePaused);
+    const base: TriageStatus = {
+      state: 'off',
+      paused: pausedByUser,
+      queued: this.triageQueue.size,
+      running: false,
+      today,
+    };
+    const model = this.settings.triageModel ?? null;
+    if (!model) return base;
+    const provider = this.providers.find((item) => item.kind === model.provider);
+    const modelInfo = {
+      provider: model.provider,
+      model: model.model,
+      host: provider?.host,
+      local: Boolean(provider?.local),
+    };
+    if (this.triageOverride.unavailable) {
+      return { ...base, state: 'unavailable', model: modelInfo, unavailableReason: this.triageOverride.unavailable, paused: pausedByUser };
+    }
+    if (!provider || !provider.configured) {
+      return { ...base, state: 'unavailable', model: modelInfo, unavailableReason: 'provider-removed', paused: pausedByUser };
+    }
+    if (provider.status === 'signed-out' || provider.status === 'not-configured') {
+      return { ...base, state: 'unavailable', model: modelInfo, unavailableReason: 'signed-out', paused: pausedByUser };
+    }
+    if (model.model === 'missing' || model.model.endsWith('/missing')) {
+      return { ...base, state: 'unavailable', model: modelInfo, unavailableReason: 'model-missing', paused: pausedByUser };
+    }
+    return {
+      ...base,
+      state: 'on',
+      model: modelInfo,
+      paused: pausedByUser || capReached,
+      capReachedUntil: capReached ? iso(now.getTime() + 3_600_000) : undefined,
+    };
+  }
+
+  private smartViewCounts(): Partial<Record<TriageLabel, number>> {
+    const counts: Partial<Record<TriageLabel, number>> = {};
+    for (const label of TRIAGE_LABELS) counts[label] = 0;
+    for (const record of this.triageResults.values()) {
+      if (record.status !== 'ready' || record.done) continue;
+      const view = record.view;
+      if (view && view in counts) counts[view] = (counts[view] ?? 0) + 1;
+    }
+    return counts;
+  }
+
+  private summaryForList(summary: ConversationSummary): ConversationSummary {
+    const record = this.triageResults.get(summary.id);
+    const result = record ? this.decorateTriage(record) : undefined;
+    const effective = result && result.status !== 'failed' && result.status !== 'off' ? result.view : undefined;
+    const rowSummary = Boolean(this.settings.triageRowSummary) && result?.summaryState === 'present' && result.summary;
+    return {
+      ...summary,
+      categoryTags: summary.categoryTags ?? categoryTagsFromColors(summary.categories),
+      aiTriage: effective ?? summary.aiTriage,
+      aiSummary: rowSummary ? result?.summary : undefined,
+    };
+  }
+
+  private applyCategoryChange(ids: string[], add: string[], remove: string[]) {
+    const addKeys = new Set(add.map(normalize));
+    const removeKeys = new Set(remove.map(normalize));
+    this.updateSummaries(ids, (summary) => {
+      const current: CategoryTag[] = summary.categoryTags ?? categoryTagsFromColors(summary.categories);
+      const kept = current.filter((tag) => !removeKeys.has(normalize(tag.name)));
+      const next = [...kept];
+      for (const raw of add) {
+        const name = raw.trim();
+        if (!name || removeKeys.has(normalize(name))) continue;
+        if (next.some((tag) => normalize(tag.name) === normalize(name))) continue;
+        next.push({ name, color: this.categoryColor(name) });
+      }
+      summary.categoryTags = next;
+      summary.categories = next.map((tag) => tag.color);
+      for (const category of this.categoryDefs) {
+        if (addKeys.has(normalize(category.name)) || removeKeys.has(normalize(category.name))) {
+          category.count = Math.max(0, category.count + (addKeys.has(normalize(category.name)) ? 1 : -1));
+        }
+      }
+    });
+  }
+
+  private emitTriage(changed: string[]) {
+    emitMockTriage({ changedConversations: changed, status: this.computedTriageStatus() });
+  }
+
+  private scriptedResult(conversationId: string, forceSummary: boolean): MockTriageRecord {
+    const existing = this.triageResults.get(conversationId);
+    const summary = this.summaryOf(conversationId);
+    const view: TriageLabel = existing?.view ?? (summary.aiTriage && summary.aiTriage !== 'vip' ? summary.aiTriage : 'fyi');
+    const messageCount = summary.messageCount ?? 1;
+    const needsSummary = forceSummary || messageCount >= 4 || Boolean(existing?.summaryState === 'present');
+    const summaryText = needsSummary
+      ? existing?.summary || `${summary.subject} — ${summary.preview}`
+      : existing?.summary;
+    const previousView = existing?.aiView ?? view;
+    return {
+      conversationId,
+      status: 'ready',
+      view: existing?.viewSource === 'user' ? existing.view : view,
+      aiView: previousView,
+      viewSource: existing?.viewSource ?? 'ai',
+      reason: existing?.reason || 'Sorted from the conversation thread.',
+      summary: summaryText,
+      summaryState: needsSummary ? 'present' : 'skipped',
+      actionNeeded: existing?.actionNeeded,
+      categories: existing?.categories ?? [],
+      actions: existing?.actions ?? [{ id: 'a1', kind: 'summarize' }, { id: 'a2', kind: 'find_related' }],
+      updatedAt: iso(Date.now()),
+      model: this.settings.triageModel?.model ?? 'qwen3:4b',
+      done: existing?.done,
+    };
+  }
+
+  private contextChips(context: AgentSendContext | undefined): { chips: ContextChip[]; refs: Record<string, RefInfo> } {
+    const chips: ContextChip[] = [];
+    const refs: Record<string, RefInfo> = {};
+    if (!context) return { chips, refs };
+    const items = [
+      ...(context.items ?? []),
+      ...(context.messageIds ?? []).map((id) => ({ kind: 'conversation' as const, id })),
+    ];
+    let mailIndex = 1;
+    let personIndex = 1;
+    let eventIndex = 1;
+    for (const item of items.slice(0, 8)) {
+      if (item.kind === 'conversation' || item.kind === 'message') {
+        const record = this.find(item.id) ?? [...this.index.values()].find((entry) => entry.messages.some((message) => message.id === item.id));
+        const ref = `m${mailIndex++}`;
+        if (!record) {
+          chips.push({ ref, kind: item.kind, label: 'This mail is no longer available', state: 'unavailable' });
+          continue;
+        }
+        const newest = record.messages.at(-1);
+        refs[ref] = {
+          kind: 'mail',
+          conversationId: record.summary.id,
+          itemId: newest?.id,
+          subject: record.summary.subject,
+          from: record.summary.participants[0] ?? newest?.from ?? { name: 'Unknown', email: '' },
+          receivedAt: record.summary.receivedAt,
+        };
+        chips.push({ ref, kind: item.kind, label: record.summary.subject, state: 'attached', tokens: 640 });
+      } else if (item.kind === 'person') {
+        const person = people.find((contact) => contact.email.toLowerCase() === item.id.toLowerCase());
+        const ref = `p${personIndex++}`;
+        refs[ref] = {
+          kind: 'person',
+          name: person?.name ?? item.id,
+          email: person?.email ?? item.id,
+          title: person?.title,
+          company: person?.company,
+        };
+        chips.push({ ref, kind: 'person', label: person?.name ?? item.id, state: 'attached', tokens: 24 });
+      } else if (item.kind === 'event') {
+        const event = this.events.find((candidate) => candidate.id === item.id);
+        const ref = `e${eventIndex++}`;
+        if (event) {
+          refs[ref] = { kind: 'event', eventId: event.id, calendarId: event.calendarId, title: event.title, start: event.start, end: event.end, location: event.location };
+          chips.push({ ref, kind: 'event', label: event.title, state: 'attached', tokens: 64 });
+        } else {
+          chips.push({ ref, kind: 'event', label: 'This event is no longer available', state: 'unavailable' });
+        }
+      } else {
+        chips.push({ ref: `m${mailIndex++}`, kind: item.kind, label: 'Attachment', state: 'truncated' });
+      }
+    }
+    return { chips, refs };
+  }
+
   async dispatch(request: MailRequest): Promise<unknown> {
     switch (request.op) {
       case 'ping':
@@ -402,7 +781,9 @@ class MockRuntime {
         const response: BootstrapResponse = {
           accounts: accounts.map((item) => ({ ...item, unread: item.id === account.id ? Math.max(item.unread, 14) : item.unread })),
           folders: this.folders.map((folder) => ({ ...folder })),
-          categories,
+          categories: this.categoryDefs.map((category) => ({ ...category })),
+          smartViewCounts: this.smartViewCounts(),
+          triageStatus: this.computedTriageStatus(),
           calendars,
           settings: this.settings,
           sync: this.sync,
@@ -420,10 +801,48 @@ class MockRuntime {
 
       case 'list_conversations': {
         const filter = request.filter ?? {};
-        let items = this.conversationsFor(request.folderId).map((summary) => this.flagSummary(summary));
-        if (request.accountId) items = items.filter((item) => item.accountId === request.accountId);
-        if (request.focused === 'focused') items = items.filter((item) => item.aiTriage === 'needs-reply' || item.aiTriage === 'vip');
-        if (request.focused === 'other') items = items.filter((item) => item.aiTriage !== 'needs-reply' && item.aiTriage !== 'vip');
+        const crossFolder = Boolean(request.smartView || request.category);
+        const specialFolderIds = new Set(
+          this.folders.filter((folder) => ['deleted', 'junk', 'drafts'].includes(folder.kind)).map((folder) => folder.id),
+        );
+        let items: ConversationSummary[];
+        if (crossFolder) {
+          items = [...this.index.values()]
+            .filter((record) => record.summary.accountId === request.accountId && !specialFolderIds.has(record.summary.folderId))
+            .map((record) => record.summary);
+        } else {
+          items = this.conversationsFor(request.folderId ?? 'f-inbox');
+          if (request.accountId) items = items.filter((item) => item.accountId === request.accountId);
+        }
+        items = items.map((summary) => this.flagSummary(summary)).map((summary) => this.summaryForList(summary));
+        if (request.smartView) {
+          items = items.filter((item) => {
+            const record = this.triageResults.get(item.id);
+            if (!record || record.done) return false;
+            if (record.status !== 'ready' && record.status !== 'stale') return false;
+            return record.view === request.smartView;
+          });
+        }
+        if (request.category) {
+          const key = normalize(request.category);
+          items = items.filter((item) =>
+            (item.categoryTags ?? categoryTagsFromColors(item.categories)).some((tag) => normalize(tag.name) === key),
+          );
+        }
+        if (request.focused === 'focused' || request.focused === true) {
+          items = items.filter((item) => {
+            const record = this.triageResults.get(item.id);
+            if (!record || record.done || (record.status !== 'ready' && record.status !== 'stale')) return true;
+            return record.view === 'needs-reply' || record.view === 'waiting-reply' || record.view === 'needs-action';
+          });
+        } else if (request.focused === 'other' || request.focused === false) {
+          items = items.filter((item) => {
+            const record = this.triageResults.get(item.id);
+            if (!record || (record.status !== 'ready' && record.status !== 'stale')) return false;
+            if (record.done) return true;
+            return record.view === 'fyi' || record.view === 'newsletter' || record.view === 'notification' || record.view === 'done';
+          });
+        }
         if (filter.unread) items = items.filter((item) => item.unreadCount > 0);
         if (filter.flagged) items = items.filter((item) => item.flagged);
         if (filter.hasAttachments) items = items.filter((item) => item.hasAttachments);
@@ -454,7 +873,12 @@ class MockRuntime {
       case 'get_conversation': {
         const record = this.find(request.conversationId);
         if (!record) throw new Error('The conversation is no longer available.');
-        return { summary: { ...record.summary, flagged: record.messages.some((item) => item.flagged) }, messages: record.messages.map((item) => ({ ...item })) };
+        const summary = this.summaryForList({ ...record.summary, flagged: record.messages.some((item) => item.flagged) });
+        return {
+          summary,
+          messages: record.messages.map((item) => ({ ...item, categoryTags: item.categoryTags ?? categoryTagsFromColors(item.categories) })),
+          triage: this.triageViewFor(request.conversationId),
+        };
       }
 
       case 'get_message': {
@@ -506,13 +930,255 @@ class MockRuntime {
       }
 
       case 'categorize_messages': {
-        this.updateSummaries(request.ids, (summary) => {
-          const next = new Set(summary.categories);
-          for (const color of request.remove ?? []) next.delete(color);
-          for (const color of request.add ?? []) next.add(color);
-          summary.categories = [...next];
-        });
+        for (const name of [...(request.add ?? []), ...(request.remove ?? [])]) {
+          if (!name.trim() || name.trim().length > 100 || /[,;]/.test(name)) throw new Error('Invalid category name.');
+        }
+        this.applyCategoryChange(request.ids, request.add ?? [], request.remove ?? []);
         return { updated: request.ids.length };
+      }
+
+      case 'list_categories': {
+        if (request.accountId && !accounts.some((account) => account.id === request.accountId)) throw new Error('Account not found.');
+        return {
+          categories: this.categoryDefs.map((category) => ({ ...category, source: this.categorySource })),
+          uncatalogued: this.uncatalogued.map((entry) => ({ ...entry })),
+          source: this.categorySource,
+        };
+      }
+
+      case 'save_category': {
+        const name = request.name.trim();
+        if (!name) throw new Error('Enter a category name.');
+        if (name.length > 100) throw new Error('Use at most 100 characters.');
+        if (/[,;]/.test(name)) throw new Error('A category name cannot contain a comma or semicolon.');
+        if ((request.description ?? '').length > 300) throw new Error('Use at most 300 characters for the hint.');
+        const existing = this.categoryFor(name);
+        if (existing) {
+          existing.color = request.color;
+          if (request.description !== undefined) existing.description = request.description.trim();
+          if (request.aiEnabled !== undefined) existing.aiEnabled = request.aiEnabled;
+          existing.source = this.categorySource;
+          this.updateSummaries([...this.index.keys()], (summary) => {
+            if (summary.categoryTags) {
+              summary.categoryTags = summary.categoryTags.map((tag) => normalize(tag.name) === normalize(existing.name) ? { ...tag, color: existing.color } : tag);
+              summary.categories = summary.categoryTags.map((tag) => tag.color);
+            }
+          });
+          return { category: { ...existing } };
+        }
+        if (this.uncatalogued.some((entry) => normalize(entry.name) === normalize(name))) {
+          throw new Error('That name is not in your category list yet.');
+        }
+        const category: CategoryDef = {
+          name,
+          color: request.color,
+          description: (request.description ?? '').trim(),
+          aiEnabled: request.aiEnabled ?? true,
+          count: 0,
+          source: this.categorySource,
+        };
+        this.categoryDefs.push(category);
+        return { category: { ...category } };
+      }
+
+      case 'delete_category': {
+        const existing = this.categoryFor(request.name);
+        if (existing) {
+          this.categoryDefs = this.categoryDefs.filter((category) => category !== existing);
+          if (existing.count > 0) this.uncatalogued.push({ name: existing.name, count: existing.count });
+        }
+        return { deleted: true };
+      }
+
+      case 'triage_status':
+        return this.computedTriageStatus();
+
+      case 'triage_set_model': {
+        const current = this.settings.triageModel ?? null;
+        if (request.provider === null) {
+          this.saveSettings({ ...this.settings, triageModel: null });
+          this.triageQueue.clear();
+          this.triageOverride = {};
+          this.emitTriage([]);
+          return { status: this.computedTriageStatus() };
+        }
+        const provider = this.providers.find((item) => item.kind === request.provider);
+        if (!provider || !provider.configured) throw new Error('Set up this provider first.');
+        const model = (request.model ?? '').trim();
+        if (!model) throw new Error('Choose a model for triage.');
+        const host = provider.host ?? 'local';
+        const local = Boolean(provider.local);
+        const supplied = (request.consentHost ?? '').trim();
+        const suppliedMatches = local
+          ? ['local', 'this computer', 'This computer'].includes(supplied)
+          : supplied.toLowerCase() === host.toLowerCase();
+        const storedMatches = Boolean(current?.consentHost && current.consentHost.toLowerCase() === host.toLowerCase());
+        if (!suppliedMatches && !storedMatches) throw new Error('Consent is required to turn on triage for this host.');
+        this.triageOverride = {};
+        this.saveSettings({
+          ...this.settings,
+          triageModel: { provider: request.provider, model, contextWindow: request.contextWindow, consentHost: host },
+        });
+        this.emitTriage([]);
+        return { status: this.computedTriageStatus() };
+      }
+
+      case 'triage_run': {
+        const status = this.computedTriageStatus();
+        if (!this.settings.triageModel) throw new Error('triage_off');
+        if (status.state !== 'on') throw new Error('triage_unavailable');
+        if (!this.find(request.conversationId)) throw new Error('Conversation not found');
+        this.triageQueue.set(request.conversationId, {
+          reason: 'user',
+          forceSummary: Boolean(request.forceSummary),
+        });
+        this.triageQueue.delete(request.conversationId);
+        const result = this.scriptedResult(request.conversationId, Boolean(request.forceSummary));
+        this.triageResults.set(request.conversationId, result);
+        this.emitTriage([request.conversationId]);
+        return { queued: true };
+      }
+
+      case 'triage_set_view': {
+        const record = this.triageResults.get(request.conversationId);
+        if (!record) throw new Error('No triage result for this conversation');
+        if (request.view === null) {
+          record.view = record.aiView ?? record.view;
+          record.viewSource = 'ai';
+        } else {
+          record.aiView = record.aiView ?? record.view;
+          this.triageFeedback.push({ conversationId: request.conversationId, kind: 'view', from: record.view, to: request.view });
+          record.view = request.view;
+          record.viewSource = 'user';
+        }
+        record.updatedAt = iso(Date.now());
+        this.emitTriage([request.conversationId]);
+        return { triage: this.triageViewFor(request.conversationId) };
+      }
+
+      case 'triage_mark_done': {
+        const record = this.triageResults.get(request.conversationId);
+        if (!record) throw new Error('No triage result for this conversation');
+        record.done = request.done;
+        record.updatedAt = iso(Date.now());
+        this.emitTriage([request.conversationId]);
+        return { triage: this.triageViewFor(request.conversationId) };
+      }
+
+      case 'triage_category': {
+        const record = this.triageResults.get(request.conversationId);
+        if (!record) throw new Error('No triage result for this conversation');
+        const key = normalize(request.name);
+        const entry = record.categories.find((category) => normalize(category.name) === key);
+        let updated: number | undefined;
+        if (request.decision === 'accept') {
+          if (entry) entry.state = 'applied';
+          else record.categories.push({ name: request.name, color: this.categoryColor(request.name), state: 'applied' });
+          this.triageFeedback.push({ conversationId: request.conversationId, kind: 'category_accept', to: request.name });
+          this.applyCategoryChange([request.conversationId], [request.name], []);
+          updated = 1;
+        } else {
+          this.triageFeedback.push({ conversationId: request.conversationId, kind: 'category_dismiss', from: request.name });
+          record.categories = record.categories.filter((category) => normalize(category.name) !== key);
+        }
+        record.updatedAt = iso(Date.now());
+        this.emitTriage([request.conversationId]);
+        return { triage: this.triageViewFor(request.conversationId), updated };
+      }
+
+      case 'triage_backfill_estimate': {
+        const days = request.days;
+        const since = now.getTime() - days * 86_400_000;
+        const specialFolderIds = new Set(
+          this.folders.filter((folder) => ['deleted', 'junk', 'drafts'].includes(folder.kind)).map((folder) => folder.id),
+        );
+        let conversations = 0;
+        for (const record of this.index.values()) {
+          if (specialFolderIds.has(record.summary.folderId) || record.summary.draft) continue;
+          if (Date.parse(record.summary.receivedAt) >= since) conversations += 1;
+        }
+        return { conversations };
+      }
+
+      case 'triage_backfill': {
+        const estimate = (await this.dispatch({ ...request, op: 'triage_backfill_estimate', days: request.days })) as { conversations: number };
+        return { queued: Math.min(200, estimate.conversations) };
+      }
+
+      case 'triage_clear': {
+        const cleared = this.triageResults.size;
+        this.triageResults.clear();
+        this.triageQueue.clear();
+        this.triageFeedback = [];
+        this.emitTriage([...this.index.keys()].slice(0, 20));
+        return { cleared };
+      }
+
+      case 'resolve_refs': {
+        return {
+          items: request.refs.map((ref) => {
+            if (ref.kind === 'person') {
+              const person = people.find((contact) => contact.email.toLowerCase() === ref.id.toLowerCase());
+              return { kind: ref.kind, id: ref.id, exists: Boolean(person), label: person?.name ?? ref.id };
+            }
+            if (ref.kind === 'event') {
+              const event = this.events.find((candidate) => candidate.id === ref.id);
+              return { kind: ref.kind, id: ref.id, exists: Boolean(event), label: event?.title ?? '' };
+            }
+            const direct = this.find(ref.id);
+            if (direct) {
+              return {
+                kind: ref.kind,
+                id: ref.id,
+                exists: true,
+                folderId: direct.summary.folderId,
+                conversationId: direct.summary.id,
+                label: direct.summary.subject,
+              };
+            }
+            for (const record of this.index.values()) {
+              if (record.messages.some((message) => message.id === ref.id)) {
+                return {
+                  kind: ref.kind,
+                  id: ref.id,
+                  exists: true,
+                  folderId: record.summary.folderId,
+                  conversationId: record.summary.id,
+                  label: record.summary.subject,
+                };
+              }
+            }
+            return { kind: ref.kind, id: ref.id, exists: false, label: '' };
+          }),
+        };
+      }
+
+      case 'list_inbox_rules':
+        return { rules: this.rules.map((rule) => ({ ...rule })) };
+
+      case 'set_inbox_rule_enabled': {
+        const rule = this.rules.find((item) => item.id === request.id);
+        if (!rule) throw new Error('The rule is no longer available.');
+        rule.enabled = request.enabled;
+        return { updated: 1, rules: this.rules.map((item) => ({ ...item })), needsReconcile: false };
+      }
+
+      case 'delete_inbox_rule': {
+        this.rules = this.rules.filter((item) => item.id !== request.id);
+        return { updated: 1, rules: this.rules.map((item) => ({ ...item })), needsReconcile: false };
+      }
+
+      case 'create_inbox_rule': {
+        const rule: InboxRuleSummary = {
+          id: `rule-${this.nextRuleId++}`,
+          displayName: request.rule.displayName,
+          priority: request.rule.priority,
+          enabled: true,
+          conditionsSummary: request.rule.fromContains ? `From contains ${request.rule.fromContains}` : undefined,
+          actionsSummary: request.rule.moveToFolder ? 'Move to a folder' : request.rule.markAsRead ? 'Mark as read' : undefined,
+        };
+        this.rules.push(rule);
+        return { updated: 1, rules: this.rules.map((item) => ({ ...item })), needsReconcile: false };
       }
 
       case 'create_folder':
@@ -665,6 +1331,7 @@ class MockRuntime {
           title: 'New chat',
           updatedAt: iso(Date.now()),
           messages: [],
+          refs: {},
         };
         this.threads = [thread, ...this.threads];
         this.activeThreadId = thread.id;
@@ -683,17 +1350,21 @@ class MockRuntime {
         }
         let thread = this.threads.find((item) => item.id === request.threadId) ?? this.threads.find((item) => item.id === this.activeThreadId);
         if (!thread) {
-          thread = { id: `thread-${this.nextId++}`, title: 'New chat', updatedAt: iso(Date.now()), messages: [] };
+          thread = { id: `thread-${this.nextId++}`, title: 'New chat', updatedAt: iso(Date.now()), messages: [], refs: {} };
           this.threads = [thread, ...this.threads];
         }
         this.activeThreadId = thread.id;
+        const context = this.contextChips(request.context);
+        const parts: AgentPart[] = [{ type: 'text', text: request.text }];
+        if (context.chips.length > 0) parts.push({ type: 'context', items: context.chips });
         const userMessage: AgentMessage = {
           id: `am-${this.nextId++}`,
           role: 'user',
           createdAt: iso(Date.now()),
           text: request.text,
-          parts: [{ type: 'text', text: request.text }],
+          parts,
         };
+        thread.refs = { ...(thread.refs ?? {}), ...context.refs };
         const wantsDraft = /draft|reply|پاسخ|پیش‌نویس/i.test(request.text);
         const assistant = await this.streamAssistant(thread.id, request.text, wantsDraft);
         thread.messages = [...thread.messages, userMessage, assistant];
@@ -976,6 +1647,23 @@ class MockRuntime {
             : { status: 'idle', message: 'Up to date', lastSyncedAt: iso(Date.now()) };
         }
         if (request.state.sync) this.sync = request.state.sync;
+        if (request.state.triage) {
+          if (request.state.triage === 'off') {
+            this.saveSettings({ ...this.settings, triageModel: null });
+            this.triageOverride = {};
+          } else if (request.state.triage === 'on') {
+            this.triageOverride = {};
+            this.saveSettings({
+              ...this.settings,
+              triageModel: { provider: 'openrouter', model: 'anthropic/claude-haiku-4', contextWindow: 200_000, consentHost: 'openrouter.ai' },
+            });
+          } else if (request.state.triage === 'unavailable') {
+            this.triageOverride = { unavailable: 'provider-removed' };
+          } else if (request.state.triage === 'cap') {
+            this.triageOverride = { ...this.triageOverride, capReached: true };
+          }
+        }
+        if (request.state.categorySource) this.categorySource = request.state.categorySource;
         this.banners = request.state.banners ?? (request.state.offline ? [...initialBanners, { id: 'offline', kind: 'offline', message: "You're offline. Changes will be sent when you're back." }] : initialBanners);
         return { sync: this.sync, banners: this.banners };
       }

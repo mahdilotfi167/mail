@@ -97,7 +97,9 @@ pub(crate) fn get_folder_with_parent(id: &FolderId) -> String {
 }
 
 pub(crate) fn get_distinguished_ids(names: &[&str]) -> String {
-    let mut xml = String::from("<m:FolderShape><t:BaseShape>IdOnly</t:BaseShape></m:FolderShape><m:FolderIds>");
+    let mut xml = String::from(
+        "<m:FolderShape><t:BaseShape>IdOnly</t:BaseShape></m:FolderShape><m:FolderIds>",
+    );
     for name in names {
         xml.push_str(&folder_ref(FolderRef::distinguished(name)));
     }
@@ -457,12 +459,23 @@ fn update_item_fields(change: &ItemChange, delete_empty_recipients: bool) -> Str
             r#"<t:SetItemField><t:FieldURI FieldURI="message:IsRead"/><t:{wrapper}><t:IsRead>{is_read}</t:IsRead></t:{wrapper}></t:SetItemField>"#
         );
     }
-    for (field, recipients) in [("ToRecipients", &change.to), ("CcRecipients", &change.cc), ("BccRecipients", &change.bcc)] {
+    for (field, recipients) in [
+        ("ToRecipients", &change.to),
+        ("CcRecipients", &change.cc),
+        ("BccRecipients", &change.bcc),
+    ] {
         if let Some(recipients) = recipients {
             if recipients.is_empty() && delete_empty_recipients {
-                let _ = write!(xml, r#"<t:DeleteItemField><t:FieldURI FieldURI="message:{field}"/></t:DeleteItemField>"#);
+                let _ = write!(
+                    xml,
+                    r#"<t:DeleteItemField><t:FieldURI FieldURI="message:{field}"/></t:DeleteItemField>"#
+                );
             } else {
-                let _ = write!(xml, r#"<t:SetItemField><t:FieldURI FieldURI="message:{field}"/><t:{wrapper}>{}</t:{wrapper}></t:SetItemField>"#, mailboxes_xml(field, recipients));
+                let _ = write!(
+                    xml,
+                    r#"<t:SetItemField><t:FieldURI FieldURI="message:{field}"/><t:{wrapper}>{}</t:{wrapper}></t:SetItemField>"#,
+                    mailboxes_xml(field, recipients)
+                );
             }
         }
     }
@@ -526,18 +539,48 @@ pub fn reply_to_item(
     } else {
         MessageResponseKind::Reply
     };
-    let xml = message_response(id, kind, None, reply.body.as_ref(), &reply.recipients, &[], &[]);
+    let xml = message_response(
+        id,
+        kind,
+        None,
+        reply.body.as_ref(),
+        &reply.recipients,
+        &[],
+        &[],
+    );
     (r#" MessageDisposition="SendAndSaveCopy""#.to_owned(), xml)
 }
 
 pub fn forward_item(id: &ItemId, forward: &ForwardDraft) -> (String, String) {
-    let xml = message_response(id, MessageResponseKind::Forward, None, forward.body.as_ref(), &forward.to, &forward.cc, &[]);
+    let xml = message_response(
+        id,
+        MessageResponseKind::Forward,
+        None,
+        forward.body.as_ref(),
+        &forward.to,
+        &forward.cc,
+        &[],
+    );
     (r#" MessageDisposition="SendAndSaveCopy""#.to_owned(), xml)
 }
 
-pub(crate) fn save_message_response(id: &ItemId, kind: MessageResponseKind, message: &NewMessage) -> String {
-    let items = message_response(id, kind, Some(&message.subject), Some(&message.body), &message.to, &message.cc, &message.bcc);
-    format!(r#"<m:SavedItemFolderId><t:DistinguishedFolderId Id="drafts"/></m:SavedItemFolderId>{items}"#)
+pub(crate) fn save_message_response(
+    id: &ItemId,
+    kind: MessageResponseKind,
+    message: &NewMessage,
+) -> String {
+    let items = message_response(
+        id,
+        kind,
+        Some(&message.subject),
+        Some(&message.body),
+        &message.to,
+        &message.cc,
+        &message.bcc,
+    );
+    format!(
+        r#"<m:SavedItemFolderId><t:DistinguishedFolderId Id="drafts"/></m:SavedItemFolderId>{items}"#
+    )
 }
 
 fn message_response(
@@ -562,17 +605,18 @@ fn message_response(
     append_mailboxes(&mut xml, "ToRecipients", to);
     append_mailboxes(&mut xml, "CcRecipients", cc);
     append_mailboxes(&mut xml, "BccRecipients", bcc);
-    let _ = write!(
-        xml,
-        "<t:ReferenceItemId Id=\"{}\"",
-        xml_escape(&id.id)
-    );
+    let _ = write!(xml, "<t:ReferenceItemId Id=\"{}\"", xml_escape(&id.id));
     if let Some(key) = id.change_key.as_ref() {
         let _ = write!(xml, r#" ChangeKey="{}""#, xml_escape(key.as_str()));
     }
     xml.push_str("/>");
     if let Some(body) = prefix.filter(|body| !body.value.is_empty()) {
-        let _ = write!(xml, r#"<t:NewBodyContent BodyType="{}">{}</t:NewBodyContent>"#, body.kind.as_str(), xml_escape(&body.value));
+        let _ = write!(
+            xml,
+            r#"<t:NewBodyContent BodyType="{}">{}</t:NewBodyContent>"#,
+            body.kind.as_str(),
+            xml_escape(&body.value)
+        );
     }
     let _ = write!(xml, "</t:{element}></m:Items>");
     xml
@@ -627,7 +671,11 @@ pub fn update_folder(id: &FolderId, name: &str) -> String {
     update_folder_at_revision(id, None, name)
 }
 
-pub(crate) fn update_folder_at_revision(id: &FolderId, key: Option<&ChangeKey>, name: &str) -> String {
+pub(crate) fn update_folder_at_revision(
+    id: &FolderId,
+    key: Option<&ChangeKey>,
+    name: &str,
+) -> String {
     format!(
         r#"<m:FolderChanges><t:FolderChange>{}<t:Updates><t:SetFolderField><t:FieldURI FieldURI="folder:DisplayName"/><t:Folder><t:DisplayName>{}</t:DisplayName></t:Folder></t:SetFolderField></t:Updates></t:FolderChange></m:FolderChanges>"#,
         folder_id_at_revision(id, key),
@@ -638,12 +686,19 @@ pub(crate) fn update_folder_at_revision(id: &FolderId, key: Option<&ChangeKey>, 
 pub(crate) const DELETE_FOLDER_ATTRS: &str = r#" DeleteType="MoveToDeletedItems""#;
 
 pub(crate) fn delete_folder(id: &FolderId, key: &ChangeKey) -> String {
-    format!("<m:FolderIds>{}</m:FolderIds>", folder_id_at_revision(id, Some(key)))
+    format!(
+        "<m:FolderIds>{}</m:FolderIds>",
+        folder_id_at_revision(id, Some(key))
+    )
 }
 
 fn folder_id_at_revision(id: &FolderId, key: Option<&ChangeKey>) -> String {
     match key {
-        Some(key) => format!(r#"<t:FolderId Id="{}" ChangeKey="{}"/>"#, xml_escape(id.as_str()), xml_escape(key.as_str())),
+        Some(key) => format!(
+            r#"<t:FolderId Id="{}" ChangeKey="{}"/>"#,
+            xml_escape(id.as_str()),
+            xml_escape(key.as_str())
+        ),
         None => folder_ref(FolderRef::Id(id)),
     }
 }
@@ -656,15 +711,25 @@ fn folder_write_requests_use_the_canonical_id_and_reversible_delete() {
     let revision = ChangeKey::new("current\"");
     let operation = Operation::DeleteFolder;
     assert!(operation.is_write());
-    let delete = Envelope::new(ExchangeVersion::Exchange2016).wrap_with(operation, DELETE_FOLDER_ATTRS, &delete_folder(&id, &revision));
+    let delete = Envelope::new(ExchangeVersion::Exchange2016).wrap_with(
+        operation,
+        DELETE_FOLDER_ATTRS,
+        &delete_folder(&id, &revision),
+    );
     assert!(delete.contains(r#"<m:DeleteFolder DeleteType="MoveToDeletedItems">"#));
-    assert!(delete.contains(r#"<m:FolderIds><t:FolderId Id="opaque&amp;" ChangeKey="current&quot;"/></m:FolderIds>"#));
+    assert!(delete.contains(
+        r#"<m:FolderIds><t:FolderId Id="opaque&amp;" ChangeKey="current&quot;"/></m:FolderIds>"#
+    ));
     let rename = update_folder_at_revision(&id, Some(&revision), "الف & ب");
     assert!(rename.contains(r#"<t:FolderId Id="opaque&amp;" ChangeKey="current&quot;"/>"#));
     assert!(rename.contains("<t:DisplayName>الف &amp; ب</t:DisplayName>"));
     let create = create_folder(FolderRef::Id(&id), "A < B");
-    assert!(create.contains(r#"<m:ParentFolderId><t:FolderId Id="opaque&amp;"/></m:ParentFolderId>"#));
-    assert!(create.contains("<t:FolderClass>IPF.Note</t:FolderClass><t:DisplayName>A &lt; B</t:DisplayName>"));
+    assert!(
+        create.contains(r#"<m:ParentFolderId><t:FolderId Id="opaque&amp;"/></m:ParentFolderId>"#)
+    );
+    assert!(create.contains(
+        "<t:FolderClass>IPF.Note</t:FolderClass><t:DisplayName>A &lt; B</t:DisplayName>"
+    ));
 }
 
 pub fn move_folder(id: &FolderId, destination: FolderRef<'_>) -> String {
@@ -795,6 +860,26 @@ pub fn get_user_configuration(name: &UserConfigurationName<'_>) -> String {
         r#"<m:UserConfigurationName Name="{}">{}</m:UserConfigurationName><m:UserConfigurationProperties>All</m:UserConfigurationProperties>"#,
         xml_escape(name.name),
         folder_ref(name.folder)
+    )
+}
+
+/// Update one user configuration item. `xml_data` is already the base64 XmlData
+/// payload; `change_key` is the item's current ChangeKey (the mock and server
+/// tests reject a stale one).
+pub fn update_user_configuration(
+    name: &UserConfigurationName<'_>,
+    xml_data: &str,
+    change_key: Option<&str>,
+) -> String {
+    let change_key = change_key
+        .filter(|key| !key.is_empty())
+        .map(|key| format!("<m:ChangeKey>{}</m:ChangeKey>", xml_escape(key)))
+        .unwrap_or_default();
+    format!(
+        r#"<m:UserConfigurationName Name="{}">{}</m:UserConfigurationName><m:UserConfigurationProperties>XmlData</m:UserConfigurationProperties>{change_key}<m:XmlData>{}</m:XmlData>"#,
+        xml_escape(name.name),
+        folder_ref(name.folder),
+        xml_escape(xml_data)
     )
 }
 
@@ -938,20 +1023,33 @@ mod tests {
         message.to.push(Mailbox::new("to@example.test"));
         message.cc.push(Mailbox::new("cc@example.test"));
         message.bcc.push(Mailbox::new("bcc@example.test"));
-        for (kind, element) in [(MessageResponseKind::Reply, "ReplyToItem"), (MessageResponseKind::ReplyAll, "ReplyAllToItem"), (MessageResponseKind::Forward, "ForwardItem")] {
-            assert_eq!(save_message_response(&id, kind, &message), format!(concat!(
-                r#"<m:SavedItemFolderId><t:DistinguishedFolderId Id="drafts"/></m:SavedItemFolderId><m:Items><t:{0}><t:Subject>RE: A &amp; B</t:Subject>"#,
-                "<t:ToRecipients><t:Mailbox><t:EmailAddress>to@example.test</t:EmailAddress></t:Mailbox></t:ToRecipients>",
-                "<t:CcRecipients><t:Mailbox><t:EmailAddress>cc@example.test</t:EmailAddress></t:Mailbox></t:CcRecipients>",
-                "<t:BccRecipients><t:Mailbox><t:EmailAddress>bcc@example.test</t:EmailAddress></t:Mailbox></t:BccRecipients>",
-                r#"<t:ReferenceItemId Id="orig&amp;1" ChangeKey="rev&quot;1"/><t:NewBodyContent BodyType="HTML">Hi&lt;br&gt;there</t:NewBodyContent></t:{0}></m:Items>"#
-            ), element));
+        for (kind, element) in [
+            (MessageResponseKind::Reply, "ReplyToItem"),
+            (MessageResponseKind::ReplyAll, "ReplyAllToItem"),
+            (MessageResponseKind::Forward, "ForwardItem"),
+        ] {
+            assert_eq!(
+                save_message_response(&id, kind, &message),
+                format!(
+                    concat!(
+                        r#"<m:SavedItemFolderId><t:DistinguishedFolderId Id="drafts"/></m:SavedItemFolderId><m:Items><t:{0}><t:Subject>RE: A &amp; B</t:Subject>"#,
+                        "<t:ToRecipients><t:Mailbox><t:EmailAddress>to@example.test</t:EmailAddress></t:Mailbox></t:ToRecipients>",
+                        "<t:CcRecipients><t:Mailbox><t:EmailAddress>cc@example.test</t:EmailAddress></t:Mailbox></t:CcRecipients>",
+                        "<t:BccRecipients><t:Mailbox><t:EmailAddress>bcc@example.test</t:EmailAddress></t:Mailbox></t:BccRecipients>",
+                        r#"<t:ReferenceItemId Id="orig&amp;1" ChangeKey="rev&quot;1"/><t:NewBodyContent BodyType="HTML">Hi&lt;br&gt;there</t:NewBodyContent></t:{0}></m:Items>"#
+                    ),
+                    element
+                )
+            );
         }
     }
 
     #[test]
     fn response_draft_reconciliation_can_clear_server_defaults_without_replacing_body() {
-        let mut change = ItemChange::new(ItemKind::Message, ItemId::with_change_key("draft-id", "draft-key"));
+        let mut change = ItemChange::new(
+            ItemKind::Message,
+            ItemId::with_change_key("draft-id", "draft-key"),
+        );
         change.cc = Some(vec![Mailbox::new("cc@example.test")]);
         change.bcc = Some(Vec::new());
         let xml = update_exact_draft(&change);
@@ -1182,16 +1280,33 @@ mod conversation_shape_tests {
     fn flag_requests_touch_only_the_exact_item_and_native_flag() {
         let id = ItemId::with_change_key("msg<&", "rev&");
         for (value, status) in [(true, "Flagged"), (false, "NotFlagged")] {
-            assert_eq!(update_message_flag(&id, "Message", value), format!(concat!(
-                r#"<m:ItemChanges><t:ItemChange><t:ItemId Id="msg&lt;&amp;" ChangeKey="rev&amp;"/>"#,
-                r#"<t:Updates><t:SetItemField><t:FieldURI FieldURI="item:Flag"/><t:Message><t:Flag>"#,
-                "<t:FlagStatus>{}</t:FlagStatus></t:Flag></t:Message></t:SetItemField></t:Updates></t:ItemChange></m:ItemChanges>"
-            ), status));
+            assert_eq!(
+                update_message_flag(&id, "Message", value),
+                format!(
+                    concat!(
+                        r#"<m:ItemChanges><t:ItemChange><t:ItemId Id="msg&lt;&amp;" ChangeKey="rev&amp;"/>"#,
+                        r#"<t:Updates><t:SetItemField><t:FieldURI FieldURI="item:Flag"/><t:Message><t:Flag>"#,
+                        "<t:FlagStatus>{}</t:FlagStatus></t:Flag></t:Message></t:SetItemField></t:Updates></t:ItemChange></m:ItemChanges>"
+                    ),
+                    status
+                )
+            );
         }
-        assert_eq!(UPDATE_FLAG_ATTRS, r#" ConflictResolution="NeverOverwrite" MessageDisposition="SaveOnly""#);
+        assert_eq!(
+            UPDATE_FLAG_ATTRS,
+            r#" ConflictResolution="NeverOverwrite" MessageDisposition="SaveOnly""#
+        );
         assert_eq!(ItemShape::flag_only().additional_properties, ["item:Flag"]);
-        assert!(ItemShape::sync_feed().without_meeting_identity().asks_for_flag());
-        assert!(ItemShape::message_detail().without_flag().asks_for_meeting_identity());
+        assert!(
+            ItemShape::sync_feed()
+                .without_meeting_identity()
+                .asks_for_flag()
+        );
+        assert!(
+            ItemShape::message_detail()
+                .without_flag()
+                .asks_for_meeting_identity()
+        );
     }
 
     #[test]
@@ -1204,7 +1319,11 @@ mod conversation_shape_tests {
         assert!(xml.contains("<t:BaseShape>AllProperties</t:BaseShape>"));
         assert!(xml.contains("item:ConversationId"));
         assert!(xml.contains("item:DateTimeReceived"));
-        assert_eq!(xml.matches("item:ConversationId").count(), 1, "no duplicate property");
+        assert_eq!(
+            xml.matches("item:ConversationId").count(),
+            1,
+            "no duplicate property"
+        );
     }
 
     #[test]
@@ -1219,12 +1338,19 @@ mod conversation_shape_tests {
                 "calendar:DateTimeStamp",
                 "meeting:AssociatedCalendarItemId",
             ] {
-                assert_eq!(xml.matches(&format!(r#"FieldURI="{property}""#)).count(), 1, "{property}");
+                assert_eq!(
+                    xml.matches(&format!(r#"FieldURI="{property}""#)).count(),
+                    1,
+                    "{property}"
+                );
             }
         }
         let fallback = ItemShape::sync_feed().without_meeting_identity();
         assert!(!fallback.asks_for_meeting_identity());
-        assert!(item_shape(&fallback).contains("item:ConversationId"), "the rest of the shape stays");
+        assert!(
+            item_shape(&fallback).contains("item:ConversationId"),
+            "the rest of the shape stays"
+        );
     }
 
     #[test]

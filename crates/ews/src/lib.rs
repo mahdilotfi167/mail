@@ -5,6 +5,7 @@
 //! local store, retry scheduler or UI. See `INTERFACE.md` for the wiring guide.
 
 pub mod auth;
+pub mod categories;
 pub mod client;
 pub mod envelope;
 pub mod error;
@@ -17,6 +18,9 @@ pub mod types;
 pub mod xml;
 
 pub use auth::{Auth, AuthError};
+pub use categories::{
+    decode_category_list, encode_category_list, parse_category_list, serialize_category_list,
+};
 pub use client::{EwsClient, EwsClientConfig};
 pub use error::MailError;
 pub use operation::Operation;

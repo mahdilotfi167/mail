@@ -19,6 +19,7 @@ pub use context::ScopedContextPolicy;
 pub use sqlite::{SqliteConversationStore, StoreKey};
 pub use store::{MemoryStore, StoreSnapshot};
 pub use tools::{
-    FolderSummary, MailBody, MailReadProvider, MailSummary, ReadError, SearchHit, SearchResult,
-    ToolRegistry, WriteExecutor, read_tool_specs, wrap_untrusted,
+    CalendarEventSummary, FolderSummary, MailBody, MailReadProvider, MailSummary, PersonSummary,
+    ReadError, SearchHit, SearchResult, ToolRegistry, WriteExecutor, read_tool_specs,
+    wrap_untrusted,
 };

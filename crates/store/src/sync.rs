@@ -82,6 +82,11 @@ pub struct SyncBatch {
     pub changes: Vec<SyncChange>,
     #[serde(default)]
     pub report_new_unread: bool,
+    /// Folders whose genuinely new, non-draft items (any read state) should be
+    /// reported in `new_items`. Empty means off; the first sync of a scope never
+    /// reports new items.
+    #[serde(default)]
+    pub report_new_items_in: Vec<String>,
 }
 
 impl SyncBatch {
@@ -97,6 +102,7 @@ impl SyncBatch {
             next_state: next_state.into(),
             changes: Vec::new(),
             report_new_unread,
+            report_new_items_in: Vec::new(),
         }
     }
 }
@@ -166,4 +172,7 @@ pub struct SyncOutcome {
     /// are not drafts. Empty unless the batch asked for reporting.
     #[serde(default)]
     pub new_unread: Vec<NewMailRef>,
+    /// Genuinely new non-draft items in the folders the caller named.
+    #[serde(default)]
+    pub new_items: Vec<NewMailRef>,
 }

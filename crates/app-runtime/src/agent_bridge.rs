@@ -59,17 +59,17 @@ use std::sync::Arc;
 
 use agent_api::{
     AccountId, ApprovalActor, ApprovalDecision, ApprovalId, ApprovalStore, AuditSink,
-    ConsumedPermit, Egress, GateError, PendingApproval, PermitVerifier, Recipient, Review,
-    ReviewDraft, ReviewError, ReviewSource, RiskLevel, RunId, ThreadId, TimestampMs, ToolCall,
-    ToolClass, ToolOutcome, ToolScope, ToolSpec, ToolStatus,
+    ConsumedPermit, Egress, GateError, PendingApproval, PermitVerifier, Recipient, RefTable,
+    Review, ReviewDraft, ReviewError, ReviewSource, RiskLevel, RunId, ThreadId, TimestampMs,
+    ToolCall, ToolClass, ToolOutcome, ToolScope, ToolSpec, ToolStatus,
 };
 use async_trait::async_trait;
 use mail_agent::ToolRegistry;
 use mail_agent::tools::{
-    AttachmentSummary, FolderSummary, MailBody, MailReadProvider, MailSummary, ReadError,
-    SearchHit, SearchResult, WriteExecutor,
+    AttachmentSummary, CalendarEventSummary, FolderSummary, MailBody, MailReadProvider,
+    MailSummary, PersonSummary, ReadError, SearchHit, SearchResult, WriteExecutor,
 };
-use mail_agent_ews::{ItemBody, Mailbox, NewMessage};
+use mail_agent_ews::{ItemBody, Mailbox, MessageResponseKind, NewMessage};
 use mail_agent_store::{
     AttachmentRecord, FolderRecord, ItemRecord, MessageBody, SearchQuery, Store,
 };
@@ -82,11 +82,17 @@ pub const DRAFT_TOOL: &str = "save_draft";
 
 /// Operation recorded in the review and checked against the permit.
 pub const DRAFT_OPERATION: &str = "save_draft";
+pub const EVENT_TOOL: &str = "create_event";
+pub const EVENT_OPERATION: &str = "create_event";
+pub const RULE_TOOL: &str = "create_inbox_rule";
+pub const RULE_OPERATION: &str = "create_inbox_rule";
 
 /// Upper bound on plain-text body characters returned to the model.
 const MAX_BODY_CHARS: usize = 64 * 1024;
 /// Most recent items returned by a conversation read.
 const MAX_CONVERSATION_READ: usize = 20;
+/// Total plain-text characters returned for one conversation read (A0.2).
+const MAX_CONVERSATION_CHARS: usize = 12_000;
 /// Guards a single assistant draft.
 const MAX_RECIPIENTS: usize = 50;
 const MAX_SUBJECT_CHARS: usize = 998;
@@ -108,6 +114,17 @@ pub trait MailBodyFetcher: Send + Sync {
     async fn fetch_body(&self, item_id: &str) -> Result<Option<MessageBody>, ReadError>;
 }
 
+/// Loads live calendar events and directory people for the new read tools.
+#[async_trait]
+pub trait MailContextFetcher: Send + Sync {
+    async fn list_calendar_events(
+        &self,
+        start: &str,
+        end: &str,
+    ) -> Result<Vec<CalendarEventSummary>, ReadError>;
+    async fn find_people(&self, query: &str, limit: u32) -> Result<Vec<PersonSummary>, ReadError>;
+}
+
 /// [`MailReadProvider`] over one account's local encrypted store.
 ///
 /// The store is shared by `Arc` so agent reads do not hold the mailbox
@@ -116,6 +133,7 @@ pub trait MailBodyFetcher: Send + Sync {
 pub struct LocalMailReads {
     store: Arc<Store>,
     body_fetcher: Option<Arc<dyn MailBodyFetcher>>,
+    context_fetcher: Option<Arc<dyn MailContextFetcher>>,
 }
 
 impl LocalMailReads {
@@ -123,12 +141,19 @@ impl LocalMailReads {
         Self {
             store,
             body_fetcher: None,
+            context_fetcher: None,
         }
     }
 
     /// Allow on-demand body loading for items whose headers are cached.
     pub fn with_body_fetcher(mut self, fetcher: Arc<dyn MailBodyFetcher>) -> Self {
         self.body_fetcher = Some(fetcher);
+        self
+    }
+
+    /// Allow live calendar and directory reads for the agent's new tools.
+    pub fn with_context_fetcher(mut self, fetcher: Arc<dyn MailContextFetcher>) -> Self {
+        self.context_fetcher = Some(fetcher);
         self
     }
 
@@ -195,8 +220,15 @@ impl LocalMailReads {
         item: &ItemRecord,
         body: &MessageBody,
         attachments: &[AttachmentRecord],
+        unique_only: bool,
+        limit: usize,
     ) -> MailBody {
-        let (body_text, body_truncated) = truncate_chars(body_text(body), MAX_BODY_CHARS);
+        let source = if unique_only {
+            unique_body_text(body)
+        } else {
+            body_text(body)
+        };
+        let (body_text, body_truncated) = truncate_chars(source, limit.min(MAX_BODY_CHARS));
         MailBody {
             id: item.id.clone(),
             conversation_id: item.conversation_id.clone(),
@@ -309,7 +341,13 @@ impl MailReadProvider for LocalMailReads {
             .store
             .list_attachments(&item.id)
             .map_err(|_| Self::read_failed())?;
-        Ok(Some(self.mail_body(&item, &body, &attachments)))
+        Ok(Some(self.mail_body(
+            &item,
+            &body,
+            &attachments,
+            false,
+            MAX_BODY_CHARS,
+        )))
     }
 
     async fn read_conversation(&self, id: &str) -> Result<Vec<MailBody>, ReadError> {
@@ -320,17 +358,56 @@ impl MailReadProvider for LocalMailReads {
                 .map_err(|_| Self::read_failed())?,
         );
         let start = items.len().saturating_sub(MAX_CONVERSATION_READ);
-        let mut messages = Vec::with_capacity(items.len() - start);
-        for item in &items[start..] {
+        let slice = &items[start..];
+        let mut messages = Vec::with_capacity(slice.len());
+        let mut remaining_chars = MAX_CONVERSATION_CHARS;
+        let mut remaining_messages = slice.len().max(1);
+        for item in slice {
             let body = self.body_for(&item.id).await?;
             let attachments = self
                 .store
                 .list_attachments(&item.id)
                 .map_err(|_| Self::read_failed())?;
-            messages.push(self.mail_body(item, &body, &attachments));
+            let limit = (remaining_chars / remaining_messages.max(1)).max(400);
+            let message = self.mail_body(item, &body, &attachments, true, limit);
+            let used = message.body_text.chars().count();
+            remaining_chars = remaining_chars.saturating_sub(used);
+            remaining_messages = remaining_messages.saturating_sub(1);
+            messages.push(message);
         }
         Ok(messages)
     }
+
+    async fn list_calendar_events(
+        &self,
+        start: &str,
+        end: &str,
+    ) -> Result<Vec<CalendarEventSummary>, ReadError> {
+        match &self.context_fetcher {
+            Some(fetcher) => fetcher.list_calendar_events(start, end).await,
+            None => Err(ReadError::Unsupported),
+        }
+    }
+
+    async fn find_people(&self, query: &str, limit: u32) -> Result<Vec<PersonSummary>, ReadError> {
+        match &self.context_fetcher {
+            Some(fetcher) => fetcher.find_people(query, limit).await,
+            None => Err(ReadError::Unsupported),
+        }
+    }
+}
+
+/// Unique text of a message for model context (quoted history excluded).
+fn unique_body_text(body: &MessageBody) -> String {
+    if let Some(unique) = body
+        .unique_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return mail_agent_sanitize::sanitize_text_for_model(unique);
+    }
+    body_text(body)
 }
 
 fn folder_summary(folder: &FolderRecord) -> FolderSummary {
@@ -461,6 +538,146 @@ pub trait DraftSink: Send + Sync {
         account: &AccountId,
         message: NewMessage,
     ) -> Result<SavedDraft, DraftSinkError>;
+
+    /// Save a reply/reply-all/forward draft threaded to an existing message.
+    /// Implementations use the native `ReplyToItem`/`ReplyAllToItem`/`ForwardItem`
+    /// path with `SaveOnly`; nothing is sent.
+    async fn save_response_draft(
+        &self,
+        _account: &AccountId,
+        _source_id: &str,
+        _kind: MessageResponseKind,
+        _message: NewMessage,
+    ) -> Result<SavedDraft, DraftSinkError> {
+        Err(DraftSinkError::definite(
+            "Reply and forward drafts are not supported by this mailbox",
+        ))
+    }
+}
+
+/// A new calendar event for the agent's approved `create_event` write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEvent {
+    pub title: String,
+    pub start: String,
+    pub end: String,
+    pub location: Option<String>,
+    pub notes: Option<String>,
+    pub attendees: Vec<String>,
+    pub all_day: bool,
+}
+
+/// An event Exchange confirmed it stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedEvent {
+    pub event_id: String,
+    pub calendar_id: String,
+}
+
+/// The runtime side of the approved `create_event` write.
+#[async_trait]
+pub trait EventSink: Send + Sync {
+    async fn create_event(
+        &self,
+        account: &AccountId,
+        event: NewEvent,
+    ) -> Result<CreatedEvent, DraftSinkError>;
+}
+
+/// A validated rule plan resolved from stored data, never model text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RulePlan {
+    pub from_name: Option<String>,
+    pub from_address: String,
+    pub move_to_folder_id: Option<String>,
+    pub move_to_folder_name: Option<String>,
+    pub mark_as_read: bool,
+    pub name: String,
+    pub priority: i32,
+    pub earlier_messages: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedRule {
+    pub id: String,
+    pub name: String,
+}
+
+/// Arguments for `create_inbox_rule`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuleArgs {
+    pub from_ref: String,
+    #[serde(default)]
+    pub move_to_folder_id: Option<String>,
+    #[serde(default)]
+    pub mark_as_read: bool,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl RuleArgs {
+    pub fn parse(arguments: &Value) -> Result<Self, String> {
+        let args: Self = serde_json::from_value(arguments.clone())
+            .map_err(|_| "the rule arguments are not valid".to_owned())?;
+        args.validate()?;
+        Ok(args)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let from_ref = self.from_ref.trim();
+        let Some(rest) = from_ref.strip_prefix('m') else {
+            return Err("fromRef must be an email ref like m1".into());
+        };
+        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+            return Err("fromRef must be an email ref like m1".into());
+        }
+        if self
+            .move_to_folder_id
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+            && !self.mark_as_read
+        {
+            return Err("choose a folder to move to or mark as read".into());
+        }
+        if let Some(id) = &self.move_to_folder_id
+            && (id.trim().is_empty()
+                || id.chars().count() > 4096
+                || id.chars().any(char::is_control))
+        {
+            return Err("the destination folder is not valid".into());
+        }
+        if let Some(name) = &self.name {
+            let trimmed = name.trim();
+            if trimmed.chars().count() > 80 || trimmed.chars().any(char::is_control) {
+                return Err("the rule name must be plain text of at most 80 characters".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Runtime side of `create_inbox_rule`: resolves the sender from the stored
+/// message behind `fromRef`, checks folders and duplicates, and writes the rule.
+#[async_trait]
+pub trait RuleBackend: Send + Sync {
+    async fn plan_rule(
+        &self,
+        account: &AccountId,
+        thread: &ThreadId,
+        args: &RuleArgs,
+    ) -> Result<RulePlan, DraftSinkError>;
+
+    async fn create_rule(
+        &self,
+        account: &AccountId,
+        plan: &RulePlan,
+    ) -> Result<CreatedRule, DraftSinkError>;
 }
 
 /// A draft Exchange confirmed it stored.
@@ -501,11 +718,28 @@ impl DraftSinkError {
 pub struct DraftWriteExecutor {
     account: AccountId,
     sink: Arc<dyn DraftSink>,
+    event_sink: Option<Arc<dyn EventSink>>,
+    rule_backend: Option<Arc<dyn RuleBackend>>,
 }
 
 impl DraftWriteExecutor {
     pub fn new(account: AccountId, sink: Arc<dyn DraftSink>) -> Self {
-        Self { account, sink }
+        Self {
+            account,
+            sink,
+            event_sink: None,
+            rule_backend: None,
+        }
+    }
+
+    pub fn with_event_sink(mut self, sink: Arc<dyn EventSink>) -> Self {
+        self.event_sink = Some(sink);
+        self
+    }
+
+    pub fn with_rule_backend(mut self, backend: Arc<dyn RuleBackend>) -> Self {
+        self.rule_backend = Some(backend);
+        self
     }
 
     fn denied(call: &ToolCall, account: AccountId, reason: &str) -> ToolOutcome {
@@ -517,34 +751,76 @@ impl DraftWriteExecutor {
     }
 }
 
-/// The single assistant write spec. Nothing else is advertised.
+/// The assistant write tools. Every one still requires the approval window.
 pub fn draft_write_specs() -> Vec<ToolSpec> {
-    vec![ToolSpec {
-        name: DRAFT_TOOL.to_owned(),
-        description:
-            "Create a new plain-text draft in Drafts. The draft is not sent. Requires the \
-                      user's approval. Attachments, replies and forwards are not supported."
-                .to_owned(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "to": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": { "type": "string" }
+    vec![
+        ToolSpec {
+            name: DRAFT_TOOL.to_owned(),
+            description:
+                "Create a plain-text draft in Drafts, or a reply/reply-all/forward draft threaded to an existing message. The draft is not sent. Requires the user's approval."
+                    .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "to": { "type": "array", "items": { "type": "string" } },
+                    "cc": { "type": "array", "items": { "type": "string" } },
+                    "bcc": { "type": "array", "items": { "type": "string" } },
+                    "subject": { "type": "string" },
+                    "body": { "type": "string" },
+                    "replyTo": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["new", "reply", "reply-all", "forward"] }
                 },
-                "cc": { "type": "array", "items": { "type": "string" } },
-                "bcc": { "type": "array", "items": { "type": "string" } },
-                "subject": { "type": "string" },
-                "body": { "type": "string" }
-            },
-            "required": ["to", "subject", "body"],
-            "additionalProperties": false
-        }),
-        class: ToolClass::Write,
-        egress: Egress::None,
-        untrusted_output: false,
-    }]
+                "required": ["body"],
+                "additionalProperties": false
+            }),
+            class: ToolClass::Write,
+            egress: Egress::None,
+            untrusted_output: false,
+        },
+        ToolSpec {
+            name: EVENT_TOOL.to_owned(),
+            description:
+                "Create a calendar event. Attendees receive an invitation. Requires the user's approval."
+                    .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string" },
+                    "start": { "type": "string" },
+                    "end": { "type": "string" },
+                    "location": { "type": "string" },
+                    "notes": { "type": "string" },
+                    "attendees": { "type": "array", "items": { "type": "string" } },
+                    "allDay": { "type": "boolean" }
+                },
+                "required": ["title", "start", "end"],
+                "additionalProperties": false
+            }),
+            class: ToolClass::Write,
+            egress: Egress::None,
+            untrusted_output: false,
+        },
+        ToolSpec {
+            name: RULE_TOOL.to_owned(),
+            description:
+                "Create an Outlook inbox rule that moves mail from one exact sender (taken from a stored message ref) to a folder and/or marks it read. Always asks for approval."
+                    .to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "fromRef": { "type": "string" },
+                    "moveToFolderId": { "type": "string" },
+                    "markAsRead": { "type": "boolean" },
+                    "name": { "type": "string" }
+                },
+                "required": ["fromRef"],
+                "additionalProperties": false
+            }),
+            class: ToolClass::Write,
+            egress: Egress::None,
+            untrusted_output: false,
+        },
+    ]
 }
 
 /// An explicit refusal for any assistant write this build does not support.
@@ -575,7 +851,7 @@ impl WriteExecutor for DraftWriteExecutor {
         cancel: CancellationToken,
     ) -> ToolOutcome {
         let account = self.account.clone();
-        if call.name != DRAFT_TOOL {
+        if !matches!(call.name.as_str(), DRAFT_TOOL | EVENT_TOOL | RULE_TOOL) {
             return unsupported_agent_write(call, account);
         }
         if cancel.is_cancelled() {
@@ -583,25 +859,153 @@ impl WriteExecutor for DraftWriteExecutor {
                 call,
                 account,
                 ToolStatus::Cancelled,
-                "the run was cancelled; nothing was saved or sent",
+                "the run was cancelled; nothing was saved, created or sent",
                 false,
             );
         }
-
         let claims = permit.claims();
+        let expected_operation = match call.name.as_str() {
+            DRAFT_TOOL => DRAFT_OPERATION,
+            EVENT_TOOL => EVENT_OPERATION,
+            _ => RULE_OPERATION,
+        };
         if claims.account != self.account
             || claims.tool != call.name
-            || claims.operation != DRAFT_OPERATION
+            || claims.operation != expected_operation
         {
-            return Self::denied(
-                call,
-                account,
-                "the approval does not match this draft write",
-            );
+            return Self::denied(call, account, "the approval does not match this write");
+        }
+        if call.name == EVENT_TOOL {
+            let Some(sink) = &self.event_sink else {
+                return unsupported_agent_write(call, account);
+            };
+            let event = match EventArgs::parse(&call.arguments) {
+                Ok(event) => event,
+                Err(reason) => {
+                    return ToolOutcome::error(
+                        call,
+                        account,
+                        ToolStatus::InvalidArguments,
+                        reason,
+                        false,
+                    );
+                }
+            };
+            return match sink.create_event(&self.account, event.into_event()).await {
+                Ok(created) => {
+                    let structured = json!({
+                        "status": "event_created",
+                        "eventId": created.event_id,
+                        "calendarId": created.calendar_id,
+                        "sent": false,
+                    });
+                    let mut outcome = ToolOutcome::ok(
+                        call,
+                        account,
+                        "The calendar event was created.",
+                        Some(structured),
+                        false,
+                    );
+                    outcome.display = Some("Created a calendar event".to_owned());
+                    outcome
+                }
+                Err(error) if error.may_have_succeeded => ToolOutcome::error(
+                    call,
+                    account,
+                    ToolStatus::Error,
+                    format!(
+                        "{}. Check your calendar before trying again.",
+                        error.message
+                    ),
+                    false,
+                ),
+                Err(error) => {
+                    ToolOutcome::error(call, account, ToolStatus::Error, error.message, false)
+                }
+            };
+        }
+        if call.name == RULE_TOOL {
+            let Some(backend) = &self.rule_backend else {
+                return unsupported_agent_write(call, account);
+            };
+            let args = match RuleArgs::parse(&call.arguments) {
+                Ok(args) => args,
+                Err(reason) => {
+                    return ToolOutcome::error(
+                        call,
+                        account,
+                        ToolStatus::InvalidArguments,
+                        reason,
+                        false,
+                    );
+                }
+            };
+            let plan = match backend
+                .plan_rule(&self.account, &claims.thread, &args)
+                .await
+            {
+                Ok(plan) => plan,
+                Err(error) => {
+                    return ToolOutcome::error(
+                        call,
+                        account,
+                        ToolStatus::Error,
+                        error.message,
+                        false,
+                    );
+                }
+            };
+            return match backend.create_rule(&self.account, &plan).await {
+                Ok(created) => {
+                    let structured = json!({
+                        "status": "rule_created",
+                        "ruleId": created.id,
+                        "ruleName": created.name,
+                        "fromAddress": plan.from_address,
+                        "moveToFolderId": plan.move_to_folder_id,
+                        "markAsRead": plan.mark_as_read,
+                        "sent": false,
+                    });
+                    let mut outcome = ToolOutcome::ok(
+                        call,
+                        account,
+                        "The inbox rule was created. It applies to new mail only.",
+                        Some(structured),
+                        false,
+                    );
+                    outcome.display = Some("Created an inbox rule".to_owned());
+                    outcome
+                }
+                Err(error) if error.may_have_succeeded => ToolOutcome::error(
+                    call,
+                    account,
+                    ToolStatus::Error,
+                    format!(
+                        "{}. Check your rules before trying again; the rule may already exist.",
+                        error.message
+                    ),
+                    false,
+                ),
+                Err(error) => {
+                    ToolOutcome::error(call, account, ToolStatus::Error, error.message, false)
+                }
+            };
         }
 
         let draft = match DraftArgs::parse(&call.arguments) {
             Ok(draft) => draft,
+            Err(reason) => {
+                return ToolOutcome::error(
+                    call,
+                    account,
+                    ToolStatus::InvalidArguments,
+                    reason,
+                    false,
+                );
+            }
+        };
+        let response_mode = match draft.response_mode() {
+            Ok(mode) => mode,
             Err(reason) => {
                 return ToolOutcome::error(
                     call,
@@ -624,12 +1028,22 @@ impl WriteExecutor for DraftWriteExecutor {
                 );
             }
         };
+        let saved = match response_mode {
+            Some(kind) => {
+                let source = draft.reply_to.as_deref().unwrap_or_default();
+                self.sink
+                    .save_response_draft(&self.account, source, kind, message)
+                    .await
+            }
+            None => self.sink.save_draft(&self.account, message).await,
+        };
 
-        match self.sink.save_draft(&self.account, message).await {
+        match saved {
             Ok(saved) => {
                 let structured = json!({
                     "status": "draft_saved",
                     "draftId": saved.draft_id,
+                    "subject": draft.subject.trim(),
                     "sent": false,
                 });
                 let mut outcome = ToolOutcome::ok(
@@ -720,15 +1134,33 @@ impl ReviewSource for DraftReviewSource {
             .map(|recipient| recipient.address.clone())
             .collect::<Vec<_>>();
 
+        let response_mode = draft.response_mode().map_err(ReviewError::Failed)?;
         let mut metadata = BTreeMap::new();
         metadata.insert("subject".to_owned(), draft.subject.trim().to_owned());
         metadata.insert("body".to_owned(), draft.body.clone());
-        metadata.insert("kind".to_owned(), "new_draft".to_owned());
+        metadata.insert(
+            "kind".to_owned(),
+            match response_mode {
+                None => "new_draft".to_owned(),
+                Some(MessageResponseKind::Reply) => "reply_draft".to_owned(),
+                Some(MessageResponseKind::ReplyAll) => "reply_all_draft".to_owned(),
+                Some(MessageResponseKind::Forward) => "forward_draft".to_owned(),
+            },
+        );
+        if let Some(source) = &draft.reply_to {
+            metadata.insert("replyTo".to_owned(), source.clone());
+        }
 
         Ok(ReviewDraft {
             operation: DRAFT_OPERATION.to_owned(),
-            title: "Save draft".to_owned(),
-            summary: "Saves a new draft in Drafts. Nothing is sent.".to_owned(),
+            title: match response_mode {
+                None => "Save draft",
+                Some(MessageResponseKind::Reply) => "Save reply draft",
+                Some(MessageResponseKind::ReplyAll) => "Save reply-all draft",
+                Some(MessageResponseKind::Forward) => "Save forward draft",
+            }
+            .to_owned(),
+            summary: "Saves a draft in Drafts. Nothing is sent.".to_owned(),
             // A new draft has no existing revision to bind the approval to.
             change_keys: Vec::new(),
             recipients,
@@ -768,13 +1200,19 @@ impl DraftReviewSource {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DraftArgs {
+    #[serde(default)]
     to: Vec<String>,
     #[serde(default)]
     cc: Vec<String>,
     #[serde(default)]
     bcc: Vec<String>,
+    #[serde(default)]
     subject: String,
     body: String,
+    #[serde(default)]
+    reply_to: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 impl DraftArgs {
@@ -785,17 +1223,51 @@ impl DraftArgs {
         Ok(draft)
     }
 
+    fn response_mode(&self) -> Result<Option<MessageResponseKind>, String> {
+        let has_reply_to = self
+            .reply_to
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+        if let Some(reply_to) = &self.reply_to
+            && (!has_reply_to
+                || reply_to.chars().count() > 4096
+                || reply_to.chars().any(char::is_control))
+        {
+            return Err("the reply target is not valid".to_owned());
+        }
+        match self
+            .mode
+            .as_deref()
+            .unwrap_or(if has_reply_to { "reply" } else { "new" })
+        {
+            "new" | "" if !has_reply_to => Ok(None),
+            "new" | "" => Err("replyTo needs a reply mode".to_owned()),
+            "reply" if has_reply_to => Ok(Some(MessageResponseKind::Reply)),
+            "reply-all" if has_reply_to => Ok(Some(MessageResponseKind::ReplyAll)),
+            "forward" if has_reply_to => Ok(Some(MessageResponseKind::Forward)),
+            "reply" | "reply-all" | "forward" => {
+                Err("replyTo is required for this mode".to_owned())
+            }
+            _ => Err("the draft mode is not valid".to_owned()),
+        }
+    }
+
     fn validate(&self) -> Result<(), String> {
         self.groups()?;
+        let response = self.response_mode()?;
         let total = self.to.len() + self.cc.len() + self.bcc.len();
-        if total == 0 {
-            return Err("add at least one recipient".to_owned());
-        }
         if total > MAX_RECIPIENTS {
             return Err("the draft has too many recipients".to_owned());
         }
-        if self.subject.trim().is_empty() {
-            return Err("the draft subject is empty".to_owned());
+        if response.is_none() {
+            if total == 0 {
+                return Err("add at least one recipient".to_owned());
+            }
+            if self.subject.trim().is_empty() {
+                return Err("the draft subject is empty".to_owned());
+            }
+        } else if response == Some(MessageResponseKind::Forward) && total == 0 {
+            return Err("add at least one recipient".to_owned());
         }
         if self.subject.chars().count() > MAX_SUBJECT_CHARS {
             return Err("the draft subject is too long".to_owned());
@@ -901,6 +1373,302 @@ fn mail_domain(address: &str) -> Option<&str> {
 // Approval UI contract and resume decisions
 // ---------------------------------------------------------------------------
 
+/// Arguments for the approved `create_event` write.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EventArgs {
+    title: String,
+    start: String,
+    end: String,
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    attendees: Vec<String>,
+    #[serde(default)]
+    all_day: bool,
+}
+
+impl EventArgs {
+    fn parse(arguments: &Value) -> Result<Self, String> {
+        let event: Self = serde_json::from_value(arguments.clone())
+            .map_err(|_| "the event arguments are not valid".to_owned())?;
+        event.validate()?;
+        Ok(event)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let title = self.title.trim();
+        if title.is_empty() || title.chars().count() > 255 {
+            return Err("the event title is empty or too long".to_owned());
+        }
+        for (label, value) in [("start", &self.start), ("end", &self.end)] {
+            if value.trim().is_empty() || value.chars().count() > 64 || !value.contains('T') {
+                return Err(format!("the event {label} must be an ISO 8601 date-time"));
+            }
+        }
+        if self.end < self.start {
+            return Err("the event end must not be before its start".to_owned());
+        }
+        if self.attendees.len() > MAX_RECIPIENTS {
+            return Err("the event has too many attendees".to_owned());
+        }
+        for attendee in &self.attendees {
+            if parse_recipient(attendee).is_none() {
+                return Err("an attendee address is not valid".to_owned());
+            }
+        }
+        if self
+            .location
+            .as_deref()
+            .is_some_and(|value| value.chars().count() > 1_024)
+        {
+            return Err("the location is too long".to_owned());
+        }
+        if self
+            .notes
+            .as_deref()
+            .is_some_and(|value| value.chars().count() > 100_000)
+        {
+            return Err("the notes are too long".to_owned());
+        }
+        Ok(())
+    }
+
+    fn into_event(self) -> NewEvent {
+        NewEvent {
+            title: self.title.trim().to_owned(),
+            start: self.start.trim().to_owned(),
+            end: self.end.trim().to_owned(),
+            location: self
+                .location
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty()),
+            notes: self.notes,
+            attendees: self.attendees,
+            all_day: self.all_day,
+        }
+    }
+}
+
+/// Review source for `create_event`.
+pub struct EventReviewSource {
+    account_email: Option<String>,
+}
+
+impl EventReviewSource {
+    pub fn new(account_email: Option<String>) -> Self {
+        Self { account_email }
+    }
+}
+
+#[async_trait]
+impl ReviewSource for EventReviewSource {
+    async fn prepare(
+        &self,
+        call: &ToolCall,
+        _scope: &ToolScope,
+    ) -> Result<ReviewDraft, ReviewError> {
+        if call.name != EVENT_TOOL {
+            return Err(ReviewError::Unsupported);
+        }
+        let event = EventArgs::parse(&call.arguments).map_err(ReviewError::Failed)?;
+        let account_domain = self
+            .account_email
+            .as_deref()
+            .and_then(mail_domain)
+            .map(str::to_ascii_lowercase);
+        let mut recipients = Vec::new();
+        for raw in &event.attendees {
+            let Some(parsed) = parse_recipient(raw) else {
+                continue;
+            };
+            let external = match (&account_domain, mail_domain(&parsed.address)) {
+                (Some(account), Some(domain)) => !domain.eq_ignore_ascii_case(account),
+                _ => false,
+            };
+            recipients.push(Recipient {
+                address: parsed.address,
+                display_name: parsed.name,
+                external,
+            });
+        }
+        let external_recipients: Vec<String> = recipients
+            .iter()
+            .filter(|recipient| recipient.external)
+            .map(|recipient| recipient.address.clone())
+            .collect();
+        let mut warnings = Vec::new();
+        if !recipients.is_empty() {
+            warnings.push("Attendees will receive an invitation.".to_owned());
+        }
+        let mut metadata = BTreeMap::new();
+        metadata.insert("title".to_owned(), event.title.trim().to_owned());
+        metadata.insert("start".to_owned(), event.start.clone());
+        metadata.insert("end".to_owned(), event.end.clone());
+        if let Some(location) = &event.location {
+            metadata.insert("location".to_owned(), location.clone());
+        }
+        if let Some(notes) = &event.notes {
+            metadata.insert("notes".to_owned(), notes.clone());
+        }
+        metadata.insert("attendees".to_owned(), event.attendees.join(", "));
+        metadata.insert("allDay".to_owned(), event.all_day.to_string());
+        Ok(ReviewDraft {
+            operation: EVENT_OPERATION.to_owned(),
+            title: "Create calendar event".to_owned(),
+            summary: "Creates an event on your calendar. Nothing is sent from the assistant."
+                .to_owned(),
+            change_keys: Vec::new(),
+            recipients,
+            external_recipients,
+            item_count: 1,
+            diff: None,
+            warnings,
+            risk: if event.attendees.is_empty() {
+                RiskLevel::Low
+            } else {
+                RiskLevel::Medium
+            },
+            metadata,
+        })
+    }
+}
+
+/// Review source for `create_inbox_rule`. All facts come from the backend's
+/// re-resolution of the stored message and folders, never model text.
+pub struct RuleReviewSource {
+    backend: Arc<dyn RuleBackend>,
+}
+
+impl RuleReviewSource {
+    pub fn new(backend: Arc<dyn RuleBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+#[async_trait]
+impl ReviewSource for RuleReviewSource {
+    async fn prepare(
+        &self,
+        call: &ToolCall,
+        scope: &ToolScope,
+    ) -> Result<ReviewDraft, ReviewError> {
+        if call.name != RULE_TOOL {
+            return Err(ReviewError::Unsupported);
+        }
+        let args = RuleArgs::parse(&call.arguments).map_err(ReviewError::Failed)?;
+        let plan = self
+            .backend
+            .plan_rule(&scope.account, &scope.thread, &args)
+            .await
+            .map_err(|error| ReviewError::Failed(error.message))?;
+        let from = match &plan.from_name {
+            Some(name) if !name.trim().is_empty() => {
+                format!("{} <{}>", name.trim(), plan.from_address)
+            }
+            _ => plan.from_address.clone(),
+        };
+        let mut summary = format!("When mail arrives from {from}");
+        if let Some(folder) = &plan.move_to_folder_name {
+            summary.push_str(&format!(" · Move it to {folder}"));
+        }
+        if plan.mark_as_read {
+            summary.push_str(" · Mark it as read");
+        }
+        let mut warnings = Vec::new();
+        if plan.move_to_folder_id.is_some() {
+            warnings.push("You won't see this sender's mail in your Inbox.".to_owned());
+        }
+        if let Some(duplicate) = &plan.duplicate_name {
+            warnings.push(format!(
+                "A rule for this sender already exists: {duplicate}."
+            ));
+        }
+        let mut metadata = BTreeMap::new();
+        metadata.insert("fromAddress".to_owned(), plan.from_address.clone());
+        if let Some(name) = &plan.from_name {
+            metadata.insert("fromName".to_owned(), name.clone());
+        }
+        if let Some(folder) = &plan.move_to_folder_id {
+            metadata.insert("moveToFolderId".to_owned(), folder.clone());
+        }
+        if let Some(folder) = &plan.move_to_folder_name {
+            metadata.insert("moveToFolderName".to_owned(), folder.clone());
+        }
+        metadata.insert("markAsRead".to_owned(), plan.mark_as_read.to_string());
+        metadata.insert("ruleName".to_owned(), plan.name.clone());
+        metadata.insert("priority".to_owned(), plan.priority.to_string());
+        metadata.insert(
+            "earlierMessages".to_owned(),
+            plan.earlier_messages.to_string(),
+        );
+        let earlier_note = format!(
+            "Applies to new mail only. {} earlier messages from this sender stay as they are.",
+            plan.earlier_messages
+        );
+        metadata.insert("earlierNote".to_owned(), earlier_note);
+        Ok(ReviewDraft {
+            operation: RULE_OPERATION.to_owned(),
+            title: "Create an inbox rule".to_owned(),
+            summary,
+            change_keys: Vec::new(),
+            recipients: Vec::new(),
+            external_recipients: Vec::new(),
+            item_count: 1,
+            diff: None,
+            warnings,
+            risk: if plan.move_to_folder_id.is_some() {
+                RiskLevel::Medium
+            } else {
+                RiskLevel::Low
+            },
+            metadata,
+        })
+    }
+}
+
+/// Dispatches review preparation by tool name.
+#[derive(Default)]
+pub struct ReviewRegistry {
+    sources: BTreeMap<String, Arc<dyn ReviewSource>>,
+}
+
+impl ReviewRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with(mut self, tool: impl Into<String>, source: Arc<dyn ReviewSource>) -> Self {
+        self.sources.insert(tool.into(), source);
+        self
+    }
+}
+
+#[async_trait]
+impl ReviewSource for ReviewRegistry {
+    async fn prepare(
+        &self,
+        call: &ToolCall,
+        scope: &ToolScope,
+    ) -> Result<ReviewDraft, ReviewError> {
+        self.sources
+            .get(&call.name)
+            .ok_or(ReviewError::Unsupported)?
+            .prepare(call, scope)
+            .await
+    }
+
+    async fn revalidate(&self, review: &Review) -> Result<(), ReviewError> {
+        self.sources
+            .get(&review.tool)
+            .ok_or(ReviewError::Unsupported)?
+            .revalidate(review)
+            .await
+    }
+}
+
 /// Build the tool registry with local reads and, when ready, draft writes.
 ///
 /// Keeping this helper here makes the wiring explicit: the same permit verifier
@@ -912,7 +1680,18 @@ pub fn build_registry(
     permits: Arc<dyn PermitVerifier>,
     audit: Arc<dyn AuditSink>,
 ) -> ToolRegistry {
-    let registry = ToolRegistry::new(scope, reads, permits, audit);
+    build_registry_with_refs(scope, reads, writer, permits, audit, RefTable::default())
+}
+
+pub fn build_registry_with_refs(
+    scope: ToolScope,
+    reads: Arc<dyn MailReadProvider>,
+    writer: Option<Arc<dyn WriteExecutor>>,
+    permits: Arc<dyn PermitVerifier>,
+    audit: Arc<dyn AuditSink>,
+    refs: RefTable,
+) -> ToolRegistry {
+    let registry = ToolRegistry::new(scope, reads, permits, audit).with_ref_table(refs);
     match writer {
         Some(writer) => registry.with_writer(writer),
         None => registry,
@@ -1675,11 +2454,15 @@ mod tests {
     }
 
     #[test]
-    fn draft_spec_is_the_only_write_advertised() {
+    fn write_specs_are_all_approval_gated() {
         let specs = draft_write_specs();
-        assert_eq!(specs.len(), 1);
+        assert_eq!(specs.len(), 3);
         assert_eq!(specs[0].name, DRAFT_TOOL);
-        assert_eq!(specs[0].class, ToolClass::Write);
-        assert_eq!(specs[0].egress, Egress::None);
+        assert_eq!(specs[1].name, EVENT_TOOL);
+        assert_eq!(specs[2].name, RULE_TOOL);
+        for spec in specs {
+            assert_eq!(spec.class, ToolClass::Write);
+            assert_eq!(spec.egress, Egress::None);
+        }
     }
 }

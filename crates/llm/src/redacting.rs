@@ -188,6 +188,20 @@ fn redact_request(request: &mut ChatRequest, redactor: &mut SecretRedactor) {
                         *display = redacted;
                     }
                 }
+                Part::Context(context) => {
+                    let redacted = redactor.redact(&context.rendered);
+                    context.rendered = redacted;
+                    if let Some(origin) = context.origin.as_mut()
+                        && let Some(hint) = origin.hint.as_mut()
+                    {
+                        let redacted = redactor.redact(hint);
+                        *hint = redacted;
+                    }
+                    for item in &mut context.items {
+                        let redacted = redactor.redact(&item.label);
+                        item.label = redacted;
+                    }
+                }
                 // An opaque provider blob cannot be inspected as text. The
                 // contract says it is never required for correctness, so drop
                 // it rather than send bytes that may retain a secret.

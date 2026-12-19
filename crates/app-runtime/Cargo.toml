@@ -13,6 +13,7 @@ mail-agent = { package = "mail-agent-agent", path = "../agent" }
 agent_api = { package = "mail-agent-api", path = "../agent-api" }
 mail-agent-engine-native = { path = "../agent-engine-native" }
 mail-agent-llm = { path = "../llm" }
+mail-agent-intel = { path = "../mail-intel" }
 async-trait = "0.1"
 futures = "0.3"
 tokio-util = "0.7"

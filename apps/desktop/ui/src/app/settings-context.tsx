@@ -36,6 +36,16 @@ export const defaultSettings: Settings = {
   defaultModel: undefined,
   shortcutScheme: 'standard',
   singleKeyShortcuts: true,
+  triageSummaryLanguage: 'ui',
+  triageApplyCategories: 'suggest',
+  triageWaitingDays: 3,
+  triageMaxAgeDays: 3,
+  triageDailyCap: 300,
+  triageRowSummary: false,
+  triagePaused: false,
+  triageShowAllLabels: false,
+  agentAutoContext: 'open-and-selected',
+  triageModel: null,
 };
 
 function readInitialSettings(): Settings {

@@ -1581,6 +1581,7 @@ dependencies = [
  "mail-agent-core",
  "mail-agent-engine-native",
  "mail-agent-ews",
+ "mail-agent-intel",
  "mail-agent-llm",
  "mail-agent-sanitize",
  "mail-agent-secrets",
@@ -1644,6 +1645,24 @@ dependencies = [
  "tokio",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "mail-agent-intel"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "hex",
+ "mail-agent-api",
+ "mail-agent-llm",
+ "mail-agent-sanitize",
+ "mail-agent-store",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

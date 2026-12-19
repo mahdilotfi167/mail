@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, type ComponentProps, type ComponentType } from 'react';
 import {
   Block,
   Streamdown,
@@ -13,6 +13,8 @@ import { useI18n } from '@/i18n/i18n';
 import { directionEvidence, useLockedDirection, type Direction } from '@/i18n/direction';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader } from '@/components/ui/dialog';
+import type { RefInfo } from '@/api/types';
+import { CitationChip, MISSING_REF_LINK_PREFIX, REF_LINK_PREFIX, UnknownCitation, preprocessCitations } from './citation-chip';
 
 type MarkdownNode = NonNullable<ExtraProps['node']>;
 
@@ -219,12 +221,15 @@ export function Markdown({
   children,
   streaming = false,
   className,
+  refs,
 }: {
   children: string;
   streaming?: boolean;
   className?: string;
+  refs?: Record<string, RefInfo>;
 }) {
   const { t } = useI18n();
+  const { text } = useMemo(() => preprocessCitations(children, refs, streaming), [children, refs, streaming]);
 
   // Every link asks first. The dialog opens it through the app, never through
   // the webview, so the native validator decides what is allowed.
@@ -236,6 +241,26 @@ export function Markdown({
     [],
   );
 
+  const components = useMemo<Components>(() => {
+    const DefaultAnchor = defaultComponents.a as ComponentType<ComponentProps<'a'>>;
+    return {
+      ...COMPONENTS,
+      a: ({ href, children: linkChildren, node: _node, ...props }: ComponentProps<'a'> & ExtraProps) => {
+        if (href?.startsWith(REF_LINK_PREFIX)) {
+          const refId = decodeURIComponent(href.slice(REF_LINK_PREFIX.length));
+          const info = refs?.[refId];
+          if (info) return <CitationChip refId={refId} info={info} />;
+          return <UnknownCitation refId={refId} />;
+        }
+        if (href?.startsWith(MISSING_REF_LINK_PREFIX)) {
+          const refId = decodeURIComponent(href.slice(MISSING_REF_LINK_PREFIX.length));
+          return <UnknownCitation refId={refId} />;
+        }
+        return <DefaultAnchor href={href} {...props}>{linkChildren}</DefaultAnchor>;
+      },
+    };
+  }, [refs]);
+
   return (
     <Streamdown
       mode={streaming ? 'streaming' : 'static'}
@@ -245,7 +270,7 @@ export function Markdown({
       disallowedElements={['img']}
       controls={false}
       lineNumbers={false}
-      components={COMPONENTS}
+      components={components}
       linkSafety={linkSafety}
       className={`agent-markdown ${className ?? ''}`}
       translations={{
@@ -259,7 +284,7 @@ export function Markdown({
       }}
       data-streaming={streaming ? 'true' : 'false'}
     >
-      {children}
+      {text}
     </Streamdown>
   );
 }

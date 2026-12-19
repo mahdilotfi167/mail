@@ -18,6 +18,7 @@ import { useSettings } from '@/app/settings-context';
 import { useI18n } from '@/i18n/i18n';
 import { navigate, useRoute } from '@/router';
 import { usePeople, useSearch } from '@/data/hooks';
+import { mailCommand } from '@/api/client';
 import { formatShortcut, shortcuts } from '@/lib/shortcuts';
 import { Dialog, DialogContent } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -65,6 +66,36 @@ export function CommandPalette() {
       { id: 'connection', label: t('Show connection error'), group: t('Actions'), run: () => { setCommandOpen(false); void simulateError('connection'); } },
       { id: 'certificate', label: t('Show certificate error'), group: t('Actions'), run: () => { setCommandOpen(false); void simulateError('certificate'); } },
       { id: 'inbox', label: t('Inbox'), group: t('Go to'), icon: <Mail />, run: () => { setCommandOpen(false); runAction('go-inbox', 'global'); } },
+      { id: 'needs-reply', label: t('Needs reply'), group: t('Go to'), icon: <Sparkles />, run: () => { setCommandOpen(false); navigate('/mail/smart/needs-reply'); } },
+      { id: 'waiting-reply', label: t('Waiting reply'), group: t('Go to'), icon: <Sparkles />, run: () => { setCommandOpen(false); navigate('/mail/smart/waiting-reply'); } },
+      { id: 'needs-action', label: t('Needs action'), group: t('Go to'), icon: <Sparkles />, run: () => { setCommandOpen(false); navigate('/mail/smart/needs-action'); } },
+      { id: 'fyi', label: t('FYI'), group: t('Go to'), icon: <Sparkles />, run: () => { setCommandOpen(false); navigate('/mail/smart/fyi'); } },
+      { id: 'manage-categories', label: t('Manage categories'), group: t('Go to'), icon: <Settings />, run: () => { setCommandOpen(false); navigate('/settings/categories'); } },
+      { id: 'new-category', label: t('New category'), group: t('Actions'), icon: <Plus />, run: () => { setCommandOpen(false); navigate('/settings/categories'); } },
+      {
+        id: 'pause-triage',
+        label: settings.triagePaused ? t('Resume triage') : t('Pause triage'),
+        group: t('Actions'),
+        run: () => {
+          setCommandOpen(false);
+          const triagePaused = !settings.triagePaused;
+          setSettings({ triagePaused });
+          void mailCommand('update_settings', { patch: { triagePaused } });
+          toast(t(triagePaused ? 'Triage paused' : 'Triage resumed'));
+        },
+      },
+      ...(route.name === 'mail' && route.conversationId
+        ? [{
+            id: 'rerun-triage',
+            label: t('Re-run triage on this conversation'),
+            group: t('Actions'),
+            icon: <Sparkles />,
+            run: () => {
+              setCommandOpen(false);
+              void mailCommand('triage_run', { accountId: activeAccountId, conversationId: route.conversationId!, forceSummary: false }).catch(() => undefined);
+            },
+          }]
+        : []),
       { id: 'drafts', label: t('Drafts'), group: t('Go to'), icon: <Mail />, run: () => { setCommandOpen(false); runAction('go-drafts', 'global'); } },
       { id: 'sent', label: t('Sent'), group: t('Go to'), icon: <Mail />, run: () => { setCommandOpen(false); runAction('go-sent', 'global'); } },
       { id: 'calendar', label: t('Calendar'), group: t('Go to'), icon: <CalendarDays />, run: () => { setCommandOpen(false); runAction('go-calendar', 'global'); } },

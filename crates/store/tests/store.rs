@@ -57,23 +57,57 @@ fn flag_updates_and_filter_are_folder_scoped_and_preserve_other_fields() {
     older.is_read = true;
     older.categories = vec!["Blue".into()];
     older.flagged = Some(true);
-    let newest = ItemRecord { id: "new".into(), received_at: Some(2), flagged: Some(false), ..older.clone() };
-    let other_folder = ItemRecord { id: "sent".into(), folder_id: "sent".into(), ..older.clone() };
-    store.upsert_items(&[older.clone(), newest, other_folder]).unwrap();
+    let newest = ItemRecord {
+        id: "new".into(),
+        received_at: Some(2),
+        flagged: Some(false),
+        ..older.clone()
+    };
+    let other_folder = ItemRecord {
+        id: "sent".into(),
+        folder_id: "sent".into(),
+        ..older.clone()
+    };
+    store
+        .upsert_items(&[older.clone(), newest, other_folder])
+        .unwrap();
     let mut incomplete = older.clone();
     incomplete.flagged = None;
     store.upsert_item(&incomplete).unwrap();
     assert_eq!(store.get_item("old").unwrap(), Some(older.clone()));
-    let query = SearchQuery { flagged_only: true, group_by_conversation: true, folder_id: Some("inbox".into()), ..Default::default() };
+    let query = SearchQuery {
+        flagged_only: true,
+        group_by_conversation: true,
+        folder_id: Some("inbox".into()),
+        ..Default::default()
+    };
     let results = store.search(&query).unwrap();
     assert_eq!(results.total, 1);
-    assert_eq!(results.hits[0].item.id, "new", "keep the newest message as the listing representative");
-    assert_eq!(store.latest_flagged_item_id("inbox", "thread").unwrap().as_deref(), Some("old"));
+    assert_eq!(
+        results.hits[0].item.id, "new",
+        "keep the newest message as the listing representative"
+    );
+    assert_eq!(
+        store
+            .latest_flagged_item_id("inbox", "thread")
+            .unwrap()
+            .as_deref(),
+        Some("old")
+    );
     older.flagged = Some(false);
     store.upsert_item(&older).unwrap();
     assert_eq!(store.get_item("old").unwrap(), Some(older));
-    assert_eq!(store.search(&query).unwrap().total, 0, "a flag in Sent does not flag the Inbox row");
-    assert!(store.latest_flagged_item_id("inbox", "thread").unwrap().is_none());
+    assert_eq!(
+        store.search(&query).unwrap().total,
+        0,
+        "a flag in Sent does not flag the Inbox row"
+    );
+    assert!(
+        store
+            .latest_flagged_item_id("inbox", "thread")
+            .unwrap()
+            .is_none()
+    );
 }
 
 fn attachment(id: &str, item_id: &str, name: &str) -> mail_agent_store::AttachmentRecord {
@@ -189,21 +223,50 @@ fn migrations_are_idempotent_and_data_survives_reopen() {
 fn composer_write_guard_survives_reopen_and_only_confirmed_send_can_be_acknowledged() {
     let (dir, store) = temp_store();
     let path = dir.path().join("mail.db");
-    let uncertain = store.reserve_composer_write("draft:pending").unwrap().unwrap();
-    let confirmed = store.reserve_composer_write("new:v1:confirmed").unwrap().unwrap();
+    let uncertain = store
+        .reserve_composer_write("draft:pending")
+        .unwrap()
+        .unwrap();
+    let confirmed = store
+        .reserve_composer_write("new:v1:confirmed")
+        .unwrap()
+        .unwrap();
     store.confirm_composer_send(&confirmed).unwrap();
-    let rejected = store.reserve_composer_write("draft:rejected").unwrap().unwrap();
+    let rejected = store
+        .reserve_composer_write("draft:rejected")
+        .unwrap()
+        .unwrap();
     store.release_composer_write(&rejected).unwrap();
     drop(store);
 
     let store = Store::open(path, &key()).unwrap();
     store.clear_all_sync_cursors().unwrap();
-    assert!(store.reserve_composer_write("draft:rejected").unwrap().is_some());
+    assert!(
+        store
+            .reserve_composer_write("draft:rejected")
+            .unwrap()
+            .is_some()
+    );
     assert!(!store.acknowledge_composer_send(&uncertain).unwrap());
-    assert!(store.reserve_composer_write("draft:pending").unwrap().is_none());
-    assert!(store.reserve_composer_write("new:v1:confirmed").unwrap().is_none());
+    assert!(
+        store
+            .reserve_composer_write("draft:pending")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .reserve_composer_write("new:v1:confirmed")
+            .unwrap()
+            .is_none()
+    );
     assert!(store.acknowledge_composer_send(&confirmed).unwrap());
-    assert!(store.reserve_composer_write("new:v1:confirmed").unwrap().is_some());
+    assert!(
+        store
+            .reserve_composer_write("new:v1:confirmed")
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -234,11 +297,14 @@ fn a_revision_change_makes_only_a_cached_meeting_body_stale() {
         next_state: next.to_string(),
         changes,
         report_new_unread: false,
+        report_new_items_in: Vec::new(),
     };
     let upsert = |id: &str, key: &str| {
         let mut row = item(id, "inbox", "Subject", 10);
         row.change_key = Some(key.to_string());
-        SyncChange::ItemUpserted { item: Box::new(row) }
+        SyncChange::ItemUpserted {
+            item: Box::new(row),
+        }
     };
     let body = |id: &str, parts: &str| MessageBody {
         item_id: id.to_string(),
@@ -250,26 +316,47 @@ fn a_revision_change_makes_only_a_cached_meeting_body_stale() {
     };
 
     store
-        .apply_sync_batch(&batch(None, "s1", vec![upsert("meeting", "k1"), upsert("plain", "k1")]))
+        .apply_sync_batch(&batch(
+            None,
+            "s1",
+            vec![upsert("meeting", "k1"), upsert("plain", "k1")],
+        ))
         .unwrap();
     store
-        .put_body(&body("meeting", r#"{"split":"none","quoted":[],"meeting":{"kind":"request"}}"#))
+        .put_body(&body(
+            "meeting",
+            r#"{"split":"none","quoted":[],"meeting":{"kind":"request"}}"#,
+        ))
         .unwrap();
-    store.put_body(&body("plain", r#"{"split":"none","quoted":[]}"#)).unwrap();
+    store
+        .put_body(&body("plain", r#"{"split":"none","quoted":[]}"#))
+        .unwrap();
 
     // The same revision again changes nothing about the cached bodies.
     store
-        .apply_sync_batch(&batch(Some("s1"), "s2", vec![upsert("meeting", "k1"), upsert("plain", "k1")]))
+        .apply_sync_batch(&batch(
+            Some("s1"),
+            "s2",
+            vec![upsert("meeting", "k1"), upsert("plain", "k1")],
+        ))
         .unwrap();
     for id in ["meeting", "plain"] {
         let cached = store.get_body(id).unwrap().unwrap();
-        assert_eq!(cached.version, mail_agent_store::CURRENT_BODY_VERSION, "{id}");
+        assert_eq!(
+            cached.version,
+            mail_agent_store::CURRENT_BODY_VERSION,
+            "{id}"
+        );
     }
 
     // A newer revision (the organizer sent an update) invalidates the meeting
     // body only. The text stays so search keeps working until it is re-read.
     store
-        .apply_sync_batch(&batch(Some("s2"), "s3", vec![upsert("meeting", "k2"), upsert("plain", "k2")]))
+        .apply_sync_batch(&batch(
+            Some("s2"),
+            "s3",
+            vec![upsert("meeting", "k2"), upsert("plain", "k2")],
+        ))
         .unwrap();
     let meeting = store.get_body("meeting").unwrap().unwrap();
     assert!(meeting.version < mail_agent_store::CURRENT_BODY_VERSION);
@@ -585,6 +672,7 @@ fn sync_batch_updates_rows_and_cursor_atomically() {
             },
         ],
         report_new_unread: false,
+        report_new_items_in: Vec::new(),
     };
     let outcome = store.apply_sync_batch(&initial).expect("initial batch");
     assert_eq!(outcome.upserted_items, 2);
@@ -603,6 +691,7 @@ fn sync_batch_updates_rows_and_cursor_atomically() {
             item_id: "i1".to_string(),
         }],
         report_new_unread: true,
+        report_new_items_in: Vec::new(),
     };
     let error = store.apply_sync_batch(&stale).unwrap_err();
     assert!(matches!(error, StoreError::SyncCursorConflict { .. }));
@@ -621,6 +710,7 @@ fn sync_batch_updates_rows_and_cursor_atomically() {
             item_id: "i1".to_string(),
         }],
         report_new_unread: true,
+        report_new_items_in: Vec::new(),
     };
     let error = store.apply_sync_batch(&invalid).unwrap_err();
     assert!(matches!(error, StoreError::InvalidSyncBatch(_)));
@@ -641,6 +731,7 @@ fn sync_batch_updates_rows_and_cursor_atomically() {
             },
         ],
         report_new_unread: true,
+        report_new_items_in: Vec::new(),
     };
     let outcome = store.apply_sync_batch(&next).expect("next batch");
     assert_eq!(outcome.upserted_items, 1);
@@ -674,6 +765,7 @@ fn sync_batch_reports_only_genuinely_new_unread_mail() {
             item: Box::new(initial_unread),
         }],
         report_new_unread: true,
+        report_new_items_in: Vec::new(),
     };
     let outcome = store.apply_sync_batch(&initial).expect("initial batch");
     assert!(
@@ -708,6 +800,7 @@ fn sync_batch_reports_only_genuinely_new_unread_mail() {
             },
         ],
         report_new_unread: true,
+        report_new_items_in: Vec::new(),
     };
     let outcome = store.apply_sync_batch(&next).expect("next batch");
     assert_eq!(outcome.new_unread.len(), 1);
@@ -730,6 +823,7 @@ fn sync_batch_reports_only_genuinely_new_unread_mail() {
             item: Box::new(quiet),
         }],
         report_new_unread: false,
+        report_new_items_in: Vec::new(),
     };
     let outcome = store.apply_sync_batch(&quiet_batch).expect("quiet batch");
     assert!(outcome.new_unread.is_empty());
@@ -746,6 +840,7 @@ fn sync_batch_reports_only_genuinely_new_unread_mail() {
             item: Box::new(long),
         }],
         report_new_unread: true,
+        report_new_items_in: Vec::new(),
     };
     let outcome = store.apply_sync_batch(&capped).expect("capped batch");
     assert_eq!(outcome.new_unread.len(), 1);
@@ -861,16 +956,26 @@ fn a_row_without_a_sender_accepts_the_one_the_detail_fetch_found() {
 #[test]
 fn deleting_a_folders_items_keeps_the_folder_and_other_folders() {
     let (_directory, store) = temp_store();
-    store.upsert_item(&item("a", "calendar", "event", 1)).unwrap();
-    store.upsert_item(&item("b", "calendar", "event two", 2)).unwrap();
+    store
+        .upsert_item(&item("a", "calendar", "event", 1))
+        .unwrap();
+    store
+        .upsert_item(&item("b", "calendar", "event two", 2))
+        .unwrap();
     store.upsert_item(&item("c", "inbox", "mail", 3)).unwrap();
     assert_eq!(store.delete_folder_items("calendar").unwrap(), 2);
     assert_eq!(store.delete_folder_items("calendar").unwrap(), 0);
     assert!(store.get_item("a").unwrap().is_none());
     assert!(store.get_item("c").unwrap().is_some());
     let found = store.search(&SearchQuery::text("event")).unwrap();
-    assert!(found.hits.is_empty(), "removed rows leave the search index too");
-    assert_eq!(store.search(&SearchQuery::text("mail")).unwrap().hits.len(), 1);
+    assert!(
+        found.hits.is_empty(),
+        "removed rows leave the search index too"
+    );
+    assert_eq!(
+        store.search(&SearchQuery::text("mail")).unwrap().hits.len(),
+        1
+    );
 }
 
 #[test]
@@ -1199,6 +1304,7 @@ fn v2_migration_is_recorded_and_keeps_synced_items() {
                 next_state: "state-1".to_owned(),
                 changes: Vec::new(),
                 report_new_unread: false,
+                report_new_items_in: Vec::new(),
             })
             .expect("cursor");
     }
@@ -1343,8 +1449,22 @@ fn a_meeting_message_is_replaced_only_by_a_later_one_of_the_same_occurrence() {
     let rows = [
         meeting_row("old", "request", Some("uid:a"), Some(0), Some(100), 10),
         meeting_row("update", "request", Some("uid:a"), Some(1), Some(200), 20),
-        meeting_row("other-occ", "request", Some("uid:a|occ:2"), Some(0), Some(100), 10),
-        meeting_row("other-meeting", "request", Some("uid:b"), Some(9), Some(900), 90),
+        meeting_row(
+            "other-occ",
+            "request",
+            Some("uid:a|occ:2"),
+            Some(0),
+            Some(100),
+            10,
+        ),
+        meeting_row(
+            "other-meeting",
+            "request",
+            Some("uid:b"),
+            Some(9),
+            Some(900),
+            90,
+        ),
         meeting_row("no-identity-1", "request", None, None, None, 10),
         meeting_row("no-identity-2", "request", None, None, None, 99),
         meeting_row("reply", "response", Some("uid:c"), Some(1), None, 50),
@@ -1352,13 +1472,36 @@ fn a_meeting_message_is_replaced_only_by_a_later_one_of_the_same_occurrence() {
     ];
     store.upsert_items(&rows).unwrap();
 
-    assert_eq!(store.meeting_replacement("old").unwrap().as_deref(), Some("request"));
-    assert_eq!(store.meeting_replacement("update").unwrap(), None, "the newest stays current");
-    assert_eq!(store.meeting_replacement("other-occ").unwrap(), None, "another occurrence");
-    assert_eq!(store.meeting_replacement("other-meeting").unwrap(), None, "another meeting");
-    assert_eq!(store.meeting_replacement("no-identity-1").unwrap(), None, "never guessed by subject");
+    assert_eq!(
+        store.meeting_replacement("old").unwrap().as_deref(),
+        Some("request")
+    );
+    assert_eq!(
+        store.meeting_replacement("update").unwrap(),
+        None,
+        "the newest stays current"
+    );
+    assert_eq!(
+        store.meeting_replacement("other-occ").unwrap(),
+        None,
+        "another occurrence"
+    );
+    assert_eq!(
+        store.meeting_replacement("other-meeting").unwrap(),
+        None,
+        "another meeting"
+    );
+    assert_eq!(
+        store.meeting_replacement("no-identity-1").unwrap(),
+        None,
+        "never guessed by subject"
+    );
     assert_eq!(store.meeting_replacement("no-identity-2").unwrap(), None);
-    assert_eq!(store.meeting_replacement("reply-target").unwrap(), None, "a reply is not a replacement");
+    assert_eq!(
+        store.meeting_replacement("reply-target").unwrap(),
+        None,
+        "a reply is not a replacement"
+    );
     assert_eq!(store.meeting_replacement("missing").unwrap(), None);
 }
 
@@ -1367,20 +1510,54 @@ fn the_organizers_counters_decide_before_arrival_order_and_a_cancellation_replac
     let (_directory, store) = temp_store();
     store
         .upsert_items(&[
-            meeting_row("newer-first", "request", Some("uid:a"), Some(4), Some(400), 10),
-            meeting_row("older-later", "request", Some("uid:a"), Some(3), Some(300), 30),
+            meeting_row(
+                "newer-first",
+                "request",
+                Some("uid:a"),
+                Some(4),
+                Some(400),
+                10,
+            ),
+            meeting_row(
+                "older-later",
+                "request",
+                Some("uid:a"),
+                Some(3),
+                Some(300),
+                30,
+            ),
             meeting_row("req", "request", Some("uid:z"), Some(0), Some(1), 10),
-            meeting_row("cancel", "cancellation", Some("uid:z"), Some(1), Some(2), 20),
+            meeting_row(
+                "cancel",
+                "cancellation",
+                Some("uid:z"),
+                Some(1),
+                Some(2),
+                20,
+            ),
             meeting_row("copy-1", "request", Some("uid:t"), Some(2), Some(5), 10),
             meeting_row("copy-2", "request", Some("uid:t"), Some(2), Some(5), 11),
         ])
         .unwrap();
-    assert_eq!(store.meeting_replacement("older-later").unwrap().as_deref(), Some("request"));
+    assert_eq!(
+        store.meeting_replacement("older-later").unwrap().as_deref(),
+        Some("request")
+    );
     assert_eq!(store.meeting_replacement("newer-first").unwrap(), None);
-    assert_eq!(store.meeting_replacement("req").unwrap().as_deref(), Some("cancellation"));
+    assert_eq!(
+        store.meeting_replacement("req").unwrap().as_deref(),
+        Some("cancellation")
+    );
     assert_eq!(store.meeting_replacement("cancel").unwrap(), None);
-    assert_eq!(store.meeting_replacement("copy-1").unwrap().as_deref(), Some("request"));
-    assert_eq!(store.meeting_replacement("copy-2").unwrap(), None, "exactly one copy stays current");
+    assert_eq!(
+        store.meeting_replacement("copy-1").unwrap().as_deref(),
+        Some("request")
+    );
+    assert_eq!(
+        store.meeting_replacement("copy-2").unwrap(),
+        None,
+        "exactly one copy stays current"
+    );
 }
 
 #[test]
@@ -1389,20 +1566,43 @@ fn a_deleted_or_draft_message_does_not_replace_a_request() {
     let mut draft = meeting_row("draft", "request", Some("uid:a"), Some(5), Some(500), 50);
     draft.is_draft = true;
     store
-        .upsert_items(&[meeting_row("old", "request", Some("uid:a"), Some(0), Some(1), 10), draft])
+        .upsert_items(&[
+            meeting_row("old", "request", Some("uid:a"), Some(0), Some(1), 10),
+            draft,
+        ])
         .unwrap();
     assert_eq!(store.meeting_replacement("old").unwrap(), None);
-    store.upsert_item(&meeting_row("update", "request", Some("uid:a"), Some(1), Some(2), 20)).unwrap();
+    store
+        .upsert_item(&meeting_row(
+            "update",
+            "request",
+            Some("uid:a"),
+            Some(1),
+            Some(2),
+            20,
+        ))
+        .unwrap();
     assert!(store.meeting_replacement("old").unwrap().is_some());
     store.delete_item("update").unwrap();
-    assert_eq!(store.meeting_replacement("old").unwrap(), None, "a deleted update no longer replaces it");
+    assert_eq!(
+        store.meeting_replacement("old").unwrap(),
+        None,
+        "a deleted update no longer replaces it"
+    );
 }
 
 #[test]
 fn meeting_identity_survives_a_later_read_that_lacks_it() {
     let (_directory, store) = temp_store();
     store
-        .upsert_item(&meeting_row("m", "request", Some("uid:a"), Some(2), Some(7), 10))
+        .upsert_item(&meeting_row(
+            "m",
+            "request",
+            Some("uid:a"),
+            Some(2),
+            Some(7),
+            10,
+        ))
         .unwrap();
     // A read from a server that omitted the identity must not erase it.
     let mut bare = meeting_row("m", "request", None, None, None, 10);
@@ -1412,6 +1612,289 @@ fn meeting_identity_survives_a_later_read_that_lacks_it() {
     assert_eq!(kept.key.as_deref(), Some("uid:a"));
     assert_eq!((kept.sequence, kept.stamp), (Some(2), Some(7)));
     assert!(store.get_item("plain-missing").unwrap().is_none());
-    store.upsert_item(&item("plain", "inbox", "Lunch", 5)).unwrap();
+    store
+        .upsert_item(&item("plain", "inbox", "Lunch", 5))
+        .unwrap();
     assert!(store.get_item("plain").unwrap().unwrap().meeting.is_none());
+}
+
+#[test]
+fn new_items_reports_inbox_and_sent_arrivals_but_not_first_sync_or_drafts() {
+    let store = Store::open_in_memory(&key()).unwrap();
+    let mut sent = item("s1", "sent", "Reply", 2);
+    sent.sender = Some(participant("Me", "me@example.test"));
+    let inbox = item("i1", "inbox", "Hello", 3);
+    let mut draft = item("d1", "inbox", "Draft", 4);
+    draft.is_draft = true;
+    let mut other = item("o1", "archive", "Archived", 5);
+    other.is_draft = false;
+    let make = |expected: Option<&str>, next: &str, rows: Vec<ItemRecord>| SyncBatch {
+        scope: SyncScope::folder("inbox"),
+        expected_state: expected.map(str::to_owned),
+        next_state: next.to_owned(),
+        changes: rows
+            .into_iter()
+            .map(|item| SyncChange::ItemUpserted {
+                item: Box::new(item),
+            })
+            .collect(),
+        report_new_unread: false,
+        report_new_items_in: vec!["inbox".into(), "sent".into()],
+    };
+    let first = store
+        .apply_sync_batch(&make(None, "s1", vec![inbox.clone(), sent.clone()]))
+        .unwrap();
+    assert!(
+        first.new_items.is_empty(),
+        "first sync must not report new items"
+    );
+    let later = store
+        .apply_sync_batch(&make(
+            Some("s1"),
+            "s2",
+            vec![
+                ItemRecord {
+                    id: "i2".into(),
+                    received_at: Some(10),
+                    is_read: true,
+                    ..inbox.clone()
+                },
+                ItemRecord {
+                    id: "s2".into(),
+                    received_at: Some(11),
+                    is_read: true,
+                    ..sent.clone()
+                },
+                draft.clone(),
+                other.clone(),
+            ],
+        ))
+        .unwrap();
+    let ids: Vec<&str> = later
+        .new_items
+        .iter()
+        .map(|item| item.item_id.as_str())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(
+        ids.contains(&"i2") && ids.contains(&"s2"),
+        "read Inbox and Sent items count"
+    );
+    assert!(!ids.contains(&"d1") && !ids.contains(&"o1"));
+}
+
+#[test]
+fn category_meta_and_item_categories_work_with_persian_names() {
+    let store = Store::open_in_memory(&key()).unwrap();
+    let mut mail = item("m1", "inbox", "Subject", 1);
+    mail.categories = vec!["Finance".into(), "پروژه".into()];
+    store.upsert_item(&mail).unwrap();
+    let counts = store.category_item_counts().unwrap();
+    assert!(
+        counts
+            .iter()
+            .any(|(key, count)| key == "finance" && *count == 1)
+    );
+    assert!(
+        counts
+            .iter()
+            .any(|(key, count)| key == "پروژه" && *count == 1)
+    );
+    let raw = store.raw_category_counts().unwrap();
+    assert!(
+        raw.iter()
+            .any(|(name, count)| name == "پروژه" && *count == 1)
+    );
+    let meta = mail_agent_store::CategoryMeta {
+        name_key: String::new(),
+        name: "Finance".into(),
+        description: "Invoices".into(),
+        ai_enabled: false,
+        color: Some("blue".into()),
+        created_at: 1,
+        updated_at: 1,
+    };
+    store.upsert_category_meta(&meta).unwrap();
+    let loaded = store.get_category_meta("finance").unwrap().unwrap();
+    assert_eq!(loaded.description, "Invoices");
+    assert!(!loaded.ai_enabled);
+    assert!(store.delete_category_meta("Finance").unwrap());
+}
+
+#[test]
+fn triage_results_queue_feedback_usage_and_clear_round_trip() {
+    let store = Store::open_in_memory(&key()).unwrap();
+    let record = mail_agent_store::TriageResultRecord {
+        conversation_id: "c1".into(),
+        fingerprint: "fp".into(),
+        prompt_version: 1,
+        covered_through: 100,
+        view: "needs-reply".into(),
+        user_view: None,
+        reason: "asks a question".into(),
+        summary: "Summary".into(),
+        summary_state: "present".into(),
+        action_needed: Some("Reply".into()),
+        categories: vec![mail_agent_store::TriageCategoryEntry {
+            name: "Finance".into(),
+            state: "suggested".into(),
+        }],
+        actions: vec![mail_agent_store::TriageActionEntry {
+            id: "a1".into(),
+            kind: "draft_reply".into(),
+            hint: None,
+        }],
+        last_from_me: false,
+        my_last_sent_at: None,
+        done_at: None,
+        status: "ready".into(),
+        error_kind: None,
+        provider: Some("local".into()),
+        model: Some("small".into()),
+        input_tokens: Some(10),
+        output_tokens: Some(20),
+        cost_micros: Some(0),
+        updated_at: 1,
+    };
+    store.put_triage_result(&record).unwrap();
+    let loaded = store.get_triage_result("c1").unwrap().unwrap();
+    assert_eq!(loaded.summary, "Summary");
+    assert_eq!(loaded.categories[0].name, "Finance");
+    assert_eq!(loaded.actions[0].kind, "draft_reply");
+    assert_eq!(
+        store.triage_view_counts().unwrap(),
+        vec![("needs-reply".to_owned(), 1)]
+    );
+    assert!(
+        store
+            .set_triage_user_view("c1", Some("done"), 2)
+            .unwrap()
+            .unwrap()
+            .user_view
+            .as_deref()
+            == Some("done")
+    );
+    assert_eq!(
+        store.triage_view_counts().unwrap(),
+        vec![("done".to_owned(), 1)]
+    );
+    assert!(
+        store
+            .set_triage_done("c1", true, 3)
+            .unwrap()
+            .unwrap()
+            .done_at
+            == Some(3)
+    );
+    assert!(store.triage_view_counts().unwrap().is_empty());
+
+    for index in 0..3 {
+        store
+            .enqueue_triage(&mail_agent_store::TriageQueueEntry {
+                conversation_id: format!("q{index}"),
+                reason: if index == 0 {
+                    "arrival".into()
+                } else {
+                    "backfill".into()
+                },
+                enqueued_at: index as i64,
+                not_before: 0,
+                attempts: 0,
+                force_summary: false,
+            })
+            .unwrap();
+    }
+    store
+        .enqueue_triage(&mail_agent_store::TriageQueueEntry {
+            conversation_id: "q2".into(),
+            reason: "user".into(),
+            enqueued_at: 10,
+            not_before: 0,
+            attempts: 0,
+            force_summary: true,
+        })
+        .unwrap();
+    let next = store.next_due_triage(10).unwrap().unwrap();
+    assert_eq!(next.conversation_id, "q2");
+    assert_eq!(next.reason, "user");
+    assert!(next.force_summary);
+    assert_eq!(store.triage_queue_len().unwrap(), 3);
+
+    store
+        .insert_triage_feedback(&mail_agent_store::NewTriageFeedback {
+            conversation_id: "c1".into(),
+            kind: "view".into(),
+            from_value: Some("fyi".into()),
+            to_value: Some("done".into()),
+            sender_domain: Some("example.test".into()),
+            subject_hint: Some("Invoice".into()),
+            at: 5,
+        })
+        .unwrap();
+    assert_eq!(store.recent_triage_feedback(6).unwrap().len(), 1);
+    assert_eq!(
+        store.triage_feedback_for_conversation("c1").unwrap().len(),
+        1
+    );
+
+    store
+        .record_triage_usage("2026-12-19", false, 11, 22, 33)
+        .unwrap();
+    store
+        .record_triage_usage("2026-12-19", true, 1, 2, 3)
+        .unwrap();
+    let usage = store.triage_usage_for_day("2026-12-19").unwrap();
+    assert_eq!(usage.calls, 2);
+    assert_eq!(usage.failures, 1);
+    assert_eq!(usage.input_tokens, 12);
+    assert_eq!(usage.output_tokens, 24);
+    assert_eq!(usage.cost_micros, 36);
+
+    assert_eq!(store.clear_triage_results().unwrap(), 1);
+    assert!(store.get_triage_result("c1").unwrap().is_none());
+    assert_eq!(store.triage_queue_len().unwrap(), 0);
+}
+
+#[test]
+fn remove_local_data_deletes_triage_summaries_and_categories() {
+    let store = Store::open_in_memory(&key()).unwrap();
+    store
+        .put_triage_result(&mail_agent_store::TriageResultRecord {
+            conversation_id: "c1".into(),
+            fingerprint: "fp".into(),
+            prompt_version: 1,
+            covered_through: 1,
+            view: "fyi".into(),
+            user_view: None,
+            reason: String::new(),
+            summary: "SECRET-SUMMARY".into(),
+            summary_state: "present".into(),
+            action_needed: None,
+            categories: vec![],
+            actions: vec![],
+            last_from_me: false,
+            my_last_sent_at: None,
+            done_at: None,
+            status: "ready".into(),
+            error_kind: None,
+            provider: None,
+            model: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_micros: None,
+            updated_at: 1,
+        })
+        .unwrap();
+    let mut mail = item("m1", "inbox", "Subject", 1);
+    mail.categories = vec!["Finance".into()];
+    store.upsert_item(&mail).unwrap();
+    store.remove_local_data().unwrap();
+    assert!(store.list_triage_results().unwrap().is_empty());
+    assert!(store.list_category_meta().unwrap().is_empty());
+    assert!(
+        store
+            .list_items_in_folder("inbox", 10, 0)
+            .unwrap()
+            .is_empty()
+    );
 }

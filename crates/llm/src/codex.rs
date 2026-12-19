@@ -357,17 +357,14 @@ impl Decoder {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(invalid_stream)?;
                 let done = event["type"] == "response.output_item.done";
-                if !self.calls.contains_key(&idx) {
-                    self.calls.insert(
-                        idx,
-                        Call {
-                            item: item_id.into(),
-                            id: id.clone(),
-                            name: name.into(),
-                            args: item["arguments"].as_str().unwrap_or_default().into(),
-                            ended: false,
-                        },
-                    );
+                if let std::collections::btree_map::Entry::Vacant(e) = self.calls.entry(idx) {
+                    e.insert(Call {
+                        item: item_id.into(),
+                        id: id.clone(),
+                        name: name.into(),
+                        args: item["arguments"].as_str().unwrap_or_default().into(),
+                        ended: false,
+                    });
                     events.push(ModelEvent::ToolCallStart {
                         index: idx,
                         id: id.clone(),

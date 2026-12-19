@@ -5,9 +5,9 @@
 
 use mail_agent_ews::{
     Auth, CalendarView, DeleteMode, EwsClient, EwsClientConfig, FindItemsOptions, FolderRef,
-    ItemBody, ItemChange, ItemId, ItemKind, ItemShape, MailError, Mailbox, MeetingResponse, NewAttachment,
-    NewCalendarEvent, NewContact, NewMessage, NewTask, OofSettings, OofState, ProxyMode,
-    ReplyDraft, Restriction, SaveMode, Traversal, UserConfigurationName,
+    ItemBody, ItemChange, ItemId, ItemKind, ItemShape, MailError, Mailbox, MeetingResponse,
+    NewAttachment, NewCalendarEvent, NewContact, NewMessage, NewTask, OofSettings, OofState,
+    ProxyMode, ReplyDraft, Restriction, SaveMode, Traversal, UserConfigurationName,
 };
 use mock_exchange::{MockConfig, MockServer};
 
@@ -599,11 +599,10 @@ async fn writes_cover_messages_calendar_contacts_tasks_and_folders() {
     );
     assert!(server.exchange().meeting_answers().is_empty());
 
-    let request = server.exchange().deliver_meeting_request(
-        "inbox",
-        "Please answer",
-        "2026-12-09T10:00:00Z",
-    );
+    let request =
+        server
+            .exchange()
+            .deliver_meeting_request("inbox", "Please answer", "2026-12-09T10:00:00Z");
     for (response, element) in [
         (MeetingResponse::Accept, "AcceptItem"),
         (MeetingResponse::Tentative, "TentativelyAcceptItem"),
@@ -736,11 +735,64 @@ async fn settings_surface_round_trips() {
         })
         .await
         .expect("configuration");
+    let mut categories =
+        mail_agent_ews::decode_category_list(configuration.xml_data.as_deref().expect("XmlData"))
+            .expect("category list");
+    assert!(categories.iter().any(|category| category.name == "Work"));
+    let change_key = configuration.change_key.clone().expect("change key");
+    categories.push(mail_agent_ews::MasterCategory::new("Finance", 0));
+    let encoded = mail_agent_ews::encode_category_list(&categories);
+    client
+        .update_user_configuration(
+            UserConfigurationName {
+                name: "CategoryList",
+                folder: FolderRef::distinguished("calendar"),
+            },
+            &encoded,
+            Some(&change_key),
+        )
+        .await
+        .expect("update category list");
+    let updated = client
+        .get_user_configuration(UserConfigurationName {
+            name: "CategoryList",
+            folder: FolderRef::distinguished("calendar"),
+        })
+        .await
+        .expect("configuration 2");
+    let decoded =
+        mail_agent_ews::decode_category_list(updated.xml_data.as_deref().unwrap()).unwrap();
     assert!(
-        configuration
-            .dictionary
+        decoded
             .iter()
-            .any(|(key, _)| key == "CategoryList")
+            .any(|category| category.name == "Finance" && category.color == 0)
+    );
+    // A stale change key is rejected cleanly and leaves the list untouched.
+    assert!(
+        client
+            .update_user_configuration(
+                UserConfigurationName {
+                    name: "CategoryList",
+                    folder: FolderRef::distinguished("calendar"),
+                },
+                &encoded,
+                Some(&change_key),
+            )
+            .await
+            .is_err()
+    );
+    let after_conflict = client
+        .get_user_configuration(UserConfigurationName {
+            name: "CategoryList",
+            folder: FolderRef::distinguished("calendar"),
+        })
+        .await
+        .expect("configuration 3");
+    let decoded_after =
+        mail_agent_ews::decode_category_list(after_conflict.xml_data.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        decoded_after.last().map(|c| c.name.as_str()),
+        Some("Finance")
     );
 
     assert_eq!(client.get_rooms().await.expect("rooms").len(), 1);

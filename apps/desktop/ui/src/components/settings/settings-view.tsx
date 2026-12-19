@@ -26,12 +26,17 @@ import { Input, Textarea } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { ShortcutKeys } from '@/components/ui/kbd';
 import { ProvidersSection } from '@/components/settings/providers/providers-section';
+import { CategoriesSection } from '@/components/settings/categories-section';
+import { RulesSection } from '@/components/settings/rules-section';
+import { TriageSettingsCard } from '@/components/settings/triage-settings-card';
 import type { Settings } from '@/api/types';
 
 const sections = [
   { id: 'accounts', label: 'Accounts' },
   { id: 'appearance', label: 'Appearance' },
   { id: 'mail', label: 'Mail' },
+  { id: 'categories', label: 'Categories' },
+  { id: 'rules', label: 'Rules' },
   { id: 'sync', label: 'Sync' },
   { id: 'notifications', label: 'Notifications' },
   { id: 'ai', label: 'AI' },
@@ -185,6 +190,10 @@ export function SettingsView() {
             </div>
           ) : null}
 
+          {active === 'categories' ? <CategoriesSection /> : null}
+
+          {active === 'rules' ? <RulesSection /> : null}
+
           {active === 'sync' ? (
             <div className="space-y-5">
               <Field label={t('Status')}>
@@ -243,8 +252,8 @@ export function SettingsView() {
 
           {active === 'agent' ? (
             <div className="space-y-5">
+              <TriageSettingsCard />
               <Field label={t('Global instructions')}><Textarea value={settings.agentInstructions} onChange={(event) => update({ agentInstructions: event.target.value })} rows={3} /></Field>
-              <Toggle label={t('Triage')} checked={settings.triage} onChange={(value) => update({ triage: value })} />
               <Toggle label={t('Summaries')} checked onChange={() => undefined} />
               <Field label={t('Memory')}>
                 <div className="space-y-1">

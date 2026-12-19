@@ -28,6 +28,64 @@ pub struct ProviderBlob {
     pub data: Vec<u8>,
 }
 
+/// What a context item points at.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextKind {
+    Conversation,
+    Message,
+    Person,
+    Event,
+    Attachment,
+}
+
+/// One attached item as the user and the UI see it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextItem {
+    #[serde(rename = "ref")]
+    pub ref_id: String,
+    pub kind: ContextKind,
+    pub account: String,
+    pub target_id: String,
+    pub label: String,
+    /// `attached`, `truncated` or `unavailable`.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+}
+
+/// Who added the context and which action started the chat.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextOrigin {
+    pub kind: String,
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub action_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// A stored snapshot of attached context. The rendered text is already
+/// sanitized and budgeted; `ContextPolicy` turns it into an untrusted data
+/// block before any provider sees it.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextPart {
+    #[serde(default)]
+    pub items: Vec<ContextItem>,
+    #[serde(default)]
+    pub rendered: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<ContextOrigin>,
+    /// Display-safe ref metadata carried by this context snapshot, keyed by
+    /// ref (`m3`, `p1`, `e2`, `d1`). Never contains change keys.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub refs: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
 /// One part of a message.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -46,6 +104,7 @@ pub enum Part {
         name: String,
         outcome: ToolOutcome,
     },
+    Context(ContextPart),
     Provider(ProviderBlob),
 }
 

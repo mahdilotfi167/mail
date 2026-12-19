@@ -16,12 +16,14 @@ import type {
   Approval,
   Banner,
   Calendar,
-  Category,
+  CategoryDef,
   ComposerDraft,
   Folder,
   Settings,
   SyncState,
   Task,
+  TriageLabel,
+  TriageStatus,
 } from '@/api/types';
 import { useBootstrap } from '@/data/hooks';
 import { AGENT_MIN_WIDTH, AGENT_STORED_MAX_WIDTH, LIST_DEFAULT_WIDTH, LIST_MAX_WIDTH, LIST_MIN_WIDTH } from '@/lib/panel-limits';
@@ -48,7 +50,9 @@ interface AppContextValue {
   error: Error | null;
   accounts: Account[];
   folders: Folder[];
-  categories: Category[];
+  categories: CategoryDef[];
+  smartViewCounts: Partial<Record<TriageLabel, number>>;
+  triageStatus?: TriageStatus;
   calendars: Calendar[];
   tasks: Task[];
   banners: Banner[];
@@ -305,6 +309,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       accounts: bootstrap.data?.accounts ?? [],
       folders: bootstrap.data?.folders ?? [],
       categories: bootstrap.data?.categories ?? [],
+      smartViewCounts: bootstrap.data?.smartViewCounts ?? {},
+      triageStatus: bootstrap.data?.triageStatus,
       calendars: bootstrap.data?.calendars ?? [],
       tasks: bootstrap.data?.tasks ?? [],
       banners: bootstrap.data?.banners ?? [],

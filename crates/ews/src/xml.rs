@@ -190,9 +190,13 @@ pub fn ensure_success(parsed: &ParsedResponse) -> Result<(), MailError> {
 
 /// A checked envelope for a single-item write. Verify the operation and shape
 /// before interpreting a response class as either success or rejection.
-pub(crate) fn exact_item_response<'a>(root: &'a XmlNode, operation: &str) -> Result<&'a XmlNode, MailError> {
+pub(crate) fn exact_item_response<'a>(
+    root: &'a XmlNode,
+    operation: &str,
+) -> Result<&'a XmlNode, MailError> {
     let response = format!("{operation}Response");
-    let Some([message]) = (root.name == "Envelope").then_some(root)
+    let Some([message]) = (root.name == "Envelope")
+        .then_some(root)
         .and_then(|root| root.child("Body"))
         .and_then(|body| match body.children.as_slice() {
             [only] if only.name == response => Some(only),
@@ -209,7 +213,9 @@ pub(crate) fn exact_item_response<'a>(root: &'a XmlNode, operation: &str) -> Res
         || !matches!(codes.as_slice(), [code] if !code.text.trim().is_empty())
         || !matches!(response_messages(root).as_slice(), [only] if std::ptr::eq(*only, message))
     {
-        return Err(MailError::InvalidResponse("unexpected item response".into()));
+        return Err(MailError::InvalidResponse(
+            "unexpected item response".into(),
+        ));
     }
     Ok(message)
 }
@@ -232,7 +238,7 @@ fn version_string(node: &XmlNode) -> String {
     )
 }
 
-fn parse_tree(text: &str) -> Result<XmlNode, MailError> {
+pub(crate) fn parse_tree(text: &str) -> Result<XmlNode, MailError> {
     let mut reader = Reader::from_str(text);
     // Keep inter-element whitespace: mixed text such as `Tom &amp; Jerry`
     // arrives as "Tom ", a reference event, then " Jerry". Trimming each text
@@ -295,7 +301,11 @@ fn parse_tree(text: &str) -> Result<XmlNode, MailError> {
     root.ok_or_else(|| MailError::Xml("empty XML document".to_owned()))
 }
 
-fn attach(node: XmlNode, stack: &mut [XmlNode], root: &mut Option<XmlNode>) -> Result<(), MailError> {
+fn attach(
+    node: XmlNode,
+    stack: &mut [XmlNode],
+    root: &mut Option<XmlNode>,
+) -> Result<(), MailError> {
     if let Some(parent) = stack.last_mut() {
         parent.children.push(node);
     } else if root.is_none() {

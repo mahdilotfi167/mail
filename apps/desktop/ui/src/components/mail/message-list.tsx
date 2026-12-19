@@ -6,6 +6,7 @@ import {
   ArrowUpNarrowWide,
   CalendarDays,
   Check,
+  CheckCheck,
   ChevronDown,
   Filter,
   FolderInput,
@@ -18,6 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
 import { useApp } from '@/app/app-context';
 import { useAction } from '@/app/actions';
 import { useSettings } from '@/app/settings-context';
@@ -25,7 +27,7 @@ import { useI18n } from '@/i18n/i18n';
 import { navigate, useRoute } from '@/router';
 import { mailCommand } from '@/api/client';
 import { isTauri } from '@/api/native';
-import type { ConversationFilter, ConversationSort, ConversationSummary } from '@/api/types';
+import type { ConversationFilter, ConversationSort, ConversationSummary, TriageLabel } from '@/api/types';
 import { useInfiniteConversations, useMessageActions, useSearch } from '@/data/hooks';
 import { cn } from '@/lib/utils';
 import { responseDraft, responseSource, type ResponseKind } from '@/lib/response-draft';
@@ -40,6 +42,8 @@ import { Tooltip } from '@/components/ui/tooltip';
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { EmptyState } from '@/components/states/empty-state';
 import { MessageRow as MessageRowView } from './message-row';
+import { CategoryPicker } from './category-picker';
+import { smartViewMeta } from './smart-view-pill';
 import { activeStickyIndex, buildRows, rowKey, withStickyIndex, type MessageRow } from '@/lib/message-groups';
 import { usePullToRefresh } from '@/lib/use-pull-to-refresh';
 import { PullIndicator } from './pull-indicator';
@@ -78,6 +82,11 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
   const [moveOpen, setMoveOpen] = useState(false);
   const [moveIds, setMoveIds] = useState<string[]>([]);
   const [announcement, setAnnouncement] = useState('');
+  const [categoryPicker, setCategoryPicker] = useState<{ open: boolean; ids: string[]; summaries: ConversationSummary[] }>({
+    open: false,
+    ids: [],
+    summaries: [],
+  });
   const searchRef = useRef<HTMLInputElement>(null);
   const parentRef = useRef<HTMLDivElement>(null);
   const flagPending = useRef(false);
@@ -85,17 +94,35 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
   const actions = useMessageActions();
   const client = useQueryClient();
 
+  const smartView = route.name === 'mail' ? route.smartView : undefined;
+  const category = route.name === 'mail' ? route.category : undefined;
   const folder = folders.find((item) => item.id === folderId);
-  const folderLabel = folder ? t(folder.name) : folderId === 'f-unified' ? t('Unified Inbox') : t('Inbox');
-  const showTriageTabs = settings.triage && (folder?.kind === 'inbox' || folderId === 'f-unified');
+  const folderLabel = smartView
+    ? t(smartViewMeta[smartView].label)
+    : category
+      ? category
+      : folder
+        ? t(folder.name)
+        : folderId === 'f-unified'
+          ? t('Unified Inbox')
+          : t('Inbox');
+  const showTriageTabs = !smartView && !category && (folder?.kind === 'inbox' || folderId === 'f-unified');
   const isSearch = search.trim().length > 0;
 
   const listQuery = useInfiniteConversations(activeAccountId, folderId, {
     filter,
     sort,
     focused: showTriageTabs && !isSearch ? focusedTab : undefined,
+    smartView,
+    category,
     unifiedAccountIds: accounts.map((item) => item.id),
     enabled: !isSearch,
+  });
+  const otherUnread = useQuery({
+    queryKey: ['conversations-other-unread', activeAccountId, folderId],
+    queryFn: () => mailCommand('list_conversations', { accountId: activeAccountId, folderId, focused: 'other', filter: { unread: true }, limit: 1 }),
+    enabled: showTriageTabs && !isSearch,
+    staleTime: 10_000,
   });
   const searchQuery = useSearch(activeAccountId, isSearch ? search : '');
   const items = useMemo(
@@ -276,6 +303,57 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
     return current ? [current] : [];
   }, [listCursor.cursorId, openId, selectedIds]);
 
+  const openCategoryPicker = (targets: ConversationSummary[]) => {
+    if (targets.length === 0) return;
+    setCategoryPicker({ open: true, ids: targets.map((item) => item.id), summaries: targets });
+  };
+  const refreshTriage = () => {
+    void client.invalidateQueries({ queryKey: ['conversations'] });
+    void client.invalidateQueries({ queryKey: ['conversation'] });
+    void client.invalidateQueries({ queryKey: ['bootstrap'] });
+  };
+  const setLabel = async (conversationId: string, view: TriageLabel | null) => {
+    try {
+      await mailCommand('triage_set_view', { conversationId, view });
+      refreshTriage();
+      toast(t('Label changed'), {
+        actionLabel: t('Undo'),
+        action: () => {
+          void mailCommand('triage_set_view', { conversationId, view: null }).then(refreshTriage);
+        },
+      });
+    } catch (error) {
+      toast(error instanceof Error ? error.message : t('Something went wrong.'), { tone: 'negative' });
+    }
+  };
+  const markDone = async (ids: string[]) => {
+    if (ids.length === 0) return false;
+    await applyAction(
+      t('Marked as done'),
+      () => Promise.all(ids.map((conversationId) => mailCommand('triage_mark_done', { conversationId, done: true }))),
+      { ids, advance: true },
+    );
+    return true;
+  };
+  const applyCategoryNames = async (names: string[] | null, remove: boolean) => {
+    const targetIds = actionTargetIds();
+    if (targetIds.length === 0) return false;
+    if (!names) {
+      const targets = items.filter((item) => targetIds.includes(item.id));
+      openCategoryPicker(targets);
+      return true;
+    }
+    await applyAction(t('Categorized'), () =>
+      mailCommand('categorize_messages', {
+        accountId: activeAccountId,
+        ids: targetIds,
+        ...(remove ? { remove: names } : { add: names }),
+        source: 'user',
+      }), { ids: targetIds },
+    );
+    return true;
+  };
+
   const replyToList = async (kind: ResponseKind, currentId = listCursor.cursorId ?? openId) => {
     const item = items.find((candidate) => candidate.id === currentId);
     if (!item || responsePending.current) return false;
@@ -434,6 +512,21 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
     return true;
   }, { when: ['list'] });
   useAction('ask-ai', askAi, { when: ['list'] });
+  useAction('categorize', () => {
+    const ids = actionTargetIds();
+    const targets = items.filter((item) => ids.includes(item.id));
+    if (targets.length === 0) return false;
+    openCategoryPicker(targets);
+    return true;
+  }, { when: ['list'] });
+  useAction('mark-done', () => markDone(actionTargetIds()), { when: ['list'] });
+  useAction('change-label', () => {
+    const ids = actionTargetIds();
+    const target = items.find((item) => item.id === ids[0]);
+    if (!target) return false;
+    document.dispatchEvent(new CustomEvent('mailagent:change-label', { detail: target.id }));
+    return true;
+  }, { when: ['list'] });
 
   const renderRow = (row: Row) => {
     if (row.type === 'group') {
@@ -464,8 +557,13 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
         onDelete={() => void applyAction(t('Deleted'), () => actions.remove.mutateAsync({ accountId: activeAccountId, ids: [row.item.id] }))}
         onToggleRead={() => void applyAction(row.item.unreadCount > 0 ? t('Mark read') : t('Mark unread'), () => actions.markRead.mutateAsync({ accountId: activeAccountId, ids: [row.item.id], read: row.item.unreadCount > 0 }))}
         onFlag={row.item.flagTargetId && !actions.toggleFlag.isPending ? () => void flagMessage(row.item) : undefined}
-        onCategorize={() => void applyAction(t('Categorized'), () => actions.categorize.mutateAsync({ accountId: activeAccountId, ids: [row.item.id], add: ['blue'] }))}
-        onAskAi={() => { setAgentOpen(true); }}
+        onCategorize={() => openCategoryPicker([row.item])}
+        onAskAi={() => {
+          setAgentOpen(true);
+          document.dispatchEvent(new CustomEvent('mailagent:agent-context', { detail: row.item.id }));
+        }}
+        onChangeLabel={(view) => void setLabel(row.item.id, view)}
+        onMarkDone={() => void markDone([row.item.id])}
       />
     );
   };
@@ -577,17 +675,33 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
           onArchive={() => void applyAction(t('Archived'), () => actions.archive.mutateAsync({ accountId: activeAccountId, ids: selectedInFolder }))}
           onDelete={() => void applyAction(t('Deleted'), () => actions.remove.mutateAsync({ accountId: activeAccountId, ids: selectedInFolder }))}
           onMove={(target) => void applyAction(t('Moved'), () => actions.move.mutateAsync({ accountId: activeAccountId, ids: selectedInFolder, folderId: target }))}
-          onCategorize={() => void applyAction(t('Categorized'), () => actions.categorize.mutateAsync({ accountId: activeAccountId, ids: selectedInFolder, add: ['red'] }))}
+          onCategorize={() => openCategoryPicker(items.filter((item) => selectedInFolder.includes(item.id)))}
+          onMarkDone={() => void markDone(selectedInFolder)}
           folderOptions={folderOptions}
         />
       ) : (
         <div className="flex shrink-0 items-center gap-2 px-3 pb-2 pt-1.5">
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-lg font-medium text-content-default-primary">
-              {isSearch ? t('Results for “{query}”', { query: search }) : folderLabel}
-            </h1>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h1 className="truncate text-lg font-medium text-content-default-primary">
+                {isSearch ? t('Results for “{query}”', { query: search }) : folderLabel}
+              </h1>
+              {smartView || category ? (
+                <span className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full bg-surface-default-secondary px-2 text-2xs text-content-default-secondary">
+                  {smartView ? t('Smart view') : t('Category')}
+                  <button
+                    type="button"
+                    aria-label={smartView ? t('Remove smart view') : t('Remove category filter')}
+                    onClick={() => navigate('/mail/f-inbox')}
+                    className="flex size-4 items-center justify-center rounded-full hover:bg-surface-hover"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </span>
+              ) : null}
+            </div>
             <div className="text-xs text-content-default-secondary">
-              {isSearch ? t('{count} messages', { count: number(total) }) : t('{count} messages', { count: number(total) })}
+              {t('{count} messages', { count: number(total) })}
               {isSearch ? <span className="ms-2">· {t('Local')}</span> : null}
             </div>
           </div>
@@ -615,6 +729,9 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
               className={cn('relative h-8 px-2 text-sm', focusedTab === tab ? 'font-medium text-content-default-primary' : 'text-content-default-secondary hover:text-content-default-primary')}
             >
               {t(tab === 'focused' ? 'Focused' : 'Other')}
+              {tab === 'other' && (otherUnread.data?.total ?? 0) > 0 ? (
+                <span className="ms-1 inline-block size-1.5 rounded-full bg-surface-brand-primary align-middle" aria-label={t('Unread in Other')} />
+              ) : null}
               {focusedTab === tab ? <span className="absolute inset-x-1 bottom-0 h-0.5 rounded-full bg-surface-brand-primary" /> : null}
             </button>
           ))}
@@ -667,6 +784,23 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
             </div>
           ) : activeFilterCount > 0 ? (
             <EmptyState icon={<Filter />} title={t('No messages match these filters.')} action={{ label: t('Clear filters'), onClick: () => setFilter({}) }} />
+          ) : smartView ? (
+            <EmptyState
+              icon={<Sparkles />}
+              title={
+                smartView === 'needs-reply'
+                  ? t('Nothing needs a reply.')
+                  : smartView === 'waiting-reply'
+                    ? t("You're not waiting on anyone.")
+                    : smartView === 'needs-action'
+                      ? t('Nothing needs action.')
+                      : smartView === 'fyi'
+                        ? t('No FYI mail.')
+                        : t('Nothing here yet.')
+              }
+            />
+          ) : category ? (
+            <EmptyState icon={<Tag />} title={t('No messages in {category}.', { category })} />
           ) : (
             <EmptyState icon={<Inbox />} title={folder?.kind === 'inbox' ? t('Your inbox is empty.') : t('No messages in {folder}.', { folder: folderLabel })} />
           )
@@ -712,6 +846,14 @@ export function MessageList({ folderId, width }: { folderId: string; width: numb
           </div>
         ) : null}
       </div>
+
+      <CategoryPicker
+        accountId={activeAccountId}
+        ids={categoryPicker.ids}
+        summaries={categoryPicker.summaries}
+        open={categoryPicker.open}
+        onOpenChange={(open) => setCategoryPicker((current) => ({ ...current, open }))}
+      />
 
       <Dialog open={moveOpen} onOpenChange={setMoveOpen}>
         <DialogContent width={420}>
@@ -787,6 +929,7 @@ function BulkToolbar({
   onDelete,
   onMove,
   onCategorize,
+  onMarkDone,
   folderOptions,
 }: {
   count: number;
@@ -797,6 +940,7 @@ function BulkToolbar({
   onDelete: () => void;
   onMove: (folderId: string) => void;
   onCategorize: () => void;
+  onMarkDone: () => void;
   folderOptions: { id: string; name: string }[];
 }) {
   const { t, number } = useI18n();
@@ -818,10 +962,12 @@ function BulkToolbar({
             {folderOptions.map((folder) => <DropdownMenuItem key={folder.id} onSelect={() => onMove(folder.id)}>{t(folder.name)}</DropdownMenuItem>)}
           </DropdownMenuContent>
         </DropdownMenu>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild><IconButton label={t('Categorize')} size="sm"><Tag /></IconButton></DropdownMenuTrigger>
-          <DropdownMenuContent align="start"><DropdownMenuItem onSelect={onCategorize}>{t('Finance')}</DropdownMenuItem><DropdownMenuItem onSelect={onCategorize}>{t('Project')}</DropdownMenuItem></DropdownMenuContent>
-        </DropdownMenu>
+        <Tooltip content={t('Categorize')}>
+          <IconButton label={t('Categorize')} size="sm" onClick={onCategorize}><Tag /></IconButton>
+        </Tooltip>
+        <Tooltip content={t('Mark as done')}>
+          <IconButton label={t('Mark as done')} size="sm" onClick={onMarkDone}><CheckCheck /></IconButton>
+        </Tooltip>
       </div>
     </div>
   );

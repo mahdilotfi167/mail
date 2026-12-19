@@ -146,7 +146,12 @@ impl ComposerDraft {
     pub fn validate_sender(&self, account_email: &str) -> Result<(), DraftError> {
         if self.kind == Some(DraftKind::ReplyAll)
             && (!valid_email(account_email)
-                || self.recipients().any(|recipient| recipient.email.trim().eq_ignore_ascii_case(account_email.trim())))
+                || self.recipients().any(|recipient| {
+                    recipient
+                        .email
+                        .trim()
+                        .eq_ignore_ascii_case(account_email.trim())
+                }))
         {
             return Err(DraftError::ReplyAllIncludesSender);
         }
@@ -162,7 +167,10 @@ impl ComposerDraft {
         self.validate_for_save()?;
         if let Some(id) = self.validated_id()? {
             let snapshot = self.load_existing(client, id).await?;
-            return self.update_draft(client, &snapshot, true).await.map(SavedDraft::from);
+            return self
+                .update_draft(client, &snapshot, true)
+                .await
+                .map(SavedDraft::from);
         }
 
         let created = UserMailbox::new(client)
@@ -238,11 +246,14 @@ impl ComposerDraft {
         // appends the original itself (including prior quoted history).
         let mut message = self.new_message();
         message.body = response_prefix(&self.body);
-        let staged = client.save_message_response(&source.item.id, kind, &message).await
+        let staged = client
+            .save_message_response(&source.item.id, kind, &message)
+            .await
             .map_err(|error| DraftError::write(DraftWriteStage::Save, error))?;
         // Even if CreateItem applied defaults, do not send them. Replace only
         // mismatched fields, never touch the generated quote, and verify again.
-        self.finish_response(client, &staged, &source, kind).await
+        self.finish_response(client, &staged, &source, kind)
+            .await
             .map_err(|error| DraftError::Staged(Box::new(error)))
     }
 
@@ -266,17 +277,34 @@ impl ComposerDraft {
         send_exact(client, &verified.item.id).await
     }
 
-    async fn load_existing(&self, client: &mut EwsClient, id: &str) -> Result<ComposeMessage, DraftError> {
-        let snapshot = client.get_compose_message(&ItemId::new(id)).await.map_err(DraftError::read)?;
-        if !ordinary_message(&snapshot) || snapshot.is_draft != Some(true) || snapshot.is_submitted != Some(false) {
+    async fn load_existing(
+        &self,
+        client: &mut EwsClient,
+        id: &str,
+    ) -> Result<ComposeMessage, DraftError> {
+        let snapshot = client
+            .get_compose_message(&ItemId::new(id))
+            .await
+            .map_err(DraftError::read)?;
+        if !ordinary_message(&snapshot)
+            || snapshot.is_draft != Some(true)
+            || snapshot.is_submitted != Some(false)
+        {
             return Err(DraftError::DraftNotMessage);
         }
         Ok(snapshot)
     }
 
-    async fn update_draft(&self, client: &mut EwsClient, snapshot: &ComposeMessage, edit_body: bool) -> Result<ItemId, DraftError> {
+    async fn update_draft(
+        &self,
+        client: &mut EwsClient,
+        snapshot: &ComposeMessage,
+        edit_body: bool,
+    ) -> Result<ItemId, DraftError> {
         match self.draft_changes(snapshot, edit_body) {
-            Some(change) => client.update_draft_at_revision(change).await
+            Some(change) => client
+                .update_draft_at_revision(change)
+                .await
                 .map_err(|error| DraftError::write(DraftWriteStage::Update, error)),
             None => Ok(snapshot.item.id.clone()),
         }
@@ -288,7 +316,14 @@ impl ComposerDraft {
         if item.subject.as_deref().unwrap_or_default() != self.subject {
             change.subject = Some(self.subject.clone());
         }
-        if edit_body && item.body.as_ref().map(|body| body.value.as_str()).unwrap_or_default() != self.body {
+        if edit_body
+            && item
+                .body
+                .as_ref()
+                .map(|body| body.value.as_str())
+                .unwrap_or_default()
+                != self.body
+        {
             change.body = Some(ItemBody::text(self.body.clone()));
         }
         if !recipients_match(&item.to, &self.to) {
@@ -300,10 +335,19 @@ impl ComposerDraft {
         if !recipients_match(&item.bcc, &self.bcc) {
             change.bcc = Some(self.bcc.iter().map(mailbox).collect());
         }
-        (change.subject.is_some() || change.body.is_some() || change.to.is_some() || change.cc.is_some() || change.bcc.is_some()).then_some(change)
+        (change.subject.is_some()
+            || change.body.is_some()
+            || change.to.is_some()
+            || change.cc.is_some()
+            || change.bcc.is_some())
+        .then_some(change)
     }
 
-    async fn verify_draft(&self, client: &mut EwsClient, revision: &ItemId) -> Result<ComposeMessage, DraftError> {
+    async fn verify_draft(
+        &self,
+        client: &mut EwsClient,
+        revision: &ItemId,
+    ) -> Result<ComposeMessage, DraftError> {
         let verified = self.load_existing(client, revision.as_str()).await?;
         self.check_verified(&verified, revision)?;
         Ok(verified)
@@ -319,7 +363,11 @@ impl ComposerDraft {
         Ok(())
     }
 
-    async fn send_verified(&self, client: &mut EwsClient, revision: ItemId) -> Result<SentMessage, DraftError> {
+    async fn send_verified(
+        &self,
+        client: &mut EwsClient,
+        revision: ItemId,
+    ) -> Result<SentMessage, DraftError> {
         self.verify_draft(client, &revision).await?;
         send_exact(client, &revision).await
     }
@@ -343,26 +391,46 @@ impl ComposerDraft {
         // A newly composed message has no Exchange ID. Match identical content
         // without storing any draft text or contact names in the write guard.
         let addresses = |contacts: &[Contact]| {
-            let mut list: Vec<_> = contacts.iter().map(|contact| normalize_email(&contact.email)).collect();
+            let mut list: Vec<_> = contacts
+                .iter()
+                .map(|contact| normalize_email(&contact.email))
+                .collect();
             list.sort();
             list
         };
         let identity = serde_json::json!([
-            self.subject, self.body.replace("\r\n", "\n"),
-            addresses(&self.to), addresses(&self.cc), addresses(&self.bcc),
+            self.subject,
+            self.body.replace("\r\n", "\n"),
+            addresses(&self.to),
+            addresses(&self.cc),
+            addresses(&self.bcc),
         ]);
-        format!("new:v1:{}", agent_api::sha256_hex(identity.to_string().as_bytes()))
+        format!(
+            "new:v1:{}",
+            agent_api::sha256_hex(identity.to_string().as_bytes())
+        )
     }
 }
 
 async fn send_exact(client: &mut EwsClient, draft: &ItemId) -> Result<SentMessage, DraftError> {
-    UserMailbox::new(client).send_draft(draft).await
+    UserMailbox::new(client)
+        .send_draft(draft)
+        .await
         .map_err(|error| DraftError::write(DraftWriteStage::Send, error))?;
-    Ok(SentMessage { message_id: Some(draft.id.clone()), change_key: None })
+    Ok(SentMessage {
+        message_id: Some(draft.id.clone()),
+        change_key: None,
+    })
 }
 
-fn validate_response_source(source: &ComposeMessage, kind: MessageResponseKind) -> Result<(), DraftError> {
-    if !ordinary_message(source) || source.is_draft != Some(false) || source.is_submitted != Some(false) {
+pub(crate) fn validate_response_source(
+    source: &ComposeMessage,
+    kind: MessageResponseKind,
+) -> Result<(), DraftError> {
+    if !ordinary_message(source)
+        || source.is_draft != Some(false)
+        || source.is_submitted != Some(false)
+    {
         return Err(DraftError::ResponseSourceUnavailable);
     }
     // The native quote is generated by Exchange. Until we can establish what
@@ -379,7 +447,10 @@ fn validate_response_source(source: &ComposeMessage, kind: MessageResponseKind) 
     Ok(())
 }
 
-fn verify_native_response(draft: &ComposeMessage, original: &ComposeMessage) -> Result<(), DraftError> {
+fn verify_native_response(
+    draft: &ComposeMessage,
+    original: &ComposeMessage,
+) -> Result<(), DraftError> {
     if !draft.responds_to(original) {
         return Err(DraftError::ResponseThreadUnconfirmed);
     }
@@ -387,7 +458,12 @@ fn verify_native_response(draft: &ComposeMessage, original: &ComposeMessage) -> 
     // and conventional plaintext quote markers, but never accept just the
     // user's new draft text in lieu of a quote.
     let text = |message: &ComposeMessage| {
-        message.item.body.as_ref().map(|body| quote_text(&body.value)).unwrap_or_default()
+        message
+            .item
+            .body
+            .as_ref()
+            .map(|body| quote_text(&body.value))
+            .unwrap_or_default()
     };
     let original_text = text(original);
     if !original_text.is_empty() && !text(draft).contains(&original_text) {
@@ -397,12 +473,19 @@ fn verify_native_response(draft: &ComposeMessage, original: &ComposeMessage) -> 
 }
 
 fn quote_text(text: &str) -> String {
-    text.lines().flat_map(|line| line.trim_start().trim_start_matches('>').split_whitespace()).collect::<Vec<_>>().join(" ")
+    text.lines()
+        .flat_map(|line| line.trim_start().trim_start_matches('>').split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn ordinary_message(message: &ComposeMessage) -> bool {
     message.item.kind == ItemKind::Message
-        && message.item.item_class.as_deref().is_some_and(|class| class.eq_ignore_ascii_case("IPM.Note"))
+        && message
+            .item
+            .item_class
+            .as_deref()
+            .is_some_and(|class| class.eq_ignore_ascii_case("IPM.Note"))
         && message.item.meeting.is_none()
 }
 
@@ -414,14 +497,20 @@ fn require_attachment_free(message: &ComposeMessage) -> Result<(), DraftError> {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_DRAFT_ID_LEN
-        && !id.chars().any(|character| character.is_control() || character.is_whitespace())
+    !id.is_empty()
+        && id.len() <= MAX_DRAFT_ID_LEN
+        && !id
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
 }
 
 fn response_prefix(text: &str) -> ItemBody {
     // NewBodyContent in HTML doesn't convert the original to plain text. The
     // editor is plain text: escape every user character before adding breaks.
-    let escaped = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let escaped = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
     ItemBody::html(escaped.replace("\r\n", "\n").replace(['\r', '\n'], "<br>"))
 }
 
@@ -454,7 +543,10 @@ impl From<ChangedItem> for SavedDraft {
 
 impl From<ItemId> for SavedDraft {
     fn from(id: ItemId) -> Self {
-        Self { draft_id: id.id, change_key: id.change_key.map(|key| key.0) }
+        Self {
+            draft_id: id.id,
+            change_key: id.change_key.map(|key| key.0),
+        }
     }
 }
 
@@ -472,7 +564,11 @@ pub struct SentMessage {
 /// A lost or invalid IPC reply is also unknown to the caller. Only a tagged
 /// confirmation may close the editor; only rejection permits trying again.
 #[derive(Debug, Serialize)]
-#[serde(tag = "status", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
 pub(crate) enum SendOutcome {
     Confirmed {
         message_id: Option<String>,
@@ -481,23 +577,35 @@ pub(crate) enum SendOutcome {
         #[serde(skip_serializing_if = "Option::is_none")]
         receipt: Option<String>,
     },
-    Rejected { error: String },
-    Unknown { error: String },
+    Rejected {
+        error: String,
+    },
+    Unknown {
+        error: String,
+    },
     /// No send occurred, but an already staged response or a local safety
     /// interlock prevents a repeat.
-    Blocked { error: String },
+    Blocked {
+        error: String,
+    },
 }
 
 impl SendOutcome {
     pub(crate) fn rejected(error: impl ToString) -> Self {
-        Self::Rejected { error: error.to_string() }
+        Self::Rejected {
+            error: error.to_string(),
+        }
     }
 
     pub(crate) fn from_draft_error(error: DraftError) -> Self {
         if error.may_have_succeeded() {
-            Self::Unknown { error: error.to_string() }
+            Self::Unknown {
+                error: error.to_string(),
+            }
         } else if error.requires_response_recovery() {
-            Self::Blocked { error: error.to_string() }
+            Self::Blocked {
+                error: error.to_string(),
+            }
         } else {
             Self::rejected(error)
         }
@@ -560,9 +668,13 @@ pub enum DraftError {
 impl DraftError {
     fn write(stage: DraftWriteStage, error: MailError) -> Self {
         let mut failure = WriteFailure::from(&error);
-        failure.may_have_succeeded |= matches!(error,
-            MailError::NotUtf8 | MailError::Xml(_) | MailError::Missing(_)
-            | MailError::InvalidResponse(_) | MailError::SoapFault { .. }
+        failure.may_have_succeeded |= matches!(
+            error,
+            MailError::NotUtf8
+                | MailError::Xml(_)
+                | MailError::Missing(_)
+                | MailError::InvalidResponse(_)
+                | MailError::SoapFault { .. }
         ) || matches!(error, MailError::HttpStatus { status, .. } if !matches!(status, 401 | 403 | 440)
         ) || matches!(&error, MailError::Ews { response_class, code, .. }
             if response_class != "Error" || matches!(code.as_str(),
@@ -617,7 +729,14 @@ impl DraftError {
     }
 
     pub fn requires_response_recovery(&self) -> bool {
-        matches!(self, Self::Staged(_) | Self::Ambiguous { stage: DraftWriteStage::Save, .. })
+        matches!(
+            self,
+            Self::Staged(_)
+                | Self::Ambiguous {
+                    stage: DraftWriteStage::Save,
+                    ..
+                }
+        )
     }
 }
 
@@ -665,7 +784,11 @@ impl std::error::Error for DraftError {}
 
 fn valid_email(value: &str) -> bool {
     let value = value.trim();
-    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';' | ':' | '"')) {
+    if value.is_empty()
+        || value.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';' | ':' | '"')
+        })
+    {
         return false;
     }
     let Some((local, domain)) = value.split_once('@') else {
@@ -676,16 +799,20 @@ fn valid_email(value: &str) -> bool {
 
 fn recipients_match(mailboxes: &[Mailbox], contacts: &[Contact]) -> bool {
     if mailboxes.iter().any(|mailbox| {
-        mailbox.address.as_deref().is_none_or(|address| !valid_email(address))
-            || mailbox.routing_type.as_deref().is_some_and(|kind| !kind.eq_ignore_ascii_case("SMTP"))
+        mailbox
+            .address
+            .as_deref()
+            .is_none_or(|address| !valid_email(address))
+            || mailbox
+                .routing_type
+                .as_deref()
+                .is_some_and(|kind| !kind.eq_ignore_ascii_case("SMTP"))
     }) {
         return false;
     }
     let mut current: Vec<String> = mailboxes
         .iter()
-        .map(|mailbox| {
-            normalize_email(mailbox.address.as_deref().unwrap_or_default())
-        })
+        .map(|mailbox| normalize_email(mailbox.address.as_deref().unwrap_or_default()))
         .collect();
     let mut wanted: Vec<String> = contacts
         .iter()
@@ -936,20 +1063,38 @@ mod tests {
             parse(reply.clone()).unwrap().validate_for_send(),
             Err(DraftError::ResponseTargetInvalid)
         ));
-        for (ui, kind) in [("reply", MessageResponseKind::Reply), ("reply-all", MessageResponseKind::ReplyAll), ("forward", MessageResponseKind::Forward)] {
+        for (ui, kind) in [
+            ("reply", MessageResponseKind::Reply),
+            ("reply-all", MessageResponseKind::ReplyAll),
+            ("forward", MessageResponseKind::Forward),
+        ] {
             reply["kind"] = json!(ui);
             let parsed = parse(reply.clone()).unwrap();
             assert_eq!(parsed.response_target().unwrap(), Some((kind, "message-1")));
             assert!(parsed.validate_for_send().is_ok());
-            assert!(matches!(parsed.validate_for_save(), Err(DraftError::ResponseSaveUnsupported)));
+            assert!(matches!(
+                parsed.validate_for_save(),
+                Err(DraftError::ResponseSaveUnsupported)
+            ));
         }
-        for id in [json!(null), json!(""), json!("message 1"), json!("message\n1")] {
+        for id in [
+            json!(null),
+            json!(""),
+            json!("message 1"),
+            json!("message\n1"),
+        ] {
             reply["replyTo"] = id;
-            assert!(matches!(parse(reply.clone()).unwrap().validate_for_send(), Err(DraftError::ResponseTargetInvalid)));
+            assert!(matches!(
+                parse(reply.clone()).unwrap().validate_for_send(),
+                Err(DraftError::ResponseTargetInvalid)
+            ));
         }
         reply["replyTo"] = json!("message-1");
         reply["id"] = json!("draft-1");
-        assert!(matches!(parse(reply).unwrap().validate_for_send(), Err(DraftError::ResponseTargetInvalid)));
+        assert!(matches!(
+            parse(reply).unwrap().validate_for_send(),
+            Err(DraftError::ResponseTargetInvalid)
+        ));
     }
 
     #[test]
@@ -959,24 +1104,41 @@ mod tests {
         reply["replyTo"] = json!("message-1");
         let parsed = parse(reply).unwrap();
         assert!(parsed.validate_sender("owner@example.com").is_ok());
-        assert!(matches!(parsed.validate_sender(" A@EXAMPLE.COM "), Err(DraftError::ReplyAllIncludesSender)));
+        assert!(matches!(
+            parsed.validate_sender(" A@EXAMPLE.COM "),
+            Err(DraftError::ReplyAllIncludesSender)
+        ));
         assert_eq!(parsed.to[0].email, "a@example.com");
     }
 
     fn compose_message() -> ComposeMessage {
         let xml = r#"<Message><ItemId Id="source-1" ChangeKey="rev-1"/><ItemClass>IPM.Note</ItemClass><HasAttachments>false</HasAttachments><Subject>Hello</Subject><Body BodyType="Text">original quote</Body><ToRecipients><Mailbox><EmailAddress>a@example.com</EmailAddress></Mailbox></ToRecipients></Message>"#;
         let parsed = mail_agent_ews::xml::parse_response(xml.as_bytes(), 8192).unwrap();
-        ComposeMessage { item: mail_agent_ews::response::parse_item(&parsed.root).unwrap(), is_draft: Some(false), is_submitted: Some(false), conversation_index: None, internet_message_id: Some("<original@example.test>".into()), in_reply_to: None }
+        ComposeMessage {
+            item: mail_agent_ews::response::parse_item(&parsed.root).unwrap(),
+            is_draft: Some(false),
+            is_submitted: Some(false),
+            conversation_index: None,
+            internet_message_id: Some("<original@example.test>".into()),
+            in_reply_to: None,
+        }
     }
 
     #[test]
     fn response_sources_reject_drafts_submitted_mail_nonmail_bcc_and_forward_attachments() {
         let mut source = compose_message();
-        for kind in [MessageResponseKind::Reply, MessageResponseKind::ReplyAll, MessageResponseKind::Forward] {
+        for kind in [
+            MessageResponseKind::Reply,
+            MessageResponseKind::ReplyAll,
+            MessageResponseKind::Forward,
+        ] {
             assert!(validate_response_source(&source, kind).is_ok());
         }
         source.is_draft = Some(true);
-        assert!(matches!(validate_response_source(&source, MessageResponseKind::Reply), Err(DraftError::ResponseSourceUnavailable)));
+        assert!(matches!(
+            validate_response_source(&source, MessageResponseKind::Reply),
+            Err(DraftError::ResponseSourceUnavailable)
+        ));
         source.is_draft = Some(false);
         source.is_submitted = Some(true);
         assert!(validate_response_source(&source, MessageResponseKind::Reply).is_err());
@@ -987,11 +1149,17 @@ mod tests {
         assert!(validate_response_source(&source, MessageResponseKind::Forward).is_err());
         source.item.kind = ItemKind::Message;
         source.item.bcc.push(Mailbox::new("hidden@example.com"));
-        assert!(matches!(validate_response_source(&source, MessageResponseKind::ReplyAll), Err(DraftError::ResponseSourceHasBcc)));
+        assert!(matches!(
+            validate_response_source(&source, MessageResponseKind::ReplyAll),
+            Err(DraftError::ResponseSourceHasBcc)
+        ));
         source.item.bcc.clear();
         for value in [Some(true), None] {
             source.item.has_attachments = value;
-            assert!(matches!(validate_response_source(&source, MessageResponseKind::Forward), Err(DraftError::ForwardAttachmentsUnsupported)));
+            assert!(matches!(
+                validate_response_source(&source, MessageResponseKind::Forward),
+                Err(DraftError::ForwardAttachmentsUnsupported)
+            ));
         }
     }
 
@@ -1008,12 +1176,21 @@ mod tests {
         let changes = draft.draft_changes(&staged, false).unwrap();
         assert_eq!(changes.bcc, Some(Vec::new()));
         assert!(changes.body.is_none(), "do not erase the native quote");
-        assert!(matches!(draft.check_verified(&staged, &revision), Err(DraftError::DraftFieldsUnconfirmed)));
+        assert!(matches!(
+            draft.check_verified(&staged, &revision),
+            Err(DraftError::DraftFieldsUnconfirmed)
+        ));
 
         staged.item.bcc.clear();
         staged.item.cc = std::mem::take(&mut staged.item.to);
-        assert!(matches!(draft.check_verified(&staged, &revision), Err(DraftError::DraftFieldsUnconfirmed)));
-        assert!(matches!(draft.check_verified(&staged, &ItemId::with_change_key(revision.id, "other")), Err(DraftError::DraftRevisionChanged)));
+        assert!(matches!(
+            draft.check_verified(&staged, &revision),
+            Err(DraftError::DraftFieldsUnconfirmed)
+        ));
+        assert!(matches!(
+            draft.check_verified(&staged, &ItemId::with_change_key(revision.id, "other")),
+            Err(DraftError::DraftRevisionChanged)
+        ));
     }
 
     #[test]
@@ -1021,11 +1198,17 @@ mod tests {
         let mut original = compose_message();
         let mut staged = original.clone();
         staged.item.id = ItemId::with_change_key("draft", "v1");
-        assert!(matches!(verify_native_response(&staged, &original), Err(DraftError::ResponseThreadUnconfirmed)));
+        assert!(matches!(
+            verify_native_response(&staged, &original),
+            Err(DraftError::ResponseThreadUnconfirmed)
+        ));
         staged.in_reply_to.clone_from(&original.internet_message_id);
         assert!(verify_native_response(&staged, &original).is_ok());
         staged.item.body = Some(ItemBody::text("new body but no quote"));
-        assert!(matches!(verify_native_response(&staged, &original), Err(DraftError::ResponseQuoteUnconfirmed)));
+        assert!(matches!(
+            verify_native_response(&staged, &original),
+            Err(DraftError::ResponseQuoteUnconfirmed)
+        ));
         staged.item.body = Some(ItemBody::text("New body\n\n> original\n> quote"));
         assert!(verify_native_response(&staged, &original).is_ok());
 
@@ -1040,12 +1223,18 @@ mod tests {
         staged.conversation_index = Some(child);
         assert!(!staged.responds_to(&original));
         original.conversation_index = None;
-        assert!(matches!(validate_response_source(&original, MessageResponseKind::Reply), Err(DraftError::ResponseThreadUnconfirmed)));
+        assert!(matches!(
+            validate_response_source(&original, MessageResponseKind::Reply),
+            Err(DraftError::ResponseThreadUnconfirmed)
+        ));
     }
 
     #[test]
     fn response_prefix_is_plain_user_input_with_safe_html_line_breaks() {
-        assert_eq!(response_prefix("سلام & <b>\r\nnext").value, "سلام &amp; &lt;b&gt;<br>next");
+        assert_eq!(
+            response_prefix("سلام & <b>\r\nnext").value,
+            "سلام &amp; &lt;b&gt;<br>next"
+        );
     }
 
     #[test]
@@ -1062,21 +1251,49 @@ mod tests {
 
     #[test]
     fn send_outcome_wire_contract_distinguishes_the_write_status() {
-        let rejected = DraftError::write(DraftWriteStage::Send, MailError::Ews {
-            code: "ErrorInvalidRecipients".into(), response_class: "Error".into(),
-            message: "any locale".into(), backoff_ms: None,
-        });
+        let rejected = DraftError::write(
+            DraftWriteStage::Send,
+            MailError::Ews {
+                code: "ErrorInvalidRecipients".into(),
+                response_class: "Error".into(),
+                message: "any locale".into(),
+                backoff_ms: None,
+            },
+        );
         let wire = |error| serde_json::to_value(SendOutcome::from_draft_error(error)).unwrap();
         assert_eq!(wire(rejected)["status"], "rejected");
-        for stage in [DraftWriteStage::Save, DraftWriteStage::Update, DraftWriteStage::Send] {
-            for error in [MailError::Missing("ResponseMessages"), MailError::Transport("timeout".into()), MailError::HttpStatus { status: 502, message: "gateway".into() }] {
+        for stage in [
+            DraftWriteStage::Save,
+            DraftWriteStage::Update,
+            DraftWriteStage::Send,
+        ] {
+            for error in [
+                MailError::Missing("ResponseMessages"),
+                MailError::Transport("timeout".into()),
+                MailError::HttpStatus {
+                    status: 502,
+                    message: "gateway".into(),
+                },
+            ] {
                 assert_eq!(wire(DraftError::write(stage, error))["status"], "unknown");
             }
         }
-        assert_eq!(wire(DraftError::Staged(Box::new(DraftError::DraftFieldsUnconfirmed)))["status"], "blocked");
-        assert_eq!(serde_json::to_value(SendOutcome::Confirmed {
-            message_id: None, receipt: Some("opaque".into()), undo_seconds: 0, needs_reconcile: true,
-        }).unwrap(), json!({"status":"confirmed", "messageId":null, "receipt":"opaque", "undoSeconds":0, "needsReconcile":true}));
+        assert_eq!(
+            wire(DraftError::Staged(Box::new(
+                DraftError::DraftFieldsUnconfirmed
+            )))["status"],
+            "blocked"
+        );
+        assert_eq!(
+            serde_json::to_value(SendOutcome::Confirmed {
+                message_id: None,
+                receipt: Some("opaque".into()),
+                undo_seconds: 0,
+                needs_reconcile: true,
+            })
+            .unwrap(),
+            json!({"status":"confirmed", "messageId":null, "receipt":"opaque", "undoSeconds":0, "needsReconcile":true})
+        );
     }
 
     #[test]

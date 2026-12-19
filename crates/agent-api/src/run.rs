@@ -109,6 +109,9 @@ pub struct TurnInput {
     pub text: String,
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
+    /// Attached context snapshot stored on the user message (D14).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<crate::message::ContextPart>,
 }
 
 impl TurnInput {
@@ -116,6 +119,7 @@ impl TurnInput {
         Self {
             text: text.into(),
             metadata: BTreeMap::new(),
+            context: None,
         }
     }
 }

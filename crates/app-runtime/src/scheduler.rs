@@ -154,6 +154,8 @@ pub enum SyncEvent {
         scope: SyncRequest,
         changed_folders: Vec<String>,
         new_unread: Vec<NewMailRef>,
+        #[serde(default)]
+        new_items: Vec<NewMailRef>,
     },
     Failed {
         scope: SyncRequest,
@@ -180,6 +182,7 @@ pub struct SyncReport {
     pub scope: SyncRequest,
     pub changed_folders: Vec<String>,
     pub new_unread: Vec<NewMailRef>,
+    pub new_items: Vec<NewMailRef>,
     pub upserted_items: u32,
     pub deleted_items: u32,
     /// Present when some folders failed in an `All` sync. The successful part
@@ -685,6 +688,15 @@ async fn run(
         };
 
         finish_waiters(waiters, &result);
+        // An All sync already covered the Inbox. Requests that arrived while
+        // it ran (for example the stream's reconnect safety net) share its
+        // result instead of immediately starting a second run.
+        if scope == SyncRequest::All
+            && result.is_ok()
+            && let Some(inbox_waiters) = pending.inbox.take()
+        {
+            finish_waiters(inbox_waiters, &result);
+        }
         if scope == SyncRequest::All {
             *last_all
                 .lock()
@@ -950,6 +962,7 @@ async fn run_sync(
                     scope: report.scope.clone(),
                     changed_folders: report.changed_folders.clone(),
                     new_unread: report.new_unread.clone(),
+                    new_items: report.new_items.clone(),
                 },
             );
             if let Some(failure) = &report.failure {
@@ -1141,8 +1154,24 @@ async fn perform_sync(
 ) -> Result<SyncReport, SyncFailure> {
     let started = Instant::now();
     let mut client = mailbox.client.lock().await;
+    let sent_id = mailbox
+        .store
+        .list_folders()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|folder| {
+            folder.id.eq_ignore_ascii_case("sentitems")
+                || folder.display_name.eq_ignore_ascii_case("sent items")
+                || folder.display_name.eq_ignore_ascii_case("sent")
+        })
+        .map(|folder| folder.id);
+    let mut new_item_folders = vec![mailbox.inbox_id.clone()];
+    if let Some(sent_id) = sent_id {
+        new_item_folders.push(sent_id);
+    }
     let mut engine = SyncEngine::new(&mut client, &mailbox.store)
-        .with_new_mail_filter(mailbox.inbox_id.as_str(), mailbox.email.as_str());
+        .with_new_mail_filter(mailbox.inbox_id.as_str(), mailbox.email.as_str())
+        .with_new_item_folders(new_item_folders);
     let result = match scope {
         SyncRequest::Inbox => engine
             .sync_folder(&mailbox.inbox_id)
@@ -1180,6 +1209,7 @@ fn report_from_summary(
         scope,
         changed_folders,
         new_unread: summary.new_unread,
+        new_items: summary.new_items,
         upserted_items: summary.upserted_items,
         deleted_items: summary.deleted_items,
         failure: None,
@@ -1190,8 +1220,10 @@ fn report_from_summary(
 fn report_from_all(summary: SyncAllSummary, started: Instant) -> SyncReport {
     let mut changed_folders = Vec::new();
     let mut new_unread = Vec::new();
+    let mut new_items = Vec::new();
     let mut seen_folders = HashSet::new();
     let mut seen_items = HashSet::new();
+    let mut seen_new_items = HashSet::new();
     let mut failure = None;
 
     if summary.hierarchy.total_changes() > 0 || summary.hierarchy.restarted_from_invalid_state {
@@ -1212,6 +1244,11 @@ fn report_from_all(summary: SyncAllSummary, started: Instant) -> SyncReport {
                         new_unread.push(mail.clone());
                     }
                 }
+                for mail in &folder_summary.new_items {
+                    if seen_new_items.insert(mail.item_id.clone()) {
+                        new_items.push(mail.clone());
+                    }
+                }
             }
             Err(error) => {
                 if failure.is_none() {
@@ -1225,6 +1262,7 @@ fn report_from_all(summary: SyncAllSummary, started: Instant) -> SyncReport {
         scope: SyncRequest::All,
         changed_folders,
         new_unread,
+        new_items,
         upserted_items: summary
             .folders
             .iter()

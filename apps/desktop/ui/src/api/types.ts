@@ -59,10 +59,32 @@ export interface Folder {
   pinned?: boolean;
 }
 
-export interface Category {
-  id: Id;
+export interface CategoryTag {
   name: string;
   color: CategoryColor;
+}
+
+export interface CategoryDef {
+  name: string;
+  color: CategoryColor;
+  description: string;
+  aiEnabled: boolean;
+  count: number;
+  source: 'exchange' | 'local';
+}
+
+export interface UncataloguedCategory {
+  name: string;
+  count: number;
+}
+
+/** @deprecated replaced by CategoryDef */
+export type Category = CategoryDef;
+
+export interface CategoryListResponse {
+  categories: CategoryDef[];
+  uncatalogued: UncataloguedCategory[];
+  source: 'exchange' | 'local';
 }
 
 export interface Contact {
@@ -117,10 +139,99 @@ export interface QuotedMessage {
 
 export type TriageLabel =
   | 'needs-reply'
+  | 'waiting-reply'
+  | 'needs-action'
   | 'fyi'
   | 'newsletter'
   | 'notification'
+  | 'done'
   | 'vip';
+
+export type TriageActionKind =
+  | 'draft_reply'
+  | 'draft_followup'
+  | 'create_event'
+  | 'summarize'
+  | 'translate'
+  | 'ask_about_attachment'
+  | 'find_related'
+  | 'create_rule';
+
+export interface TriageCategory {
+  name: string;
+  color: CategoryColor;
+  state: 'suggested' | 'applied';
+}
+
+export interface TriageAction {
+  id: string;
+  kind: TriageActionKind;
+  hint?: string;
+}
+
+export interface TriageResult {
+  conversationId: Id;
+  status: 'ready' | 'pending' | 'stale' | 'failed' | 'off';
+  view?: TriageLabel;
+  viewSource?: 'ai' | 'user';
+  reason?: string;
+  summary?: string;
+  summaryState?: 'present' | 'skipped' | 'missing';
+  actionNeeded?: string;
+  categories: TriageCategory[];
+  actions: TriageAction[];
+  overdue?: boolean;
+  waitingDays?: number;
+  done?: boolean;
+  updatedAt?: Iso;
+  model?: string;
+  errorKind?: 'auth' | 'rate' | 'timeout' | 'invalid' | 'other';
+}
+
+export interface TriageModelInfo {
+  provider: string;
+  model: string;
+  host?: string;
+  local: boolean;
+}
+
+export interface TriageStatus {
+  state: 'off' | 'on' | 'unavailable';
+  model?: TriageModelInfo;
+  unavailableReason?: 'provider-removed' | 'signed-out' | 'model-missing';
+  paused: boolean;
+  queued: number;
+  running: boolean;
+  today: {
+    calls: number;
+    failures: number;
+    inputTokens: number;
+    outputTokens: number;
+    costMicros?: number;
+    cap: number;
+  };
+  lastError?: string;
+  capReachedUntil?: Iso;
+}
+
+export interface InboxRuleSummary {
+  id: Id;
+  displayName: string;
+  priority?: number;
+  enabled: boolean;
+  conditionsSummary?: string;
+  actionsSummary?: string;
+}
+
+export interface InboxRulesResponse {
+  rules: InboxRuleSummary[];
+}
+
+export interface InboxRuleMutationResponse {
+  updated: number;
+  rules?: InboxRuleSummary[];
+  needsReconcile: boolean;
+}
 
 export interface ConversationSummary {
   id: Id;
@@ -136,10 +247,12 @@ export interface ConversationSummary {
   flagged: boolean;
   flagTargetId?: Id;
   categories: CategoryColor[];
+  categoryTags?: CategoryTag[];
   importance: 'normal' | 'high' | 'low';
   draft?: boolean;
   meeting?: boolean;
   aiTriage?: TriageLabel;
+  aiSummary?: string;
 }
 
 export interface MailBody {
@@ -198,6 +311,7 @@ export interface MailMessage {
   unread: boolean;
   flagged: boolean;
   categories: CategoryColor[];
+  categoryTags?: CategoryTag[];
   importance: 'normal' | 'high' | 'low';
   body: MailBody;
   content: MailContent;
@@ -342,6 +456,23 @@ export interface Settings {
   defaultModel?: string;
   shortcutScheme?: 'standard' | 'outlook';
   singleKeyShortcuts?: boolean;
+  triageSummaryLanguage?: 'ui' | 'thread';
+  triageApplyCategories?: 'suggest' | 'auto';
+  triageWaitingDays?: number;
+  triageMaxAgeDays?: number;
+  triageDailyCap?: number;
+  triageRowSummary?: boolean;
+  triagePaused?: boolean;
+  triageShowAllLabels?: boolean;
+  agentAutoContext?: 'open-and-selected' | 'open' | 'off';
+  triageModel?: TriageModelConfig | null;
+}
+
+export interface TriageModelConfig {
+  provider: string;
+  model: string;
+  contextWindow?: number;
+  consentHost: string;
 }
 
 export interface ToolLine {
@@ -355,11 +486,50 @@ export interface ToolLine {
   error?: string;
 }
 
+export type ContextKind = 'conversation' | 'message' | 'person' | 'event' | 'attachment';
+
+export interface ContextRef {
+  kind: ContextKind;
+  id: string;
+  origin?: 'auto-open' | 'auto-selection' | 'manual' | 'triage';
+}
+
+export interface AgentSendOrigin {
+  type: 'triage';
+  conversationId: string;
+  actionId: string;
+  kind: TriageActionKind;
+  hint?: string;
+}
+
+export interface AgentSendContext {
+  items: ContextRef[];
+  origin?: AgentSendOrigin;
+  /** Legacy alias kept while the UI migrates to items. */
+  messageIds?: Id[];
+}
+
+export interface ContextChip {
+  ref: string;
+  kind: ContextKind;
+  label: string;
+  sublabel?: string;
+  state: 'attached' | 'truncated' | 'unavailable';
+  tokens?: number;
+}
+
+export type RefInfo =
+  | { kind: 'mail'; conversationId: Id; itemId?: Id; subject: string; from: Contact; receivedAt: Iso }
+  | { kind: 'person'; name: string; email: string; title?: string; company?: string }
+  | { kind: 'event'; eventId: Id; calendarId: Id; title: string; start: Iso; end: Iso; location?: string }
+  | { kind: 'draft'; itemId: Id; subject: string };
+
 export type AgentPart =
   | { type: 'text'; text: string }
   | { type: 'reasoning'; text: string; durationMs: number }
   | { type: 'tool'; tool: ToolLine }
-  | { type: 'approval'; approvalId: Id };
+  | { type: 'approval'; approvalId: Id }
+  | { type: 'context'; items: ContextChip[] };
 
 export interface AgentMessage {
   id: Id;
@@ -383,6 +553,7 @@ export interface AgentThread {
   title: string;
   updatedAt: Iso;
   messages: AgentMessage[];
+  refs?: Record<string, RefInfo>;
   usage?: AgentUsage;
 }
 
@@ -467,7 +638,9 @@ export interface OnboardingState {
 export interface BootstrapResponse {
   accounts: Account[];
   folders: Folder[];
-  categories: Category[];
+  categories: CategoryDef[];
+  smartViewCounts?: Partial<Record<TriageLabel, number>>;
+  triageStatus?: TriageStatus;
   calendars: Calendar[];
   settings: Settings;
   sync: SyncState;
@@ -494,13 +667,15 @@ export type MailRequest =
   | {
       op: 'list_conversations';
       accountId: Id;
-      folderId: Id;
+      folderId?: Id;
       offset?: number;
       limit?: number;
       filter?: ConversationFilter;
       sort?: ConversationSort;
       query?: string;
-      focused?: 'focused' | 'other';
+      focused?: 'focused' | 'other' | boolean;
+      smartView?: TriageLabel;
+      category?: string;
     }
   | { op: 'get_conversation'; accountId: Id; conversationId: Id }
   | { op: 'get_message'; accountId: Id; messageId: Id }
@@ -517,9 +692,44 @@ export type MailRequest =
       op: 'categorize_messages';
       accountId: Id;
       ids: Id[];
-      add?: CategoryColor[];
-      remove?: CategoryColor[];
+      add?: string[];
+      remove?: string[];
+      source?: 'user' | 'triage-accept';
     }
+  | { op: 'list_categories'; accountId: Id }
+  | {
+      op: 'save_category';
+      accountId: Id;
+      name: string;
+      color: CategoryColor;
+      description?: string;
+      aiEnabled?: boolean;
+    }
+  | { op: 'delete_category'; accountId: Id; name: string }
+  | { op: 'triage_status' }
+  | {
+      op: 'triage_set_model';
+      provider: string | null;
+      model?: string;
+      contextWindow?: number;
+      consentHost?: string;
+    }
+  | { op: 'triage_run'; accountId: Id; conversationId: Id; forceSummary?: boolean }
+  | { op: 'triage_set_view'; conversationId: Id; view: TriageLabel | null }
+  | { op: 'triage_mark_done'; conversationId: Id; done: boolean }
+  | { op: 'triage_category'; conversationId: Id; name: string; decision: 'accept' | 'dismiss' }
+  | { op: 'triage_backfill_estimate'; days: 3 | 14 }
+  | { op: 'triage_backfill'; days: 3 | 14 }
+  | { op: 'triage_clear'; accountId: Id }
+  | { op: 'resolve_refs'; accountId: Id; refs: { kind: ContextKind; id: string }[] }
+  | { op: 'list_inbox_rules'; accountId: Id }
+  | {
+      op: 'create_inbox_rule';
+      accountId: Id;
+      rule: { displayName: string; priority: number; fromContains?: string; moveToFolder?: string; markAsRead?: boolean };
+    }
+  | { op: 'set_inbox_rule_enabled'; accountId: Id; id: Id; enabled: boolean }
+  | { op: 'delete_inbox_rule'; accountId: Id; id: Id }
   | { op: 'search'; accountId: Id; query: string; limit?: number; server?: boolean }
   | { op: 'resolve_recipients'; query: string }
   | { op: 'list_people'; query?: string }
@@ -542,7 +752,7 @@ export type MailRequest =
       op: 'agent_send';
       threadId?: Id;
       text: string;
-      context?: { messageIds?: Id[] };
+      context?: AgentSendContext;
     }
   | { op: 'agent_new_thread' }
   | { op: 'agent_stop'; threadId: Id }
@@ -577,7 +787,16 @@ export type MailRequest =
   | { op: 'provider_auth_open'; kind: ProviderKind }
   | { op: 'provider_auth_cancel'; kind: ProviderKind }
   | { op: 'onboarding_complete'; provider?: Id }
-  | { op: 'simulate'; state: { offline?: boolean; banners?: Banner[]; sync?: SyncState } };
+  | {
+      op: 'simulate';
+      state: {
+        offline?: boolean;
+        banners?: Banner[];
+        sync?: SyncState;
+        triage?: 'off' | 'on' | 'unavailable' | 'cap';
+        categorySource?: 'exchange' | 'local';
+      };
+    };
 
 export interface ComposerDraft {
   accountId: Id;
@@ -600,6 +819,18 @@ export interface ListConversationsResponse {
 export interface GetConversationResponse {
   summary: ConversationSummary;
   messages: MailMessage[];
+  triage?: TriageResult;
+}
+
+export interface ResolveRefsResponse {
+  items: {
+    kind: ContextKind;
+    id: string;
+    exists: boolean;
+    folderId?: Id;
+    conversationId?: Id;
+    label: string;
+  }[];
 }
 export interface GetMessageResponse {
   message: MailMessage;
@@ -715,6 +946,23 @@ export interface MailResponseMap {
   rename_folder: FolderWriteResponse;
   delete_folder: FolderWriteResponse;
   categorize_messages: WriteResponse;
+  list_categories: CategoryListResponse;
+  save_category: { category: CategoryDef };
+  delete_category: { deleted: boolean };
+  triage_status: TriageStatus;
+  triage_set_model: { status: TriageStatus };
+  triage_run: { queued: true };
+  triage_set_view: { triage: TriageResult };
+  triage_mark_done: { triage: TriageResult };
+  triage_category: { triage: TriageResult; updated?: number };
+  triage_backfill_estimate: { conversations: number };
+  triage_backfill: { queued: number };
+  triage_clear: { cleared: number };
+  resolve_refs: ResolveRefsResponse;
+  list_inbox_rules: InboxRulesResponse;
+  create_inbox_rule: InboxRuleMutationResponse;
+  set_inbox_rule_enabled: InboxRuleMutationResponse;
+  delete_inbox_rule: InboxRuleMutationResponse;
   search: SearchResponse;
   resolve_recipients: PeopleResponse;
   list_people: PeopleResponse;

@@ -10,7 +10,8 @@ import type {
   Banner,
   Calendar,
   CalendarEvent,
-  Category,
+  CategoryDef,
+  CategoryTag,
   Contact,
   ConversationSummary,
   Folder,
@@ -148,13 +149,38 @@ export const folders: Folder[] = [
   { id: 'f-outbox-2', accountId: 'acc-2', parentId: null, name: 'Outbox', kind: 'outbox', unread: 0, total: 0 },
 ];
 
-export const categories: Category[] = [
-  { id: 'cat-finance', name: 'Finance', color: 'red' },
-  { id: 'cat-project', name: 'Project', color: 'blue' },
-  { id: 'cat-newsletter', name: 'Newsletter', color: 'gray' },
-  { id: 'cat-travel', name: 'Travel', color: 'teal' },
-  { id: 'cat-hr', name: 'HR', color: 'purple' },
+export const categories: CategoryDef[] = [
+  { name: 'Finance', color: 'red', description: 'Invoices, receipts and payment reminders from vendors', aiEnabled: true, count: 1204, source: 'exchange' },
+  { name: 'Project', color: 'blue', description: 'Project updates and planning threads', aiEnabled: true, count: 842, source: 'exchange' },
+  { name: 'Newsletter', color: 'gray', description: 'Bulk marketing and subscriptions', aiEnabled: true, count: 318, source: 'exchange' },
+  { name: 'Travel', color: 'teal', description: 'Trips, bookings and itineraries', aiEnabled: true, count: 96, source: 'exchange' },
+  { name: 'HR', color: 'purple', description: 'People team and benefits', aiEnabled: true, count: 57, source: 'exchange' },
 ];
+
+const colorToCategoryName: Record<string, string> = {
+  red: 'Finance',
+  blue: 'Project',
+  gray: 'Newsletter',
+  teal: 'Travel',
+  purple: 'HR',
+  green: 'Personal',
+  orange: 'Travel',
+  yellow: 'FYI',
+  pink: 'Family',
+  brown: 'Work',
+};
+
+export function categoryTagsFromColors(colors: string[]): CategoryTag[] {
+  const seen = new Set<string>();
+  const tags: CategoryTag[] = [];
+  for (const color of colors) {
+    const name = colorToCategoryName[color] ?? color;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    tags.push({ name, color: color as CategoryTag['color'] });
+  }
+  return tags;
+}
 
 export const calendars: Calendar[] = [
   { id: 'cal-work', name: 'Work', color: 'blue', visible: true, primary: true },
@@ -186,6 +212,16 @@ export const settings: Settings = {
   defaultModel: 'llama3.3',
   shortcutScheme: 'standard',
   singleKeyShortcuts: true,
+  triageSummaryLanguage: 'ui',
+  triageApplyCategories: 'suggest',
+  triageWaitingDays: 3,
+  triageMaxAgeDays: 3,
+  triageDailyCap: 300,
+  triageRowSummary: false,
+  triagePaused: false,
+  triageShowAllLabels: false,
+  agentAutoContext: 'open-and-selected',
+  triageModel: { provider: 'openrouter', model: 'anthropic/claude-haiku-4', contextWindow: 200_000, consentHost: 'openrouter.ai' },
 };
 
 export const tasks: Task[] = [
@@ -788,10 +824,24 @@ export function generatedConversation(index: number): { summary: ConversationSum
 export function createConversationIndex(): Map<string, { summary: ConversationSummary; messages: MailMessage[] }> {
   const index = new Map<string, { summary: ConversationSummary; messages: MailMessage[] }>();
   for (const seed of specials) {
-    index.set(seed.summary.id, { summary: { ...seed.summary, messageCount: seed.summary.messageCount ?? seed.messages.length }, messages: seed.messages });
+    const summary = {
+      ...seed.summary,
+      messageCount: seed.summary.messageCount ?? seed.messages.length,
+      categoryTags: seed.summary.categoryTags ?? categoryTagsFromColors(seed.summary.categories),
+    };
+    const messages = seed.messages.map((message) => ({
+      ...message,
+      categoryTags: message.categoryTags ?? categoryTagsFromColors(message.categories),
+    }));
+    index.set(summary.id, { summary, messages });
   }
   for (let i = 0; i < 10_000 - specials.length; i += 1) {
     const conversation = generatedConversation(i);
+    conversation.summary.categoryTags = categoryTagsFromColors(conversation.summary.categories);
+    conversation.messages = conversation.messages.map((message) => ({
+      ...message,
+      categoryTags: categoryTagsFromColors(message.categories),
+    }));
     index.set(conversation.summary.id, conversation);
   }
   return index;
@@ -833,7 +883,16 @@ export const agentMessages: AgentMessage[] = [
     role: 'user',
     createdAt: ago(8 * 60_000),
     text: 'Summarize my unread mail and draft a reply to Sara about the budget.',
-    parts: [{ type: 'text', text: 'Summarize my unread mail and draft a reply to Sara about the budget.' }],
+    parts: [
+      { type: 'text', text: 'Summarize my unread mail and draft a reply to Sara about the budget.' },
+      {
+        type: 'context',
+        items: [
+          { ref: 'm1', kind: 'conversation', label: 'Q4 budget review', state: 'attached', tokens: 640 },
+          { ref: 'p1', kind: 'person', label: 'Sara Ahmadi', state: 'attached', tokens: 24 },
+        ],
+      },
+    ],
   },
   {
     id: 'am-2',
@@ -867,7 +926,7 @@ export const agentMessages: AgentMessage[] = [
       },
       {
         type: 'text',
-        text: 'You have 14 unread messages. Three need a reply:\n\n1. **Sara Ahmadi** — Q4 budget review (today, 10:42)\n2. **Omid Rezaei** — Atlas launch review invitation (today, 08:30)\n3. **Sara Nowak at Contoso** — invoice 20418 is overdue\n\nI prepared a reply to Sara about the budget. It confirms both questions and attaches the revised sheet.',
+        text: 'You have 14 unread messages [[m1]]. Three need a reply:\n\n1. **Sara Ahmadi** [[m1]] — Q4 budget review (today, 10:42)\n2. **Omid Rezaei** [[e1]] — Atlas launch review invitation (today, 08:30)\n3. **Sara Nowak at Contoso** [[m2]] — invoice 20418 is overdue\n\nI prepared a reply to Sara [[p1]] about the budget [[d1]]. It confirms both questions and attaches the revised sheet. [[m9]] is an unknown citation; [[m7]] was deleted.',
       },
       { type: 'approval', approvalId: 'approval-1' },
     ],
@@ -879,6 +938,14 @@ export const agentThread: AgentThread = {
   title: 'Unread mail & budget reply',
   updatedAt: ago(2 * 60_000),
   messages: agentMessages,
+  refs: {
+    m1: { kind: 'mail', conversationId: 'c-budget', itemId: 'm-budget-3', subject: 'Q4 budget review', from: contacts.sara, receivedAt: ago(3 * HOUR) },
+    m2: { kind: 'mail', conversationId: 'c-invoice', itemId: 'm-invoice-1', subject: 'Invoice 20418 — payment overdue', from: contacts.saraExt, receivedAt: ago(26 * HOUR) },
+    m7: { kind: 'mail', conversationId: 'c-deleted-msg', itemId: 'm-deleted-1', subject: 'Deleted message', from: contacts.ali, receivedAt: ago(4 * DAY) },
+    p1: { kind: 'person', name: contacts.sara.name, email: contacts.sara.email, title: contacts.sara.title, company: contacts.sara.company },
+    e1: { kind: 'event', eventId: 'ev-atlas', calendarId: 'cal-work', title: 'Atlas launch review', start: iso(now.getTime() + 2 * DAY), end: iso(now.getTime() + 2 * DAY + HOUR), location: 'Room 2' },
+    d1: { kind: 'draft', itemId: 'm-draft-1', subject: 'Re: Q4 budget review' },
+  },
 };
 
 export const agentThreads: AgentThread[] = [
